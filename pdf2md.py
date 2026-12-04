@@ -43,7 +43,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.3"
+__version__ = "0.9.4"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -964,7 +964,7 @@ def remaining(durations, models_left):
     for model in models_left:
         # The first call loads the model (2 min against 30 s for glm-ocr): set aside as
         # soon as other measurements exist.
-        known = durations[model][1:] if len(durations[model]) > 2 else durations[model]
+        known = durations[model][1:] if len(durations[model]) > 1 else durations[model]
         if known:
             estimate += sum(known) / len(known)
         else:
@@ -1187,17 +1187,32 @@ def read_tables(pdf_page, page, text, model, ocr):
             continue
         calls += 1
         answer, truncated = ocr(model, formula_png(pdf_page, zone), TABLE)
-        refusal = table_refusal(native, "" if truncated else table_markdown(answer), expected)
+        table = "" if truncated else table_markdown(answer)
+        refusal = table_refusal(native, table, expected)
         if refusal:
             page.notes.append(f"table with formulas left as read in the PDF: reading by {model} {refusal}")
             continue
-        text = text.replace(native, table_markdown(answer))
+        text = text.replace(native, table)
         replaced += 1
     return text, calls, replaced
 
 
+class ModelError(Exception):
+    """A call to a model that failed: network, missing model, unreadable answer."""
+
+
 def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True):
     """Has a model read the pages without text, and the formulas or the pages that carry them."""
+
+    def ask(*args):
+        # Only a failure of the model leaves the page as read in the PDF, with a note. A fault of
+        # pdf2md itself must stop the conversion rather than pass for a model that did not answer:
+        # the cache keeps the readings already made.
+        try:
+            return ocr(*args)
+        except Exception as error:
+            raise ModelError() from error
+
     todo = [page for page in pages if page.reason]
     chosen = [models["scan" if page.reader == UNREAD else "formulas"] for page in todo]
     if ocr is not None and todo:
@@ -1227,32 +1242,32 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
                     what = " and ".join(f"{count} {name}" for count, name in ((len(pngs), "formula(s)"),
                                                                               (len(boxes), "table(s)")) if count)
                     log(f"  {model}: reading {what} on p. {page.number} ({done}/{len(todo)})…")
-                zoned, calls = read_formulas(page, pngs, model, ocr) if page.formula_boxes else (page.text, 0)
+                zoned, calls = read_formulas(page, pngs, model, ask) if page.formula_boxes else (page.text, 0)
                 if zoned is None:
                     page.notes.append("a formula read alone is unusable: whole page sent to the model")
                 elif boxes:
-                    zoned, more, replaced = read_tables(pdf_page, page, zoned, model, ocr)
+                    zoned, more, replaced = read_tables(pdf_page, page, zoned, model, ask)
                     calls += more
             if zoned is None:
                 png = pdf_page.get_pixmap(dpi=dpi).tobytes("png")
                 if not kept(ocr, model, png):
                     log(f"  {model}: reading p. {page.number} ({done}/{len(todo)})…")
                 calls += 1
-                text, truncated = ocr(model, png)
+                text, truncated = ask(model, png)
                 text = clean_model_output(text)
-        except Exception as error:  # network, missing model, unreadable answer: the conversion goes on
+        except ModelError as failure:
+            error = failure.__cause__
             page.notes.append(f"reading by {model} failed ({error})")
             # Server unreachable or frozen (timeout, TimeoutError): no point waiting a timeout
             # per remaining page. An HTTP error (missing model…) only applies to this page.
             unreachable = isinstance(error, OSError) and not isinstance(error, urllib.error.HTTPError)
             continue
-        if not calls:
-            pass  # nothing was asked of the model: a table not found in the text
-        elif getattr(ocr, "hits", 0) - hits == calls:
+        # No call at all when the page's only table was not found in its text.
+        if calls and getattr(ocr, "hits", 0) - hits == calls:
             # A reused reading says nothing about a model's time: it stays out of the estimate.
             reused += 1
             log(f"  {model}: p. {page.number} taken from an earlier reading ({done}/{len(todo)})")
-        else:
+        elif calls:
             durations[model].append(time.monotonic() - started)
             left = f"; {remaining(durations, chosen[done:])}" if done < len(todo) else ""
             log(f"  {model}: p. {page.number} read in {durations[model][-1]:.0f} s{left}")

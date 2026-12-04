@@ -14,11 +14,11 @@ a manual or a guide can be searched from Obsidian or any Markdown tool.
 - **The conversion checks itself**: every PDF word missing from the result, and every page
   read by a model, is reported.
 
-A single file, `pdf2md.py`, for Linux and Windows.
+A single file, `pdf2md.py`. Tested on Linux with Python 3.12.
 
 ## Installation
 
-Python 3.10 or later. With [uv](https://docs.astral.sh/uv/), nothing to install:
+With [uv](https://docs.astral.sh/uv/), nothing to install:
 
 ```
 uv run pdf2md.py guide.pdf

@@ -1378,3 +1378,23 @@ def test_powers_of_ten_and_table_cells_are_not_lost_words():
     page.insert_text((140, 100), "a", fontsize=11)
     assert sorted(pdf2md.box_words(page, (60, 80, 400, 130)).elements()) == ["a", "atto"]
     assert sorted(pdf2md.source_words(page, []).elements()) == ["a", "atto"]
+
+
+def test_the_model_loading_time_is_set_aside_from_the_second_measurement():
+    assert pdf2md.remaining({"glm-ocr": [120, 30]}, ["glm-ocr", "glm-ocr"]) == "remaining ≈ 1 min (2 p.)"
+    assert pdf2md.remaining({"glm-ocr": [120]}, ["glm-ocr"]) == "remaining ≈ 2 min (1 p.)"
+
+
+def test_a_model_failure_is_noted_but_a_fault_of_pdf2md_stops_the_conversion(monkeypatch):
+    doc, page = formula_page()
+
+    def refusing(model, png, formula=False):
+        raise ValueError("unreadable answer")
+
+    pdf2md.read_with_models(doc, [page], pdf2md.MODELS, refusing, 150, lambda message: None)
+    assert page.notes == ["reading by glm-ocr failed (unreadable answer)"] and page.reader == "pdf"
+
+    doc, page = formula_page()
+    monkeypatch.setattr(pdf2md, "block_formula", lambda text: [][0])
+    with pytest.raises(IndexError):
+        pdf2md.read_with_models(doc, [page], pdf2md.MODELS, lambda *args: ("$$a$$", False), 150, lambda m: None)
