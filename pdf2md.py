@@ -43,7 +43,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.4"
+__version__ = "0.9.5"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -63,7 +63,7 @@ SERVICES = {
     "opencode": ("https://opencode.ai/zen/v1", "OPENCODE_API_KEY"),
 }
 API_KEY_VARIABLE = "PDF2MD_API_KEY"  # key for an address given in full
-API_TRIES = 4  # a shared service refuses at times (429, 5xx): the page is asked for again
+API_TRIES = 4  # a shared service refuses at times (429, 5xx), an Ollama runner restarts: the page is asked again
 MAX_WAIT = 60
 QUOTA_RE = re.compile(r"usage limit|quota|insufficient", re.I)  # a 429 that no waiting lifts
 # To change when a kept reading is no longer valid: new prompt, new cleanup…
@@ -160,6 +160,7 @@ class Page:
     expected: collections.Counter | None = None  # words the page carries, None if it has no text
     notes: list = dataclasses.field(default_factory=list)
     missing: list = dataclasses.field(default_factory=list)  # PDF words absent from the converted text
+    failed: bool = False  # a model should have read it and did not answer
 
 
 @dataclasses.dataclass
@@ -181,6 +182,7 @@ class Report:
     misplaced: list = dataclasses.field(default_factory=list)  # (title, page)
     by_model: list = dataclasses.field(default_factory=list)  # (page, model, reason)
     unread: list = dataclasses.field(default_factory=list)
+    failed: list = dataclasses.field(default_factory=list)  # pages whose reading by a model failed
     notes: list = dataclasses.field(default_factory=list)  # (page, message)
 
     def lines(self):
@@ -195,6 +197,10 @@ class Report:
                        "headings are those the layout suggests")
         else:
             out.append("Structure: the PDF has no bookmarks, headings are those the layout suggests")
+        if self.failed:
+            # Up front: with a model down, every page keeps the PDF text and the conversion still exits 0.
+            out.append(f"Readings by a model that failed: p. {spans(self.failed)}. The notes say why; "
+                       "the same command reads them again, the others come from the cache")
         if self.by_model:
             groups = collections.defaultdict(list)  # otherwise a scanned PDF would make one line per page
             for page, model, reason in self.by_model:
@@ -712,13 +718,27 @@ def ask_ollama(url, model, png, timeout=1800, formula=False):
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
 
-    try:
-        reply = post()
-    except urllib.error.HTTPError as error:
-        if error.code != 400:
-            raise
-        del body["think"]  # a model without reasoning refuses this field
-        reply = post()
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            reply = post()
+            break
+        except urllib.error.HTTPError as error:
+            if error.code == 400 and "think" in body:
+                del body["think"]  # a model without reasoning refuses this field
+                attempt -= 1
+                continue
+            # A runner that crashed or is reloading answers 5xx: the next attempt often gets through.
+            if error.code < 500 or attempt >= API_TRIES:
+                raise
+            time.sleep(wait_before_retry(error, attempt))
+        except ConnectionResetError as error:
+            # Ollama restarting its runner drops the connection. A timeout or a refused connection
+            # is not retried: it stops the reading, as each page would wait for nothing.
+            if attempt >= API_TRIES:
+                raise
+            time.sleep(wait_before_retry(error, attempt))
     return reply["message"]["content"], reply.get("done_reason") == "length"
 
 
@@ -795,7 +815,7 @@ def api_error(error):
 def wait_before_retry(error, attempt):
     try:
         asked = float(error.headers.get("Retry-After", ""))
-    except (TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError):  # no headers: a connection cut
         asked = 5 * 2 ** (attempt - 1)
     return min(max(asked, 1), MAX_WAIT)
 
@@ -1224,6 +1244,7 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
     for done, (page, model) in enumerate(zip(todo, chosen), 1):
         scan = page.reader == UNREAD
         if ocr is None or unreachable:
+            page.failed = unreachable
             if not scan:
                 page.notes.append(f"{page.reason}: page left as read in the PDF, without a model")
             continue
@@ -1257,6 +1278,7 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
                 text = clean_model_output(text)
         except ModelError as failure:
             error = failure.__cause__
+            page.failed = True
             page.notes.append(f"reading by {model} failed ({error})")
             # Server unreachable or frozen (timeout, TimeoutError): no point waiting a timeout
             # per remaining page. An HTTP error (missing model…) only applies to this page.
@@ -1470,7 +1492,7 @@ def write_review(doc, pdf, pages, sections, report, files, folder):
         "code": 2 if report.unread else 0, "pages": report.pages, "files": files, "images": report.images,
         "bookmarks": report.bookmarks, "pdf_bookmarks": report.toc,
         "misplaced_bookmarks": [{"title": title, "page": number} for title, number in report.misplaced],
-        "unread_pages": report.unread, "flagged_pages": [page.number for page in flagged],
+        "unread_pages": report.unread, "failed_readings": report.failed, "flagged_pages": [page.number for page in flagged],
         "details": [{"page": page.number, "reader": page.reader, "reason": page.reason, "notes": page.notes,
                      "missing_words": page.missing, "files": by_page[page.number]} for page in pages],
     }
@@ -1601,6 +1623,8 @@ def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, l
                 report.unread.append(page.number)
             elif page.reader != "pdf":
                 report.by_model.append((page.number, page.reader, page.reason))
+            if page.failed:
+                report.failed.append(page.number)
             report.notes += [(page.number, note) for note in page.notes]
         report.bookmarks, report.toc = len(marked), len(toc)
 

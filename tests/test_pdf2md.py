@@ -2,6 +2,7 @@
 import pathlib
 import re
 import sys
+import urllib.error
 from unittest.mock import ANY
 
 import pymupdf
@@ -1398,3 +1399,64 @@ def test_a_model_failure_is_noted_but_a_fault_of_pdf2md_stops_the_conversion(mon
     monkeypatch.setattr(pdf2md, "block_formula", lambda text: [][0])
     with pytest.raises(IndexError):
         pdf2md.read_with_models(doc, [page], pdf2md.MODELS, lambda *args: ("$$a$$", False), 150, lambda m: None)
+
+
+def test_ask_ollama_retries_a_runner_that_fails_then_gives_up(monkeypatch):
+    import http.server
+    import json
+    import threading
+
+    answers = []
+
+    class Ollama(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            status = answers.pop(0)
+            reply = json.dumps({"message": {"content": "Texte lu."}}).encode() if status == 200 else b"{}"
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *args):
+            pass
+
+    waits = []
+    monkeypatch.setattr(pdf2md.time, "sleep", waits.append)
+    server = http.server.HTTPServer(("127.0.0.1", 0), Ollama)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    try:
+        # A runner reloading answers 500 then 503: the third attempt gets through.
+        answers[:] = [500, 503, 200]
+        assert pdf2md.ask_ollama(url, "glm-ocr", b"png", timeout=10) == ("Texte lu.", False)
+        assert waits == [5, 10]
+        # It keeps failing: after four attempts the error goes up, and a 404 (missing model) at once.
+        answers[:], waits[:] = [500] * 4, []
+        with pytest.raises(urllib.error.HTTPError):
+            pdf2md.ask_ollama(url, "glm-ocr", b"png", timeout=10)
+        assert len(waits) == 3 and not answers
+        answers[:], waits[:] = [404], []
+        with pytest.raises(urllib.error.HTTPError):
+            pdf2md.ask_ollama(url, "glm-ocr", b"png", timeout=10)
+        assert waits == []
+    finally:
+        server.shutdown()
+
+
+def test_failed_readings_come_first_in_the_report(tmp_path):
+    doc, page = formula_page()
+    other = pdf2md.Page(2, "Rien.", reason="formulas", formula_boxes={3: (100.0, 100.0, 300.0, 140.0)})
+    doc.new_page()
+
+    def down(model, png, formula=False):
+        raise urllib.error.URLError(ConnectionRefusedError("refused"))
+
+    pdf2md.read_with_models(doc, [page, other], pdf2md.MODELS, down, 150, lambda m: None)
+    assert page.failed and other.failed  # the second one is not even tried: the server is down
+    report = pdf2md.Report(tmp_path, failed=[1, 2])
+    assert report.lines()[2].startswith("Readings by a model that failed: p. 1-2.")
+    # Without a model asked for (--ocr no), nothing failed.
+    doc, page = formula_page()
+    pdf2md.read_with_models(doc, [page], pdf2md.MODELS, None, 150, lambda m: None)
+    assert not page.failed
