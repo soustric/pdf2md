@@ -43,7 +43,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.5"
+__version__ = "0.9.6"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -317,16 +317,14 @@ def wraps(before, after):
             and after[0] < before[0])
 
 
-def box_words(page, bbox):
-    """Words the page carries in a box, as the PDF gives them.
+def pdf_words(page, kept):
+    """Words the page carries where `kept(x, y)` holds for their middle, as the PDF gives them.
 
-    The direct reading of a table sticks words together ("ParameterZin") and keeps the end-of-line
-    hyphenation ("com- plete"): measuring it against itself would refuse a model that reads right.
+    A word hyphenated at the end of a line is joined back, as the direct reading does.
     """
-    a, b, c, d = bbox
     text, previous, previous_box = "", None, None
     for x0, y0, x1, y1, word, block, line, _ in page.get_text("words"):
-        if not (a <= (x0 + x1) / 2 < c and b <= (y0 + y1) / 2 < d):
+        if not kept((x0 + x1) / 2, (y0 + y1) / 2):
             continue
         if text.endswith("-") and previous != (block, line) and wraps(previous_box, (x0, y0, x1, y1)):
             text = text[:-1] + word
@@ -334,6 +332,16 @@ def box_words(page, bbox):
             text += " " + word
         previous, previous_box = (block, line), (x0, y0, x1, y1)
     return collections.Counter(all_words(text))
+
+
+def box_words(page, bbox):
+    """Words the page carries in a box, as the PDF gives them.
+
+    The direct reading of a table sticks words together ("ParameterZin") and keeps the end-of-line
+    hyphenation ("com- plete"): measuring it against itself would refuse a model that reads right.
+    """
+    a, b, c, d = bbox
+    return pdf_words(page, lambda x, y: a <= x < c and b <= y < d)
 
 
 def text_lines(words):
@@ -497,18 +505,7 @@ def source_words(page, boxes):
     # Plain numbers rather than Rect.contains: it was a quarter of pdf2md's own time. Same
     # rule as pymupdf, which treats a rectangle as half-open.
     skipped = [tuple(box["bbox"]) for box in boxes if box["class"] in SKIPPED_BOXES]
-    text, previous, previous_box = "", None, None
-    for x0, y0, x1, y1, word, block, line, _ in page.get_text("words"):
-        x, y = (x0 + x1) / 2, (y0 + y1) / 2
-        if any(a <= x < c and b <= y < d for a, b, c, d in skipped):
-            continue
-        # A word hyphenated at the end of a line is joined back, as the direct reading does.
-        if text.endswith("-") and previous != (block, line) and wraps(previous_box, (x0, y0, x1, y1)):
-            text = text[:-1] + word
-        else:
-            text += " " + word
-        previous, previous_box = (block, line), (x0, y0, x1, y1)
-    return collections.Counter(all_words(text))
+    return pdf_words(page, lambda x, y: not any(a <= x < c and b <= y < d for a, b, c, d in skipped))
 
 
 def line_key(line):
@@ -885,6 +882,20 @@ def clean_model_output(text):
     return INLINE_MATH_RE.sub(lambda match: f"${match.group(1).strip()}$", text)
 
 
+def unfaithful(missing, total):
+    """Why a reading that lacks the PDF words `missing`, out of `total`, cannot replace the PDF's text.
+
+    Returns (kind, reason), or ("", "") if it can. A number cannot be lost: a wrong value costs
+    only one word in two hundred, ".42788" read as "4.2788", and would pass under the threshold.
+    """
+    numbers = [word for word in missing if word.isdigit()]
+    if numbers:
+        return "unfaithful", "it lacks " + ("the numbers " if len(numbers) > 1 else "the number ") + " ".join(numbers[:6])
+    if total and len(missing) / total > MAX_LOSS:
+        return "incomplete", f"it lacks {len(missing)} words out of {total}"
+    return "", ""
+
+
 def lost_words(native, model_text):
     """PDF words absent from the model's reading, and the number of PDF words.
 
@@ -1183,15 +1194,8 @@ def table_refusal(native, table, expected=None):
         return f"of a different shape ({found_rows} rows × {found_columns} columns instead of {rows} × {columns})"
     expected = collections.Counter(all_words(native)) if expected is None else expected
     missing = sorted((expected - collections.Counter(all_words(table))).elements())
-    # A number cannot be lost: in a table of values, ".42788" read as "4.2788" costs only
-    # one word in two hundred, and corrupts the data (seen with Mistral on 04/12/2026).
-    numbers = [word for word in missing if word.isdigit()]
-    if numbers:
-        return "unfaithful, it lacks " + ("the numbers " if len(numbers) > 1 else "the number ") + " ".join(numbers[:6])
-    total = sum(expected.values())
-    if total and len(missing) / total > MAX_LOSS:
-        return f"incomplete, it lacks {len(missing)} words out of {total}"
-    return ""
+    kind, reason = unfaithful(missing, sum(expected.values()))
+    return f"{kind}, {reason}" if kind else ""
 
 
 def read_tables(pdf_page, page, text, model, ocr):
@@ -1306,17 +1310,9 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
             if text:
                 page.text, page.reader = text, model
             continue
-        missing, total = lost_words(page.text, text)
-        numbers = [word for word in missing if word.isdigit()]
-        if numbers:
-            # A wrong value costs only one word: it would pass under the threshold, and corrupt the note.
-            page.notes.append(f"reading by {model} rejected, it lacks "
-                              + ("the numbers " if len(numbers) > 1 else "the number ") + " ".join(numbers[:6])
-                              + ": PDF text kept")
-            continue
-        if total and len(missing) / total > MAX_LOSS:
-            page.notes.append(
-                f"reading by {model} rejected, it lacks {len(missing)} words out of {total}: PDF text kept")
+        kind, reason = unfaithful(*lost_words(page.text, text))
+        if kind:
+            page.notes.append(f"reading by {model} rejected, {reason}: PDF text kept")
             continue
         page.text, orphans = anchor_images(text, page.text, page.formula_boxes)
         page.reader = model
