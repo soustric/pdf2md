@@ -1,0 +1,371 @@
+{
+ "pdf": "local/UniversityPhysicsVolume1-LR.pdf",
+ "title": "University Physics Volume 1, OpenStax (2016), low-resolution PDF",
+ "source": "https://assets.openstax.org/oscms-prodcms/media/documents/UniversityPhysicsVolume1-LR.pdf",
+ "sha256": "baaa1f5ceef30bb30efbd192375ad6ae89e3baa8ac195ae081542971f3a4343a",
+ "license": "CC BY 4.0, OpenStax. Access for free at https://openstax.org/books/university-physics-volume-1",
+ "pages": [
+  28,
+  50,
+  80,
+  289,
+  450,
+  529,
+  533,
+  593,
+  699,
+  945
+ ],
+ "seed": "glm-ocr",
+ "formulas": [
+  {
+   "page": 80,
+   "box": 2,
+   "zone": [
+    259.0,
+    47.0,
+    350.0,
+    108.0
+   ],
+   "latex": "$$\\left\\{ \\begin{array}{l l} R _ {x} = A _ {x} + B _ {x}, \\\\ R _ {y} = A _ {y} + B _ {y}, \\\\ R _ {z} = A _ {z} + B _ {z}. \\end{array} \\right.$$",
+   "reviewed": true
+  },
+  {
+   "page": 80,
+   "box": 5,
+   "zone": [
+    115.0,
+    157.0,
+    500.0,
+    242.0
+   ],
+   "latex": "$$\\begin{array}{l} \\displaystyle \\vec {\\mathbf {F}} _ {R} = \\vec {\\mathbf {F}} _ {1} + \\vec {\\mathbf {F}} _ {2} + \\vec {\\mathbf {F}} _ {3} + \\dots + \\vec {\\mathbf {F}} _ {N} = \\sum_ {k = 1} ^ {N} \\vec {\\mathbf {F}} _ {k} = \\sum_ {k = 1} ^ {N} \\left(F _ {k x} \\hat {\\mathbf {i}} + F _ {k y} \\hat {\\mathbf {j}} + F _ {k z} \\hat {\\mathbf {k}}\\right) \\\\ \\displaystyle = \\left(\\sum_ {k = 1} ^ {N} F _ {k x}\\right) \\hat {\\mathbf {i}} + \\left(\\sum_ {k = 1} ^ {N} F _ {k y}\\right) \\hat {\\mathbf {j}} + \\left(\\sum_ {k = 1} ^ {N} F _ {k z}\\right) \\hat {\\mathbf {k}}. \\\\ \\end{array}$$",
+   "reviewed": true
+  },
+  {
+   "page": 80,
+   "box": 7,
+   "zone": [
+    60.0,
+    253.0,
+    552.0,
+    396.0
+   ],
+   "latex": "$$\\left\\{ \\begin{array}{l} \\displaystyle F _ {R x} = \\sum_ {k = 1} ^ {N} F _ {k x} = F _ {1 x} + F _ {2 x} + \\dots + F _ {N x} \\\\ \\displaystyle F _ {R y} = \\sum_ {k = 1} ^ {N} F _ {k y} = F _ {1 y} + F _ {2 y} + \\dots + F _ {N y} \\\\ \\displaystyle F _ {R z} = \\sum_ {k = 1} ^ {N} F _ {k z} = F _ {1 z} + F _ {2 z} + \\dots + F _ {N z}. \\end{array} \\right. \\tag {2.25}$$",
+   "reviewed": true
+  },
+  {
+   "page": 80,
+   "box": 9,
+   "zone": [
+    230.0,
+    409.0,
+    385.0,
+    444.0
+   ],
+   "latex": "$$\\vec {\\mathbf {F}} _ {R} = F _ {R x} \\hat {\\mathbf {i}} + F _ {R y} \\hat {\\mathbf {j}} + F _ {R z} \\hat {\\mathbf {k}}.$$",
+   "reviewed": true
+  },
+  {
+   "page": 289,
+   "box": 9,
+   "zone": [
+    93.0,
+    400.0,
+    320.0,
+    429.0
+   ],
+   "latex": "$$\\text{a. } \\sum F_x = m_{\\mathrm{system}} a_x \\text{ and } \\sum F_x = 820.0 t, \\quad \\text{so}$$",
+   "reviewed": true
+  },
+  {
+   "page": 289,
+   "box": 10,
+   "zone": [
+    234.0,
+    419.0,
+    409.0,
+    462.0
+   ],
+   "latex": "$$\\begin{array}{l l l} 8 2 0. 0 t & = & (6 5 0. 0 + 2 5 0. 0 + 1 5 0. 0) a \\\\ a & = & 0. 7 8 0 9 t. \\end{array}$$",
+   "reviewed": true
+  },
+  {
+   "page": 289,
+   "box": 13,
+   "zone": [
+    148.0,
+    501.0,
+    495.0,
+    540.5
+   ],
+   "latex": "$$d v = a d t, \\quad \\int_ {0} ^ {3} d v = \\int_ {0} ^ {3. 0 0} a d t = \\int_ {0} ^ {3. 0 0} 0. 7 8 0 9 t d t, \\quad v = 0. 3 9 0 5 t ^ {2} \\Big ] _ {0} ^ {3. 0 0} = 3. 5 1 \\mathrm {m / s}.$$",
+   "reviewed": true
+  },
+  {
+   "page": 289,
+   "box": 13,
+   "zone": [
+    148.0,
+    551.2,
+    495.0,
+    625.0
+   ],
+   "latex": "$$\\begin{array}{l} \\displaystyle \\sum F _ {x} = m _ {\\mathrm {t r a c t o r}} a _ {x} \\\\ \\displaystyle 8 2 0. 0 t - T = m _ {\\mathrm {t r a c t o r}} (0. 7 8 0 5) t \\\\ \\displaystyle (8 2 0. 0) (3. 0 0) - T = (6 5 0. 0) (0. 7 8 0 5) (3. 0 0) \\\\ \\displaystyle T = 9 3 8 \\mathrm {N}. \\\\ \\end{array}$$",
+   "reviewed": true
+  },
+  {
+   "page": 450,
+   "box": 4,
+   "zone": [
+    236.0,
+    95.0,
+    552.0,
+    128.0
+   ],
+   "latex": "$$\\vec {\\mathbf {f}} _ {j} = \\vec {\\mathbf {f}} _ {j} ^ {\\mathrm {i n t}} + \\vec {\\mathbf {f}} _ {j} ^ {\\mathrm {e x t}}. \\tag {9.20}$$",
+   "reviewed": true
+  },
+  {
+   "page": 450,
+   "box": 7,
+   "zone": [
+    228.0,
+    158.0,
+    362.0,
+    227.0
+   ],
+   "latex": "$$\\begin{array}{l} \\displaystyle \\vec {\\mathbf {f}} _ {j} = \\frac {d \\, \\vec {\\mathbf {p}} _ {j}}{d t} \\\\ \\displaystyle \\vec {\\mathbf {f}} _ {j} ^ {\\mathrm {i n t}} + \\vec {\\mathbf {f}} _ {j} ^ {\\mathrm {e x t}} = \\frac {d \\, \\vec {\\mathbf {p}} _ {j}}{d t}. \\\\ \\end{array}$$",
+   "reviewed": true
+  },
+  {
+   "page": 450,
+   "box": 8,
+   "zone": [
+    503.0,
+    153.0,
+    552.0,
+    187.0
+   ],
+   "latex": "$$(9.21)$$",
+   "reviewed": true
+  },
+  {
+   "page": 450,
+   "box": 10,
+   "zone": [
+    210.0,
+    241.0,
+    552.0,
+    323.0
+   ],
+   "latex": "$$\\begin{array}{l} \\displaystyle \\vec {\\mathbf {F}} _ {\\mathrm {n e t}} = \\sum_ {j = 1} ^ {N} \\left(\\vec {\\mathbf {f}} _ {\\mathrm {j}} ^ {\\mathrm {i n t}} + \\vec {\\mathbf {f}} _ {\\mathrm {j}} ^ {\\mathrm {e x t}}\\right) \\\\ \\displaystyle = \\sum_ {j = 1} ^ {N} \\vec {\\mathbf {f}} _ {\\mathrm {j}} ^ {\\mathrm {i n t}} + \\sum_ {j = 1} ^ {N} \\vec {\\mathbf {f}} _ {\\mathrm {j}} ^ {\\mathrm {e x t}}. \\\\ \\end{array}$$",
+   "reviewed": true
+  },
+  {
+   "page": 450,
+   "box": 12,
+   "zone": [
+    241.0,
+    345.0,
+    552.0,
+    391.0
+   ],
+   "latex": "$$\\vec {\\mathbf {F}} _ {\\mathrm {n e t}} = \\sum_ {j = 1} ^ {N} \\frac {d \\, \\vec {\\mathbf {p}} _ {j}}{d t}. \\tag {9.23}$$",
+   "reviewed": true
+  },
+  {
+   "page": 450,
+   "box": 14,
+   "zone": [
+    202.0,
+    401.0,
+    552.0,
+    447.0
+   ],
+   "latex": "$$\\sum_ {j = 1} ^ {N} \\vec {\\mathbf {f}} _ {j} ^ {\\mathrm {i n t}} + \\sum_ {j = 1} ^ {N} \\vec {\\mathbf {f}} _ {j} ^ {\\mathrm {e x t}} = \\sum_ {j = 1} ^ {N} \\frac {d \\, \\vec {\\mathbf {p}} _ {j}}{d t}. \\tag {9.24}$$",
+   "reviewed": true
+  },
+  {
+   "page": 450,
+   "box": 16,
+   "zone": [
+    263.0,
+    533.0,
+    350.0,
+    581.0
+   ],
+   "latex": "$$\\sum_ {j = 1} ^ {N} \\vec {\\mathbf {f}} _ {j} ^ {\\mathrm {i n t}} = 0.$$",
+   "reviewed": true
+  },
+  {
+   "page": 450,
+   "box": 19,
+   "zone": [
+    252.0,
+    607.0,
+    361.0,
+    655.0
+   ],
+   "latex": "$$\\sum_ {j = 1} ^ {N} \\vec {\\mathbf {f}} _ {j} ^ {\\mathrm {e x t}} = \\vec {\\mathbf {F}} _ {\\mathrm {e x t}}.$$",
+   "reviewed": true
+  },
+  {
+   "page": 450,
+   "box": 21,
+   "zone": [
+    60.0,
+    665.0,
+    552.0,
+    744.0
+   ],
+   "latex": "$$\\vec {\\mathbf {F}} _ {\\mathrm {e x t}} = \\sum_ {j = 1} ^ {N} \\frac {d \\, \\vec {\\mathbf {p}} _ {j}}{d t}. \\tag {9.25}$$",
+   "reviewed": true
+  },
+  {
+   "page": 529,
+   "box": 5,
+   "zone": [
+    260.0,
+    340.0,
+    354.0,
+    377.0
+   ],
+   "latex": "$$\\vec {\\mathbf {s}} = \\vec {\\theta} \\times \\vec {\\mathbf {r}}.$$",
+   "reviewed": true
+  },
+  {
+   "page": 529,
+   "box": 7,
+   "zone": [
+    161.0,
+    379.0,
+    451.0,
+    416.0
+   ],
+   "latex": "$$d \\, \\vec {s} = d (\\vec {\\theta} \\times \\vec {r}) = d \\, \\vec {\\theta} \\times \\vec {r} + d \\, \\vec {r} \\times \\vec {\\theta} = d \\, \\vec {\\theta} \\times \\vec {r}.$$",
+   "reviewed": true
+  },
+  {
+   "page": 529,
+   "box": 9,
+   "zone": [
+    139.0,
+    439.0,
+    473.0,
+    476.0
+   ],
+   "latex": "$$W = \\int \\sum \\vec {F} \\cdot d \\, \\vec {s} = \\int \\sum \\vec {F} \\cdot (d \\, \\vec {\\theta} \\times \\vec {r}) = \\int d \\, \\vec {\\theta} \\cdot (\\vec {r} \\times \\sum \\vec {F})$$",
+   "reviewed": true
+  },
+  {
+   "page": 529,
+   "box": 11,
+   "zone": [
+    234.0,
+    507.0,
+    552.0,
+    542.0
+   ],
+   "latex": "$$W = \\int \\sum \\vec {\\tau} \\cdot d \\, \\vec {\\theta}. \\tag {10.27}$$",
+   "reviewed": true
+  },
+  {
+   "page": 529,
+   "box": 13,
+   "zone": [
+    60.0,
+    564.0,
+    552.0,
+    640.0
+   ],
+   "latex": "$$d W = \\left(\\sum_ {i} \\tau_ {i}\\right) d \\theta \\tag {10.28}$$",
+   "reviewed": true
+  },
+  {
+   "page": 533,
+   "box": 7,
+   "zone": [
+    192.0,
+    395.0,
+    420.0,
+    604.0
+   ],
+   "latex": "$$\\begin{array}{c c} \\displaystyle \\mathrm {R o t a t i o n a l} & \\displaystyle \\mathrm {T r a n s l a t i o n a l} \\\\ \\hline \\displaystyle I = \\sum_ {i} m _ {i} r _ {i} ^ {2} & \\displaystyle m \\\\ \\displaystyle K = \\frac {1}{2} I \\omega^ {2} & \\displaystyle K = \\frac {1}{2} m v ^ {2} \\\\ \\displaystyle \\sum_ {i} \\tau_ {i} = I \\alpha & \\displaystyle \\sum_ {i} \\vec {\\mathbf {F}} _ {i} = m \\vec {\\mathbf {a}} \\\\ \\displaystyle W _ {A B} = \\int_ {\\theta A} ^ {\\theta B} \\left(\\sum_ {i} \\tau_ {i}\\right) d \\theta & \\displaystyle W = \\int \\vec {\\mathbf {F}} \\cdot d \\, \\vec {\\mathbf {s}} \\\\ \\displaystyle P = \\tau \\omega & \\displaystyle P = \\vec {\\mathbf {F}} \\cdot \\vec {\\mathbf {v}} \\\\ \\end{array}$$",
+   "reviewed": true
+  },
+  {
+   "page": 593,
+   "box": 4,
+   "zone": [
+    197.0,
+    149.0,
+    552.0,
+    188.0
+   ],
+   "latex": "$$\\sum_ {k} \\tau_ {k x} = 0, \\quad \\sum_ {k} \\tau_ {k y} = 0, \\quad \\sum_ {k} \\tau_ {k z} = 0. \\tag {12.6}$$",
+   "reviewed": true
+  },
+  {
+   "page": 593,
+   "box": 8,
+   "zone": [
+    254.0,
+    349.0,
+    360.0,
+    385.0
+   ],
+   "latex": "$$\\vec {\\mathbf {r}} ^ {\\prime} _ {k} = \\vec {\\mathbf {r}} _ {k} - \\vec {\\mathbf {R}}.$$",
+   "reviewed": true
+  },
+  {
+   "page": 593,
+   "box": 9,
+   "zone": [
+    60.0,
+    401.5,
+    551.0,
+    440.0
+   ],
+   "latex": "$$\\sum_ {k} \\vec {\\tau} ^ {\\prime} _ {k} = \\sum_ {k} \\vec {\\mathbf {r}} ^ {\\prime} _ {k} \\times \\vec {\\mathbf {F}} _ {k} = \\sum_ {k} (\\vec {\\mathbf {r}} _ {k} - \\vec {\\mathbf {R}}) \\times \\vec {\\mathbf {F}} _ {k} = \\sum_ {k} \\vec {\\mathbf {r}} _ {k} \\times \\vec {\\mathbf {F}} _ {k} - \\sum_ {k} \\vec {\\mathbf {R}} \\times \\vec {\\mathbf {F}} _ {k} = \\sum_ {k} \\vec {\\tau} _ {k} - \\vec {\\mathbf {R}} \\times \\sum_ {k} \\vec {\\mathbf {F}} _ {k} = \\vec {0}.$$",
+   "reviewed": true
+  },
+  {
+   "page": 593,
+   "box": 13,
+   "zone": [
+    228.0,
+    632.0,
+    552.0,
+    655.0
+   ],
+   "latex": "$$F _ {1 x} + F _ {2 x} + \\dots + F _ {N x} = 0 \\tag {12.7}$$",
+   "reviewed": true
+  },
+  {
+   "page": 593,
+   "box": 14,
+   "zone": [
+    228.0,
+    649.0,
+    552.0,
+    673.0
+   ],
+   "latex": "$$F _ {1 y} + F _ {2 y} + \\dots + F _ {N y} = 0 \\tag {12.8}$$",
+   "reviewed": true
+  },
+  {
+   "page": 593,
+   "box": 15,
+   "zone": [
+    237.0,
+    667.0,
+    552.0,
+    693.0
+   ],
+   "latex": "$$\\tau_ {1} + \\tau_ {2} + \\dots + \\tau_ {N} = 0 \\tag {12.9}$$",
+   "reviewed": true
+  }
+ ],
+ "review": "Maintainer, 2026-12-04: no reading error. Sums in arrays, short arrows and the space after a differential corrected for display (pdf2md.displayed); 5 completed by hand. The zones of 7 and 25 held lines of text: since 0.9.2 pdf2md takes them from the PDF and reads only the formulas, so these references hold the formulas alone. A whole page of answers taken for one formula removed."
+}

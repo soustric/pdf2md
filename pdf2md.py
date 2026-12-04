@@ -1,0 +1,1798 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["pymupdf4llm>=2.1,<3"]
+# ///
+"""pdf2md — converts a PDF into a folder of Markdown notes.
+
+The text is read directly from the PDF (pymupdf4llm). The PDF's bookmarks are the only
+source of the structure: they give the headings, their level and the split into files.
+A vision model served by Ollama only reads the pages that need it: those where a formula
+was detected, and those that have no text.
+
+    python pdf2md.py guide.pdf
+    python pdf2md.py guide.pdf --level 2 --ollama http://localhost:11434
+    python pdf2md.py guide.pdf --api openrouter --formula-model thinkingmachines/inkling-2-mini
+
+The result is written next to the PDF, in a folder named after it. Nothing is ever
+deleted there: the folder may sit in a synchronised vault.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import collections
+import dataclasses
+import datetime
+import difflib
+import hashlib
+import html
+import html.parser
+import json
+import os
+import pathlib
+import re
+import shutil
+import sys
+import tempfile
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import pymupdf
+
+__version__ = "0.9.3"
+
+MAX_DPI = 600
+MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
+SCAN_COVER = 0.5  # share of the page an image must cover for a barely written page to be a scan
+MAX_LOSS = 0.10  # share of the PDF's words a model may lose before its reading is rejected
+BATCH = 25  # pages read at once: bounds memory and gives progress
+# A dense page rendered at 150 dpi costs nearly 2800 input tokens: Ollama's default
+# context (4096) truncates the answer before the end of the page.
+NUM_CTX = 16384
+NUM_PREDICT = 8000
+UNREAD = "unread"
+MODELS = {"formulas": "glm-ocr", "scan": "qwen3.6:35b"}  # Ollama's
+# Services that speak OpenAI's API (/chat/completions): address, variable that holds the key.
+SERVICES = {
+    "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+    "scaleway": ("https://api.scaleway.ai/v1", "SCW_SECRET_KEY"),
+    "opencode": ("https://opencode.ai/zen/v1", "OPENCODE_API_KEY"),
+}
+API_KEY_VARIABLE = "PDF2MD_API_KEY"  # key for an address given in full
+API_TRIES = 4  # a shared service refuses at times (429, 5xx): the page is asked for again
+MAX_WAIT = 60
+QUOTA_RE = re.compile(r"usage limit|quota|insufficient", re.I)  # a 429 that no waiting lifts
+# To change when a kept reading is no longer valid: new prompt, new cleanup…
+CACHE_VERSION = 1
+# Layout boxes whose text is not expected in the conversion.
+SKIPPED_BOXES = {"page-header", "page-footer", "picture", "formula"}
+
+# Prompt specific to a model, recognised by the start of its name.
+PROMPTS = {"glm-ocr": "Text Recognition:"}
+# Prompt for a lone formula, cut out of its page.
+FORMULA_PROMPTS = {"glm-ocr": "Formula Recognition:"}
+DEFAULT_FORMULA_PROMPT = "Convert this formula to LaTeX. Output only the LaTeX, between $$ delimiters."
+# Prompt for a lone table. glm-ocr answers in HTML, the others in Markdown.
+TABLE_PROMPTS = {"glm-ocr": "Table Recognition:"}
+DEFAULT_TABLE_PROMPT = (
+    "Convert this table to a Markdown table. Keep every word and number exactly as printed, and keep "
+    "every row and column. Write formulas and symbols as LaTeX between $ delimiters. "
+    "Output only the Markdown table."
+)
+TABLE = "table"  # third argument of the reader for a lone table; True for a lone formula
+TABLE_RULE_RE = re.compile(r"\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?")  # the "|---|---|" line
+# Cutting out a formula. Measured on 03/12/2026 with glm-ocr on 23 formulas of the LS-DYNA manual:
+# at 200 dpi and a 3-point margin, four mistakes the whole page does not make ("V" for
+# "∇", a broken "\times", added bars); at 300 dpi and 12 points, only one.
+ZONE_DPI = 300
+ZONE_MARGIN = 12  # in points, without biting into the neighbouring text
+# A formula tight against the edge of the image reads badly: bounded by its neighbours, the cut-out
+# made two of those mistakes again; surrounded by white, none of the three.
+ZONE_PAD = 12  # in points
+# A lowercase word in a formula, letters spaced or not ("\mathrm {i f}"), and what is not
+# one: a function name sticks to its argument.
+WORD_RE = re.compile(r"\\mathrm\s*\{((?:[a-z] ?){2,})\}")
+OPERATORS = frozenset("max min sin cos tan exp log ln det tr sgn sign sup inf lim arg dim mod diag const".split())
+# A remark in parentheses after a value: "= 0 (\mathrm {A r r h e n i u s})". It starts
+# with a word of at least three letters, lowercase after the first: "f (\mathrm {x})"
+# and "g (\mathrm {S H K V B})" are arguments, not remarks.
+REMARK_RE = re.compile(r"(?<=[A-Za-z0-9}])\s*\((?=\\mathrm\s*\{[A-Za-z] ?(?:[a-z] ?){2,}[^{}]*\}\s*\))")
+LINE_TOLERANCE = 3.5  # in points: two words are on the same line if their middles are closer than this
+COLUMN_GAP = 12  # in points: horizontal blank that separates two columns of a list without rules
+MIN_GRID = 20  # in points: height below which rules are only an underline
+REVIEW_DPI = 110  # image of a page in the review: readable, and light over six hundred pages
+DEFAULT_PROMPT = (
+    "Convert this document page to Markdown. Keep every word and number exactly as printed, "
+    "in the original language. Render tables as Markdown tables and equations as LaTeX. "
+    "Do not complete text that is cut off or unreadable. Output only the Markdown."
+)
+
+IMAGE_RE = re.compile(r"!\[[^\]]*\]\(images/([^)\s]+)\)")
+RAW_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^\n]*?\.(?:png|jpe?g))\)", re.I)
+PICTURE_TEXT_RE = re.compile(r"<!-- Start of picture text -->.*?<!-- End of picture text -->", re.S)
+HEADING_RE = re.compile(r"^(#{1,6}\s|\*\*.*\*\*\s*$)")
+NOT_A_TITLE_RE = re.compile(r"^\s*(\||!\[|<!--)")
+LEADERS_RE = re.compile(r"\s*(?:\.\s?){5,}")  # leader dots of a table of contents
+# A subscript or superscript tag counts as a space, and a digit is separated from the letter
+# it touches: "H<sub>2</sub>O", "H2O", "H 2 O" and "H$_2$O" give the same words.
+TAG_RE = re.compile(r"</?(?:sup|sub|br)>", re.I)
+# Except a power of ten: the PDF glues the exponent to its base, "1012" for 10¹², where the
+# text gives "10<sup>12</sup>" and a model "10^{12}". Glued alike, they count as the same word.
+POWER_RE = re.compile(r"(\d)(?:<sup>\s*(\d+)\s*</sup>|\s*\^\s*(?:\{\s*(\d+)\s*\}|(\d)))", re.I)
+BOUNDARY_RE = re.compile(r"(?<=[^\W\d_])(?=\d)|(?<=\d)(?=[^\W\d_])")
+# A model writes in LaTeX the Greek letter the PDF carries as is: "\rho" counts as "ρ".
+# Without this, a page full of symbols loses "its words" and its reading is wrongly rejected.
+GREEK = dict(zip("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho".split(),
+                 "αβγδεζηθικλμνξοπρ"))
+GREEK.update(zip("sigma tau upsilon phi chi psi omega".split(), "στυφχψω"))
+GREEK.update(varepsilon="ε", vartheta="θ", varpi="π", varrho="ρ", varsigma="σ", varphi="φ")
+LATEX_GREEK_RE = re.compile(r"\\(" + "|".join(sorted(GREEK, key=len, reverse=True)) + r")(?![A-Za-z])", re.I)
+GREEK_RE = re.compile("[\u0370-\u03FF]")
+# Formulas a model delimits the LaTeX way. A backslash before the bracket
+# (a line break followed by spacing) does not open a formula.
+INLINE_MATH_RE = re.compile(r"(?<!\\)\\\((.+?)(?<!\\)\\\)", re.S)
+BLOCK_MATH_RE = re.compile(r"(?<!\\)\\\[(.+?)(?<!\\)\\\]", re.S)
+# PyMuPDF renders a mathematical symbol (U+1D400 to U+1D7FF) stripped of its plane: "𝑝" (U+1D45D)
+# becomes "푝" (U+D45D), a Korean syllable. Seen in the LS-DYNA manuals.
+CUT_MATH_RE = re.compile("[\uD400-\uD7FF]")
+MATH_RE = re.compile("[\U0001D400-\U0001D7FF]")
+# Real Korean text also uses the rest of Hangul: its presence forbids the repair.
+HANGUL_RE = re.compile("[\u1100-\u11FF\u3130-\u318F\uAC00-\uD3FF]")
+
+
+@dataclasses.dataclass
+class Page:
+    number: int
+    text: str = ""
+    reader: str = "pdf"  # "pdf", the name of a model, or UNREAD
+    reason: str = ""  # why a model must read the page
+    formula_boxes: dict = dataclasses.field(default_factory=dict)  # box index → zone to cut out
+    # A formula box that also holds lines of text: box index → its parts, top to bottom,
+    # ("formula", zone to cut out) or ("text", the line as the PDF gives it).
+    formula_parts: dict = dataclasses.field(default_factory=dict)
+    # Tables that carry formulas: box index → (zone, table as read in the PDF,
+    # words the PDF carries there).
+    table_boxes: dict = dataclasses.field(default_factory=dict)
+    expected: collections.Counter | None = None  # words the page carries, None if it has no text
+    notes: list = dataclasses.field(default_factory=list)
+    missing: list = dataclasses.field(default_factory=list)  # PDF words absent from the converted text
+
+
+@dataclasses.dataclass
+class Section:
+    bookmark: int | None  # index of the bookmark that opens the section, None before the first
+    page: int
+    items: list = dataclasses.field(default_factory=list)  # (page, line or bookmark index)
+    filename: str = ""
+
+
+@dataclasses.dataclass
+class Report:
+    out: pathlib.Path
+    pages: int = 0
+    files: int = 0
+    images: int = 0
+    bookmarks: int = 0  # bookmarks of the converted pages
+    toc: int = 0  # bookmarks of the whole PDF
+    misplaced: list = dataclasses.field(default_factory=list)  # (title, page)
+    by_model: list = dataclasses.field(default_factory=list)  # (page, model, reason)
+    unread: list = dataclasses.field(default_factory=list)
+    notes: list = dataclasses.field(default_factory=list)  # (page, message)
+
+    def lines(self):
+        out = [f"{self.pages} pages, {self.files} files, {self.images} images"]
+        if self.bookmarks:
+            found = self.bookmarks - len(self.misplaced)
+            out.append(f"Structure: {self.bookmarks} bookmarks, {found} found in the text")
+            for title, page in self.misplaced:
+                out.append(f"  bookmark placed at the top of its page, no matching heading found: \"{title}\" (p. {page})")
+        elif self.toc:
+            out.append(f"Structure: none of the PDF's {self.toc} bookmarks falls on the converted pages, "
+                       "headings are those the layout suggests")
+        else:
+            out.append("Structure: the PDF has no bookmarks, headings are those the layout suggests")
+        if self.by_model:
+            groups = collections.defaultdict(list)  # otherwise a scanned PDF would make one line per page
+            for page, model, reason in self.by_model:
+                groups[model, reason].append(page)
+            out.append("Pages read by a model, to review first: " + "; ".join(
+                f"{model} ({reason}) p. {spans(pages)}" for (model, reason), pages in groups.items()))
+        if self.unread:
+            out.append(f"Unread pages: p. {spans(self.unread)}")
+        out += [f"p. {page}: {message}" for page, message in self.notes]
+        return out
+
+
+def spans(numbers):
+    """[3, 4, 5, 9] becomes "3-5, 9"."""
+    out = []
+    for number in sorted(numbers):
+        if out and number == out[-1][1] + 1:
+            out[-1][1] = number
+        else:
+            out.append([number, number])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in out)
+
+
+def norm(text):
+    """Reduces a text to its letters and digits, to compare two lines."""
+    return re.sub(r"[\W_]+", "", text.lower())
+
+
+def similarity(a, b):
+    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+
+def safe_name(text, limit=120):
+    """File name valid on Windows as on Linux, and in an Obsidian link."""
+    text = re.sub(r'[\\/:*?"<>|#^\[\]\x00-\x1f]', " ", text)
+    text = " ".join(text.split())[:limit]
+    return text.strip(" .") or "Untitled"
+
+
+def slugify(text):
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    return re.sub(r"[^A-Za-z0-9]+", "-", text).strip("-").lower() or "doc"
+
+
+def parse_pages(spec, count):
+    """"1-40,78" becomes the sorted list of page numbers, bounded to the document."""
+    numbers = set()
+    for part in spec.split(","):
+        first, _, last = part.strip().partition("-")
+        try:
+            first, last = int(first), int(last or first)
+        except ValueError:
+            raise ValueError(f"invalid page number: \"{part.strip()}\"") from None
+        # Bounded before enumerating: "1-1000000000" must not build a billion pages.
+        numbers.update(range(max(first, 1), min(last, count) + 1))
+    return sorted(numbers)
+
+
+# --- direct reading ----------------------------------------------------------------
+
+
+def relink_images(text, slug, sources):
+    """Points images to "images/" under a name without spaces, and notes where to copy them from."""
+
+    def replace(match):
+        base = re.split(r"[/\\]", urllib.parse.unquote(match.group(2)))[-1]
+        tail = re.search(r"-(\d+)-(\d+)\.(\w+)$", base)
+        name = f"{slug}-p{int(tail.group(1)):04d}-{int(tail.group(2)):02d}.{tail.group(3)}" if tail else slugify(base)
+        sources[name] = base
+        return f"![{match.group(1)}](images/{name})"
+
+    return RAW_IMAGE_RE.sub(replace, text)
+
+
+def repair_math(text):
+    """Makes the PDF's mathematical symbols readable: "푝" and "𝑝" become "p".
+
+    The plain letter reads on any device and is found by a search; mathematical
+    italics bring nothing to a note.
+    """
+    if CUT_MATH_RE.search(text) and not HANGUL_RE.search(text):
+        text = CUT_MATH_RE.sub(lambda m: chr(ord(m.group()) + 0x10000), text)
+    return MATH_RE.sub(lambda m: unicodedata.normalize("NFKC", m.group()), text)
+
+
+def all_words(text):
+    """Words of a text, image links and figure text excluded.
+
+    Every check goes through this one split, so that the PDF's text, the direct
+    reading and a model's reading compare word for word.
+    """
+    text = PICTURE_TEXT_RE.sub(" ", IMAGE_RE.sub(" ", text))
+    # NFKC: a PDF ligature ("ﬁ") counts as the letters the direct reading writes ("fi").
+    text = unicodedata.normalize("NFKC", repair_math(text))
+    text = POWER_RE.sub(lambda match: match.group(1) + "".join(group or "" for group in match.groups()[1:]), text)
+    text = LATEX_GREEK_RE.sub(lambda match: GREEK[match.group(1).lower()], text)
+    # Each Greek letter is a word: the PDF sticks the symbol to its subscript ("ρref"), the
+    # model separates them ("\rho_{ref}"). A text in Greek is then compared letter by letter.
+    # "υ" counts as "v": some math fonts encode their italic "v" that way (LS-DYNA
+    # manuals), and every model then reads a "v" where the PDF says upsilon.
+    text = GREEK_RE.sub(lambda match: f" {match.group()} ", text).replace("υ", "v")
+    text = BOUNDARY_RE.sub(" ", TAG_RE.sub(" ", text))
+    # "ς" is only the final form of "σ".
+    return re.findall(r"[^\W_]+", text.lower().replace("ς", "σ"))
+
+
+def wraps(before, after):
+    """Whether a word starts the next line after another: a hyphen there cuts a word in two.
+
+    In a table, "atto-" and the "a" of the next cell sit on the same row: they stay two words.
+    """
+    # The next line: its middle below the bottom half of the word, and its start further left.
+    return (before is not None and (after[1] + after[3]) / 2 > before[3] - (before[3] - before[1]) / 4
+            and after[0] < before[0])
+
+
+def box_words(page, bbox):
+    """Words the page carries in a box, as the PDF gives them.
+
+    The direct reading of a table sticks words together ("ParameterZin") and keeps the end-of-line
+    hyphenation ("com- plete"): measuring it against itself would refuse a model that reads right.
+    """
+    a, b, c, d = bbox
+    text, previous, previous_box = "", None, None
+    for x0, y0, x1, y1, word, block, line, _ in page.get_text("words"):
+        if not (a <= (x0 + x1) / 2 < c and b <= (y0 + y1) / 2 < d):
+            continue
+        if text.endswith("-") and previous != (block, line) and wraps(previous_box, (x0, y0, x1, y1)):
+            text = text[:-1] + word
+        else:
+            text += " " + word
+        previous, previous_box = (block, line), (x0, y0, x1, y1)
+    return collections.Counter(all_words(text))
+
+
+def text_lines(words):
+    """The words of a zone, arranged in lines from top to bottom: [(top, [word…])]."""
+    lines = []
+    for word in sorted(words, key=lambda w: ((w[1] + w[3]) / 2, w[0])):
+        middle = (word[1] + word[3]) / 2
+        if lines and abs(middle - lines[-1][0]) <= LINE_TOLERANCE:
+            lines[-1][1].append(word)
+        else:
+            lines.append((middle, [word]))
+    return [(middle, sorted(line, key=lambda w: w[0])) for middle, line in lines]
+
+
+def markdown_table(rows):
+    cells = [[cell.strip().replace("|", r"\|") for cell in row] for row in rows]
+    lines = ["|" + "|".join(row) + "|" for row in cells]
+    return "\n".join([lines[0], "|" + "---|" * len(cells[0]), *lines[1:]])
+
+
+def grid_table(page, rect, drawings):
+    """A table drawn with rules (a keyword card): its columns are its vertical rules.
+
+    A Markdown table cannot span a cell over two columns. When the body rows span
+    theirs (five variables under ten numbers), the columns are the body's, and the
+    header gives the span: "1–2".
+    """
+    edges = {}  # abscissa of the rule → its segments, from top to bottom
+    for drawing in drawings:
+        for item in drawing["items"]:  # a rule is a line, or a very narrow rectangle
+            r = item[1] if item[0] == "re" else pymupdf.Rect(item[1], item[2]).normalize() if item[0] == "l" else None
+            if r is None or r.width >= 2 or r.height <= 8 or r.y1 <= rect.y0 or r.y0 >= rect.y1:
+                continue
+            x = next((x for x in edges if abs(r.x0 - x) < 3), r.x0)
+            edges.setdefault(x, []).append((r.y0, r.y1))
+    lines = text_lines(page.get_text("words", clip=rect))
+    if len(edges) < 3 or len(lines) < 2:
+        return None
+
+    def crossing(middle):
+        return {x for x, spans in edges.items() if any(top - 1 <= middle <= bottom + 1 for top, bottom in spans)}
+
+    # The rules all body rows share; failing two columns, all the rules.
+    shared = set.intersection(*(crossing(middle) for middle, _ in lines[1:]))
+    columns = sorted(shared) if len(shared) >= 3 else sorted(edges)
+    rows = []
+    for _, words in lines:
+        row = [""] * (len(columns) - 1)
+        for word in words:
+            middle = (word[0] + word[2]) / 2
+            column = max(0, min(len(row) - 1, sum(middle >= x for x in columns) - 1))
+            row[column] = f"{row[column]} {word[4]}".strip()
+        rows.append(row)
+    # Two column numbers above a spanning cell: "1 2" reads "1–2".
+    rows[0] = [f"{cell.split()[0]}–{cell.split()[-1]}" if len(cell.split()) > 1 and cell.replace(" ", "").isdigit()
+               else cell for cell in rows[0]]
+    # A column nothing occupies is dropped.
+    used = [k for k in range(len(columns) - 1) if any(row[k] for row in rows)]
+    return markdown_table([[row[k] for k in used] for row in rows]) if len(used) >= 2 else None
+
+
+def list_table(page, rect):
+    """A "name, description" list without rules: two columns, separated by a vertical blank."""
+    words = page.get_text("words", clip=rect)
+    spans = []
+    for x0, x1 in sorted((word[0], word[2]) for word in words):
+        if spans and x0 - spans[-1][1] < COLUMN_GAP:
+            spans[-1][1] = max(spans[-1][1], x1)
+        else:
+            spans.append([x0, x1])
+    if len(spans) != 2:
+        return None
+    split = (spans[0][1] + spans[1][0]) / 2
+    lines = text_lines(words)
+    steps = [below - above for (above, _), (below, _) in zip(lines, lines[1:])]
+    step = min(steps, default=0)  # the line spacing; a new table row is further away
+    rows, previous = [], None
+    for middle, line in lines:
+        name = " ".join(word[4] for word in line if word[0] < split)
+        text = " ".join(word[4] for word in line if word[0] >= split)
+        close = previous is not None and middle - previous <= 1.3 * step
+        previous = middle
+        if name and not text and close and rows:
+            rows[-1][0] = f"{rows[-1][0]} {name}"  # a name on two lines: "C, Si," then "GAMMA0"
+        elif name or not rows:
+            rows.append([name, text])
+        elif rows[-1][1].endswith("-"):  # a word hyphenated at the end of a line is joined back
+            rows[-1][1] = rows[-1][1][:-1] + text
+        else:
+            rows[-1][1] = f"{rows[-1][1]} {text}"
+    return markdown_table(rows) if len(rows) >= 2 else None
+
+
+def split_table(page, box):
+    """The tables a "table" box wrongly merges: [(rectangle, Markdown)], or None.
+
+    The layout often takes for a single table two keyword cards and the list of
+    variables that follows them (one box in three, over sixty pages of an LS-DYNA manual);
+    the direct reading comes out chopped. The page's rules tell where each one starts.
+    """
+    rect = pymupdf.Rect(box["bbox"])
+    # The layout box often stops just short of the frame: rules are searched for with some slack.
+    drawings = [drawing for drawing in page.get_drawings()
+                if drawing["rect"].y1 >= rect.y0 and drawing["rect"].y0 <= rect.y1
+                and drawing["rect"].x1 >= rect.x0 - 20 and drawing["rect"].x0 <= rect.x1 + 20]
+    spans = []
+    for top, bottom in sorted((max(d["rect"].y0, rect.y0), min(d["rect"].y1, rect.y1)) for d in drawings):
+        if spans and top <= spans[-1][1] + 2:
+            spans[-1][1] = max(spans[-1][1], bottom)
+        else:
+            spans.append([top, bottom])
+    grids = [(top, bottom) for top, bottom in spans if bottom - top >= MIN_GRID]
+    if not grids:
+        return None
+    parts, cursor = [], rect.y0
+    for top, bottom in [*grids, (rect.y1, rect.y1)]:
+        between = pymupdf.Rect(rect.x0 - 3, cursor, rect.x1 + 15, top)
+        if between.height > MIN_GRID and page.get_text("words", clip=between):
+            parts.append((between, list_table(page, between)))
+        if bottom > top:
+            grid = pymupdf.Rect(rect.x0 - 3, top - 1, rect.x1 + 15, bottom + 1)
+            parts.append((grid, grid_table(page, grid, drawings)))
+        cursor = bottom
+    if len(parts) < 2 or any(markdown is None for _, markdown in parts):
+        return None
+    return parts
+
+
+def separate_tables(page, chunk):
+    """The text of a page where wrongly merged tables are separated, and its tables.
+
+    Returns (text, [(zone to cut out, Markdown, box)]). A separation is kept only if
+    it gives back at least as many PDF words as the merged table, and no fewer numbers.
+    """
+    text, tables = chunk["text"], []
+    boxes = [box for box in chunk["page_boxes"] if box["class"] == "table"]
+    for box in sorted(boxes, key=lambda box: box["pos"][0], reverse=True):
+        start, end = box["pos"]
+        raw, parts = text[start:end], split_table(page, box)
+        if parts:
+            expected = box_words(page, box["bbox"])
+            lost = [sorted((expected - collections.Counter(all_words(repair_math(candidate)))).elements())
+                    for candidate in (raw, "\n".join(markdown for _, markdown in parts))]
+            numbers = [sum(word.isdigit() for word in missing) for missing in lost]
+            if len(lost[1]) > len(lost[0]) or numbers[1] > numbers[0]:
+                parts = None
+        if parts:
+            text = text[:start] + "\n\n".join(markdown for _, markdown in parts) + "\n\n" + text[end:]
+            tables += [(tuple(rect & page.rect), markdown, tuple(rect)) for rect, markdown in parts]
+        else:
+            tables.append((formula_zone(box, chunk["page_boxes"], page.rect), raw, box["bbox"]))
+    return text, tables
+
+
+def source_words(page, boxes):
+    """Words the page carries outside header, footer and figures.
+
+    That is what the conversion must give back: the final comparison is measured against
+    it, to flag lost or cut content that no consistency check would see.
+    """
+    # Plain numbers rather than Rect.contains: it was a quarter of pdf2md's own time. Same
+    # rule as pymupdf, which treats a rectangle as half-open.
+    skipped = [tuple(box["bbox"]) for box in boxes if box["class"] in SKIPPED_BOXES]
+    text, previous, previous_box = "", None, None
+    for x0, y0, x1, y1, word, block, line, _ in page.get_text("words"):
+        x, y = (x0 + x1) / 2, (y0 + y1) / 2
+        if any(a <= x < c and b <= y < d for a, b, c, d in skipped):
+            continue
+        # A word hyphenated at the end of a line is joined back, as the direct reading does.
+        if text.endswith("-") and previous != (block, line) and wraps(previous_box, (x0, y0, x1, y1)):
+            text = text[:-1] + word
+        else:
+            text += " " + word
+        previous, previous_box = (block, line), (x0, y0, x1, y1)
+    return collections.Counter(all_words(text))
+
+
+def line_key(line):
+    """A line reduced so as to recognise it from one page to the next, page number removed."""
+    return re.sub(r"\d+", "", norm(line))
+
+
+def is_page_number(key):
+    return not key or re.fullmatch(r"[ivxlcdm]{1,6}", key) is not None
+
+
+def repeated_lines(doc):
+    """Lines that recur on at least three pages of the PDF: headers and footers."""
+    seen = collections.Counter()
+    for pdf_page in doc:
+        seen.update({line_key(line) for line in pdf_page.get_text().split("\n")})
+    return {key for key, count in seen.items() if count >= 3}
+
+
+def rescue_text(page, pdf_page, boxes, repeated):
+    """Takes back as is the text of a page the layout emptied.
+
+    pymupdf4llm takes the lone line of a page (a part heading, "Part II") for a
+    footer, and discards it. A page that has nothing else would thus lose all its
+    text, and silently, since the word check discards the same box. Real headers
+    and footers, those that repeat from page to page, stay discarded, as do page
+    numbers.
+    """
+    figures = [pymupdf.Rect(box["bbox"]) for box in boxes if box["class"] in {"picture", "formula"}]
+    kept = []
+    for block in pdf_page.get_text("blocks"):
+        if block[6] != 0 or any(rect.contains(pymupdf.Rect(block[:4])) for rect in figures):
+            continue
+        lines = [" ".join(line.split()) for line in block[4].split("\n")]
+        lines = [line for line in lines if not is_page_number(line_key(line)) and line_key(line) not in repeated]
+        if lines:
+            kept.append(" ".join(lines))
+    text = "\n\n".join(kept)
+    if not text:
+        return
+    page.text = "\n\n".join(part for part in (page.text.strip(), text) if part)
+    page.expected = collections.Counter(all_words(text))
+    page.notes.append("text taken back as is: the layout had discarded it as a header or footer")
+
+
+def read_native(doc, numbers, image_dir, slug, dpi, log):
+    """Reads the pages that have text. Returns the pages and the image → original file table."""
+    import pymupdf4llm  # late import: it loads the layout model
+
+    pages, sources = {}, {}
+    repeated = None  # computed at the first page to take back, and for this document only
+    for start in range(0, len(numbers), BATCH):
+        batch = numbers[start:start + BATCH]
+        chunks = pymupdf4llm.to_markdown(
+            doc, pages=[n - 1 for n in batch], page_chunks=True, write_images=True,
+            image_path=str(image_dir), image_format="png", dpi=dpi,
+            header=False, footer=False, use_ocr=False,
+        )
+        if len(chunks) != len(batch):  # a shift would assign one page's text to another
+            raise RuntimeError(f"pymupdf4llm returned {len(chunks)} pages instead of {len(batch)}")
+        for number, chunk in zip(batch, chunks):
+            text, tables = separate_tables(doc[number - 1], chunk)
+            page = Page(number, relink_images(LEADERS_RE.sub(" … ", repair_math(text)), slug, sources))
+            page.expected = source_words(doc[number - 1], chunk["page_boxes"])
+            page.formula_boxes = {box["index"]: formula_zone(box, chunk["page_boxes"], doc[number - 1].rect)
+                                  for box in chunk["page_boxes"] if box["class"] == "formula"}
+            for box in chunk["page_boxes"]:
+                if box["class"] == "formula":
+                    parts = formula_parts(doc[number - 1], box["bbox"], page.formula_boxes[box["index"]])
+                    if parts:
+                        page.formula_parts[box["index"]] = parts
+                        # The word check skips formula boxes: the lines of text they hold must come back.
+                        page.expected += collections.Counter(all_words(
+                            " ".join(part for kind, part in parts if kind == "text")))
+            for key, (zone, raw, bbox) in enumerate(tables):
+                # Only a table that carries symbols is worth rereading: the direct reading
+                # flattens its fractions. A table of words, it already gets right.
+                if repair_math(raw) != raw or GREEK_RE.search(raw):
+                    page.table_boxes[key] = (zone, LEADERS_RE.sub(" … ", repair_math(raw)).strip(),
+                                             box_words(doc[number - 1], bbox))
+            if not all_words(page.text):
+                if repeated is None:
+                    repeated = repeated_lines(doc)
+                rescue_text(page, doc[number - 1], chunk["page_boxes"], repeated)
+            pages[number] = page
+        log(f"  direct reading: {min(start + BATCH, len(numbers))}/{len(numbers)} pages")
+    return pages, sources
+
+
+# --- reading by a model ------------------------------------------------------------
+
+
+def formula_zone(box, boxes, page_rect):
+    """Zone to cut out to read a lone formula: its box, widened without biting into its neighbours."""
+    x0, y0, x1, y1 = box["bbox"]
+    left, right = x0 - ZONE_MARGIN, x1 + ZONE_MARGIN
+    top, bottom = y0 - ZONE_MARGIN, y1 + ZONE_MARGIN
+    for other in boxes:
+        a, b, c, d = other["bbox"]
+        if other is box or c <= left or a >= right:
+            continue
+        if d <= y0:
+            top = max(top, d)
+        elif b >= y1:
+            bottom = min(bottom, b)
+    return tuple(pymupdf.Rect(left, top, right, bottom) & page_rect)
+
+
+def word_bands(words):
+    """Words grouped in bands that do not overlap vertically: a line and its subscripts and
+    superscripts stay together. Each band is (top, bottom, its words left to right)."""
+    bands = []
+    for word in sorted(words, key=lambda w: w[1]):
+        if bands and word[1] < bands[-1][1] - 1:
+            top, bottom, members = bands[-1]
+            bands[-1] = (top, max(bottom, word[3]), members + [word])
+        else:
+            bands.append((word[1], word[3], [word]))
+    return [(top, bottom, sorted(members, key=lambda w: w[0])) for top, bottom, members in bands]
+
+
+def is_prose(words, body):
+    """A line of sentence, not of formula: mostly words of two letters or more, in the body's size,
+    on a single baseline.
+
+    "Now, we can sum all torques τ′k = r′k × Fk of all external forces" is one. "dv = adt, ∫ dv = …"
+    or "a. ∑Fx = msystem ax and ∑Fx = 820.0t, so" are not, nor "Iparallel-axis = Icenter of mass",
+    whose words are subscripts. Neither is a band where a tall formula interleaves two lines of a
+    definition list: read left to right, its words would come out shuffled.
+    """
+    plain = [w for w in words if PROSE_WORD_RE.fullmatch(w[4]) and abs((w[3] - w[1]) - body) <= 0.15 * body]
+    if not (len(plain) >= 4 and len(plain) >= len(words) / 2
+            and max(w[3] for w in plain) - min(w[3] for w in plain) <= 2):
+        return False
+    # A formula above or below the line, in the same band, sits over its words.
+    return not any(min(w[2], o[2]) - max(w[0], o[0]) > 0.3 * min(w[2] - w[0], o[2] - o[0])
+                   and abs((w[1] + w[3]) - (o[1] + o[3])) / 2 > 2 for w in plain for o in words if o is not w)
+
+
+def formula_parts(pdf_page, bbox, zone):
+    """Splits a formula box at the lines of text it holds, which the layout sometimes swallows.
+
+    Returns [] for a box of formulas alone. Otherwise its parts top to bottom: ("text", line)
+    for a line of sentence, given by the PDF, and ("formula", zone) for what lies between.
+    """
+    a, b, c, d = bbox
+    page_words = pdf_page.get_text("words")
+    words = [w for w in page_words if a <= (w[0] + w[2]) / 2 < c and b <= (w[1] + w[3]) / 2 < d]
+    if not words:
+        return []
+    # The height of the body's words: the most frequent on the page.
+    body = collections.Counter(round(w[3] - w[1], 1) for w in page_words).most_common(1)[0][0]
+    bands = word_bands(words)
+    prose = [is_prose(members, body) for _, _, members in bands]
+    if not any(prose):
+        return []
+    parts, top, pending = [], zone[1], False
+    for (band_top, band_bottom, members), sentence in zip(bands, prose):
+        if sentence:
+            if pending:
+                parts.append(("formula", (zone[0], top, zone[2], band_top)))
+            parts.append(("text", " ".join(w[4] for w in members)))
+            top, pending = band_bottom, False
+        else:
+            pending = True
+    if pending:
+        parts.append(("formula", (zone[0], top, zone[2], zone[3])))
+    # Text alone: the layout was right to see a formula there, or wrong in a way better left alone.
+    return parts if any(kind == "formula" for kind, _ in parts) else []
+
+
+def formula_png(pdf_page, zone):
+    """The image of a formula, laid on a white background that extends beyond it."""
+    inner = pdf_page.get_pixmap(dpi=ZONE_DPI, clip=pymupdf.Rect(zone), colorspace=pymupdf.csRGB, alpha=False)
+    pad = round(ZONE_PAD * ZONE_DPI / 72)
+    canvas = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, inner.width + 2 * pad, inner.height + 2 * pad), False)
+    canvas.clear_with(255)
+    inner.set_origin(pad, pad)
+    canvas.copy(inner, inner.irect)
+    return canvas.tobytes("png")
+
+
+def prompt_for(model, formula=False):
+    # "z-ai/glm-ocr" at a service is Ollama's "glm-ocr": only the name counts.
+    name = model.rsplit("/", 1)[-1]
+    if formula == TABLE:
+        prompts, default = TABLE_PROMPTS, DEFAULT_TABLE_PROMPT
+    else:
+        prompts, default = (FORMULA_PROMPTS, DEFAULT_FORMULA_PROMPT) if formula else (PROMPTS, DEFAULT_PROMPT)
+    return next((prompt for start, prompt in prompts.items() if name.startswith(start)), default)
+
+
+def ask_ollama(url, model, png, timeout=1800, formula=False):
+    """Submits the image of a page, or of a lone formula, to a model. Returns its text, and whether it was truncated."""
+    prompt = prompt_for(model, formula)
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt, "images": [base64.b64encode(png).decode()]}],
+        "stream": False,
+        "think": False,
+        "options": {"temperature": 0, "num_ctx": NUM_CTX, "num_predict": NUM_PREDICT},
+    }
+
+    def post():
+        request = urllib.request.Request(
+            url.rstrip("/") + "/api/chat", json.dumps(body).encode(), {"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+
+    try:
+        reply = post()
+    except urllib.error.HTTPError as error:
+        if error.code != 400:
+            raise
+        del body["think"]  # a model without reasoning refuses this field
+        reply = post()
+    return reply["message"]["content"], reply.get("done_reason") == "length"
+
+
+def ask_api(url, key, model, png, timeout=600, formula=False):
+    """Like `ask_ollama`, with a service that speaks OpenAI's API."""
+    image = "data:image/png;base64," + base64.b64encode(png).decode()
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": prompt_for(model, formula)},
+            {"type": "image_url", "image_url": {"url": image}}]}],
+        "temperature": 0,
+        "max_tokens": NUM_PREDICT,
+        # A reasoning model spends its answer thinking and returns an empty page (seen
+        # at Scaleway with qwen3.6 and gemma-4: 8000 reasoning tokens, no text).
+        "reasoning_effort": "none",
+    }
+    optional = ["reasoning_effort", "max_tokens"]
+    # Without a "User-Agent" of its own, urllib's is refused (403) by some services.
+    headers = {"Content-Type": "application/json", "User-Agent": f"pdf2md/{__version__}"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    attempt = 0
+    while True:
+        attempt += 1
+        request = urllib.request.Request(url.rstrip("/") + "/chat/completions", json.dumps(body).encode(), headers)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                reply = json.load(response)
+            break
+        except urllib.error.HTTPError as error:
+            detail = api_error(error)
+            if error.code == 400 and optional:
+                # A model refuses a field it does not know (lightonocr: "max_completion_tokens
+                # is not supported"): the one the service names is removed, otherwise all of them.
+                named = [field for field in optional if field.replace("max_", "max_completion_") in detail
+                         or field in detail]
+                for field in named or list(optional):
+                    optional.remove(field)
+                    del body[field]
+                attempt -= 1
+                continue
+            # An exhausted quota also arrives as a 429 (OpenCode: "Free usage limit reached"):
+            # waiting changes nothing.
+            spent = error.code == 429 and QUOTA_RE.search(detail)
+            if attempt < API_TRIES and not spent and (error.code == 429 or error.code >= 500):
+                time.sleep(wait_before_retry(error, attempt))
+                continue
+            # The service's reason ("model not found", "insufficient credits") says what to fix.
+            message = f"HTTP {error.code}" + (f": {detail}" if detail else "")
+            # Key refused, credit or quota exhausted, a 429 that lasts despite the waits: no
+            # following page will get through, and each would cost the same waits. PermissionError
+            # is an OSError, which stops the reading as for an unreachable server.
+            raise (PermissionError if error.code in (401, 402, 403, 429) else RuntimeError)(message) from error
+    if reply.get("error"):  # some services announce the failure in a 200 response
+        raise RuntimeError(error_message(reply))
+    choice = reply["choices"][0]
+    return choice["message"].get("content") or "", choice.get("finish_reason") == "length"
+
+
+def error_message(reply):
+    error = reply.get("error") if isinstance(reply, dict) else None
+    message = error.get("message") if isinstance(error, dict) else error
+    return " ".join(str(message or "").split())[:200]
+
+
+def api_error(error):
+    try:
+        return error_message(json.loads(error.read()))
+    except (ValueError, OSError):
+        return ""
+
+
+def wait_before_retry(error, attempt):
+    try:
+        asked = float(error.headers.get("Retry-After", ""))
+    except (TypeError, ValueError):
+        asked = 5 * 2 ** (attempt - 1)
+    return min(max(asked, 1), MAX_WAIT)
+
+
+def cache_folder(environ=None):
+    """Where to keep the models' readings: never in the output folder, which may be a vault."""
+    environ = os.environ if environ is None else environ
+    if environ.get("PDF2MD_CACHE"):
+        return pathlib.Path(environ["PDF2MD_CACHE"])
+    base = (os.name == "nt" and environ.get("LOCALAPPDATA")) or environ.get("XDG_CACHE_HOME")
+    return pathlib.Path(base) / "pdf2md" if base else pathlib.Path.home() / ".cache" / "pdf2md"
+
+
+class Cached:
+    """Keeps on disk each successful reading by a model.
+
+    An interrupted conversion then resumes where it stopped: on 03/12/2026, stopping
+    a conversion lost 231 pages already read, more than eight hours of GPU time,
+    because nothing is written before the end. The key covers the very image of the
+    page, the model, its address and its prompt: changing any of them rereads the page.
+    """
+
+    def __init__(self, ocr, folder, origin):
+        self.ocr, self.folder, self.origin = ocr, pathlib.Path(folder), origin
+        self.hits = 0
+
+    def path(self, model, png, formula=False):
+        digest = hashlib.sha256()
+        for part in (CACHE_VERSION, self.origin, model, prompt_for(model, formula), NUM_CTX, NUM_PREDICT):
+            digest.update(f"{part}\0".encode())
+        digest.update(png)
+        key = digest.hexdigest()
+        return self.folder / key[:2] / f"{key}.json"
+
+    def __call__(self, model, png, formula=False):
+        path = self.path(model, png, formula)
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            text, truncated = saved["text"], saved["truncated"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        else:
+            self.hits += 1
+            return text, truncated
+        # A failure is not kept: the page will be read again.
+        text, truncated = self.ocr(model, png, formula) if formula else self.ocr(model, png)
+        record = {"text": text, "truncated": truncated, "model": model, "origin": self.origin,
+                  "version": __version__, "date": datetime.datetime.now().isoformat(timespec="seconds")}
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Written aside then renamed: a stop in mid-write does not leave a truncated reading.
+            partial = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
+            partial.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+            partial.replace(path)
+        except OSError:
+            pass  # without a cache, the conversion still goes to the end
+        return text, truncated
+
+
+def clean_model_output(text):
+    text = re.sub(r"<\|[^|>]*\|>", "", text or "").strip()
+    fenced = re.fullmatch(r"```(?:markdown|md)?[ \t]*\n(.*?)\n?```", text, re.S)
+    text = (fenced.group(1) if fenced else text).strip()
+    # Obsidian only renders formulas between dollars: delimited the LaTeX way, they
+    # would stay raw text there (seen with nemotron-3.5-super-vl).
+    text = BLOCK_MATH_RE.sub(lambda match: f"$${match.group(1).strip()}$$", text)
+    return INLINE_MATH_RE.sub(lambda match: f"${match.group(1).strip()}$", text)
+
+
+def lost_words(native, model_text):
+    """PDF words absent from the model's reading, and the number of PDF words.
+
+    The PDF's text is exact: a model that rereads the page for its formulas must give
+    it back in full. What it loses measures how far it can be trusted.
+    """
+    expected = collections.Counter(all_words(native))
+    missing = expected - collections.Counter(all_words(model_text))
+    return sorted(missing.elements()), sum(expected.values())
+
+
+def drop_unknown_images(page, sources):
+    """Removes links to a figure the direct reading did not extract.
+
+    A model may write "![](images/…)" on its own: the link would lead nowhere.
+    """
+    unknown = []
+
+    def keep(match):
+        if match.group(1) in sources:
+            return match.group(0)
+        unknown.append(match.group(1))
+        return ""
+
+    page.text = IMAGE_RE.sub(keep, page.text)
+    if unknown:
+        page.notes.append("link to a missing figure removed: " + ", ".join(unknown))
+
+
+def image_index(name):
+    tail = re.search(r"-(\d+)\.\w+$", name)
+    return int(tail.group(1)) if tail else -1
+
+
+def anchor_images(model_text, native, dropped):
+    """Puts back into a model's text the figures extracted by the direct reading.
+
+    Each figure follows the model's line that most resembles the one that preceded it
+    in the PDF. Returns the text, and the number of figures put at the end of the page
+    for want of an anchor. Images of the `dropped` boxes (the formulas) are left out.
+    """
+    units, anchor = [], ""
+    lines = native.split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        match = IMAGE_RE.search(line)
+        if match:
+            unit = [line]
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            if j < len(lines) and lines[j].startswith("<!-- Start of picture text"):
+                end = j
+                while end < len(lines) - 1 and "End of picture text" not in lines[end]:
+                    end += 1
+                unit += lines[j:end + 1]
+                i = end
+            if image_index(match.group(1)) not in dropped:
+                units.append((norm(anchor), unit))
+        elif line.strip() and not line.startswith("<!--"):
+            anchor = line
+        i += 1
+
+    out = model_text.split("\n")
+    keys = [norm(line) for line in out]
+    after = collections.defaultdict(list)
+    orphans = 0
+    for key, unit in units:
+        if not key:
+            after[-1].append(unit)
+            continue
+        best = max((i for i, k in enumerate(keys) if k), key=lambda i: similarity(key, keys[i]), default=None)
+        if best is not None and similarity(key, keys[best]) >= 0.6:
+            after[best].append(unit)
+        else:
+            after[len(out) - 1].append(unit)
+            orphans += 1
+    result = [line for unit in after[-1] for line in (*unit, "")]
+    for i, line in enumerate(out):
+        result.append(line)
+        for unit in after[i]:
+            result += ["", *unit, ""]
+    return "\n".join(result), orphans
+
+
+def duration(seconds):
+    if seconds < 60:
+        return "less than a minute"
+    minutes = round(seconds / 60)
+    return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60:02d}"
+
+
+def remaining(durations, models_left):
+    """Time left, from the pages each model has already read."""
+    estimate, unknown = 0, collections.Counter()
+    for model in models_left:
+        # The first call loads the model (2 min against 30 s for glm-ocr): set aside as
+        # soon as other measurements exist.
+        known = durations[model][1:] if len(durations[model]) > 2 else durations[model]
+        if known:
+            estimate += sum(known) / len(known)
+        else:
+            unknown[model] += 1
+    text = f"remaining ≈ {duration(estimate)} ({len(models_left)} p.)"
+    for model, count in unknown.items():
+        text += f", including {count} p. for {model}, not measured yet"
+    return text
+
+
+def kept(ocr, model, png, formula=False):
+    return hasattr(ocr, "path") and ocr.path(model, png, formula).exists()
+
+
+def space_words(latex):
+    """Gives back to the words of a formula the spaces math mode swallows.
+
+    glm-ocr writes "\\mathrm {i f} V": the formula displays "ifV". A space therefore follows and
+    precedes a lowercase word, unless it is on its own a subscript, a superscript or an argument
+    ("\\sigma_{\\mathrm{max}}"), and precedes a remark in parentheses ("= 0 (Arrhenius)").
+    """
+    def spaced(match):
+        if match.group(1).replace(" ", "") in OPERATORS:
+            return match.group(0)
+        before, after = latex[:match.start()].rstrip(), latex[match.end():].lstrip()
+        lead = "" if not before or before.endswith(("{", "&", "(", "\\\\", "\\ ")) else "\\ "
+        trail = "" if not after or after.startswith(("}", "&", ")", ",", ".", ";", "\\\\", "\\ ")) else "\\ "
+        return lead + match.group(0) + trail
+
+    latex = WORD_RE.sub(spaced, latex)
+    return REMARK_RE.sub(r"\\ (", latex)
+
+
+# A word of a sentence: lowercase letters, or a capital and two more ("Rx", "By" are symbols).
+PROSE_WORD_RE = re.compile(r"(?:[a-z]{2,}|[A-Z][a-z]{2,})(?:-[a-z]+)*[,.;:]?")
+# In an array, MathJax sets each cell in text style: the limits of a sum move beside it, fractions shrink.
+ARRAY_RE = re.compile(r"(\\begin\s*\{(?:array|cases)\}(?:\s*\{[^{}]*\})?)(.*?)(\\end\s*\{(?:array|cases)\})", re.S)
+LARGE_RE = re.compile(r"\\(?:sum|prod|int|oint|frac|lim)(?![A-Za-z])")
+# A long arrow over a single letter is wider than the letter and overhangs the "d" before it.
+ARROW_RE = re.compile(r"\\overrightarrow\s*\{\s*(\\mathbf\s*\{\s*[A-Za-z0-9]\s*\}|\\[A-Za-z]+|[A-Za-z0-9])\s*\}")
+# Even the short arrow leans left over an upright letter and touches a differential "d" glued to it.
+DIFFERENTIAL_RE = re.compile(r"(?<![\\A-Za-z])d\s*(?=\\vec(?![A-Za-z]))")
+
+
+def displayed(latex):
+    """A formula's LaTeX, displayed as the PDF prints it: large operators in arrays, short arrows."""
+    latex = DIFFERENTIAL_RE.sub(r"d \\, ", ARROW_RE.sub(r"\\vec {\1}", latex))
+
+    def cells(match):
+        body = match.group(2)
+        if not LARGE_RE.search(body) or r"\displaystyle" in body:
+            return match.group(0)
+        body = re.sub(r"\\\\(?!\s*$)\s*", r"\\\\ \\displaystyle ", body)
+        body = re.sub(r"(?<!\\)&\s*", r"& \\displaystyle ", body)
+        # A rule opens its row: the style goes after it.
+        body = re.sub(r"\\displaystyle (\\hline|\\cline\s*\{[^{}]*\})\s*", r"\1 \\displaystyle ", body)
+        return f"{match.group(1)} \\displaystyle {body.lstrip()}{match.group(3)}"
+
+    return ARRAY_RE.sub(cells, latex)
+
+
+def block_formula(text):
+    """A model's answer to a lone formula, between "$$". Empty if it is unusable."""
+    text = clean_model_output(text)
+    # Two equations in the same box sometimes come back as two blocks: they are kept as they are.
+    blocks = re.findall(r"\$\$(.+?)\$\$", text, re.S)
+    if len(blocks) > 1 and not re.sub(r"\$\$.+?\$\$", "", text, flags=re.S).strip():
+        blocks = [displayed(space_words(" ".join(block.split()))) for block in blocks]
+        return "" if any(not block or "$" in block for block in blocks) else "\n\n".join(f"$${b}$$" for b in blocks)
+    inner = re.fullmatch(r"\${1,2}(.+?)\${1,2}", text, re.S)
+    inner = space_words(" ".join((inner.group(1) if inner else text).split()))
+    # A dollar left over: several formulas, or text around them. Nothing safe to draw from it.
+    return "" if not inner or "$" in inner else f"$${displayed(inner)}$$"
+
+
+def place_formulas(text, formulas):
+    """Replaces in the PDF's text the image of each formula, and its broken text, with its LaTeX.
+
+    `formulas` maps the box index to its LaTeX. Returns None if a formula did not find
+    its place: better then to reread the whole page than to lose it.
+    """
+    lines, out, placed = text.split("\n"), [], set()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        match = IMAGE_RE.search(line)
+        index = image_index(match.group(1)) if match else None
+        if index in formulas and index not in placed:
+            out.append(line.replace(match.group(0), formulas[index]))
+            placed.add(index)
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            if j < len(lines) and lines[j].startswith("<!-- Start of picture text"):
+                while j < len(lines) - 1 and "End of picture text" not in lines[j]:
+                    j += 1
+                i = j
+        else:
+            out.append(line)
+        i += 1
+    return "\n".join(out) if placed == set(formulas) else None
+
+
+def formula_pieces(page):
+    """Box index → its parts: the box itself, or its formulas and the lines of text between them."""
+    return {index: page.formula_parts.get(index, [("formula", zone)]) for index, zone in page.formula_boxes.items()}
+
+
+def read_formulas(page, pngs, model, ocr):
+    """Has the formulas of a page read one by one. Returns its text, or None, and the number of calls.
+
+    `pngs` are the images of the formulas of `formula_pieces`, in order. The PDF's text does not
+    go through the model: it can be neither lost nor rewritten. And a lone formula reads in a
+    few seconds, where the whole page takes a hundred.
+    """
+    formulas, calls, images = {}, 0, iter(pngs)
+    for index, parts in formula_pieces(page).items():
+        read = []
+        for kind, part in parts:
+            if kind == "text":
+                read.append(part)
+                continue
+            calls += 1
+            text, truncated = ocr(model, next(images), True)
+            latex = "" if truncated else block_formula(text)
+            if not latex:
+                return None, calls
+            read.append(latex)
+        formulas[index] = "\n\n".join(read)
+    return place_formulas(page.text, formulas), calls
+
+
+class TableReader(html.parser.HTMLParser):
+    """The rows of a simple HTML table, as glm-ocr renders it."""
+
+    def __init__(self):
+        super().__init__()
+        self.rows, self.cell, self.merged = [], None, False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "tr":
+            self.rows.append([])
+        elif tag in ("td", "th") and self.rows:
+            self.cell = []
+            # A merged cell has no equivalent in a Markdown table.
+            self.merged |= any(name in ("rowspan", "colspan") and value not in (None, "1") for name, value in attrs)
+        elif tag == "br" and self.cell is not None:
+            self.cell.append(" ")
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self.cell is not None:
+            self.rows[-1].append(" ".join("".join(self.cell).split()).replace("|", r"\|"))
+            self.cell = None
+
+    def handle_data(self, data):
+        if self.cell is not None:
+            self.cell.append(data)
+
+
+def table_cells(line):
+    return re.split(r"(?<!\\)\|", line.strip().strip("|"))
+
+
+def table_shape(markdown):
+    """Number of rows, rule excluded, and of columns of a Markdown table."""
+    rows = [line for line in markdown.splitlines()
+            if line.strip().startswith("|") and not TABLE_RULE_RE.fullmatch(line.strip())]
+    return len(rows), len(table_cells(rows[0])) if rows else 0
+
+
+def table_markdown(text):
+    """The Markdown table a model's answer to a lone table carries. Empty if it is unusable."""
+    text = clean_model_output(text)
+    if "<table" in text.lower():
+        reader = TableReader()
+        reader.feed(text)
+        rows = [row for row in reader.rows if row]
+        if reader.merged or len(rows) < 2 or len({len(row) for row in rows}) != 1:
+            return ""
+        lines = ["|" + "|".join(row) + "|" for row in rows]
+        return "\n".join([lines[0], "|" + "---|" * len(rows[0]), *lines[1:]])
+    lines = [line.strip() for line in text.splitlines() if line.strip().startswith("|")]
+    return "\n".join(lines) if len(lines) >= 3 else ""
+
+
+def table_refusal(native, table, expected=None):
+    """Why a model's reading of a table does not replace the PDF's; empty if it does.
+
+    The word count is not enough: a model can slide a cell from one row to another
+    without losing a single word (seen with Mistral on 04/12/2026). The shape must stay the same.
+    """
+    if not table:
+        return "unusable"
+    if table_shape(table) != table_shape(native):
+        (rows, columns), (found_rows, found_columns) = table_shape(native), table_shape(table)
+        return f"of a different shape ({found_rows} rows × {found_columns} columns instead of {rows} × {columns})"
+    expected = collections.Counter(all_words(native)) if expected is None else expected
+    missing = sorted((expected - collections.Counter(all_words(table))).elements())
+    # A number cannot be lost: in a table of values, ".42788" read as "4.2788" costs only
+    # one word in two hundred, and corrupts the data (seen with Mistral on 04/12/2026).
+    numbers = [word for word in missing if word.isdigit()]
+    if numbers:
+        return "unfaithful, it lacks " + ("the numbers " if len(numbers) > 1 else "the number ") + " ".join(numbers[:6])
+    total = sum(expected.values())
+    if total and len(missing) / total > MAX_LOSS:
+        return f"incomplete, it lacks {len(missing)} words out of {total}"
+    return ""
+
+
+def read_tables(pdf_page, page, text, model, ocr):
+    """Has the tables with formulas of a page reread. Returns the text, the number of calls and of tables replaced.
+
+    The direct reading flattens a fraction in a cell ("υr= υ<br>υ0"); a model gives it back
+    in LaTeX. Its reading replaces the PDF's table only if it keeps its shape and its words.
+    """
+    calls = replaced = 0
+    for zone, native, expected in page.table_boxes.values():
+        if text.count(native) != 1:
+            page.notes.append("table with formulas not found in the text: left as read in the PDF")
+            continue
+        calls += 1
+        answer, truncated = ocr(model, formula_png(pdf_page, zone), TABLE)
+        refusal = table_refusal(native, "" if truncated else table_markdown(answer), expected)
+        if refusal:
+            page.notes.append(f"table with formulas left as read in the PDF: reading by {model} {refusal}")
+            continue
+        text = text.replace(native, table_markdown(answer))
+        replaced += 1
+    return text, calls, replaced
+
+
+def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True):
+    """Has a model read the pages without text, and the formulas or the pages that carry them."""
+    todo = [page for page in pages if page.reason]
+    chosen = [models["scan" if page.reader == UNREAD else "formulas"] for page in todo]
+    if ocr is not None and todo:
+        log(f"  {len(todo)} pages to read by a model: "
+            + ", ".join(f"{count} by {model}" for model, count in collections.Counter(chosen).items()))
+    durations = collections.defaultdict(list)
+    unreachable = False
+    reused = 0
+    for done, (page, model) in enumerate(zip(todo, chosen), 1):
+        scan = page.reader == UNREAD
+        if ocr is None or unreachable:
+            if not scan:
+                page.notes.append(f"{page.reason}: page left as read in the PDF, without a model")
+            continue
+        started = time.monotonic()
+        hits, calls = getattr(ocr, "hits", 0), 0
+        pdf_page = doc[page.number - 1]
+        try:
+            zoned, replaced = None, 0
+            if zones and page.reason in ("formulas", "tables with formulas"):
+                pngs = [formula_png(pdf_page, zone) for parts in formula_pieces(page).values()
+                        for kind, zone in parts if kind == "formula"]
+                boxes = page.table_boxes if tables else {}
+                first = ((pngs[0], True) if pngs else
+                         (formula_png(pdf_page, next(iter(boxes.values()))[0]), TABLE) if boxes else None)
+                if first and not kept(ocr, model, *first):
+                    what = " and ".join(f"{count} {name}" for count, name in ((len(pngs), "formula(s)"),
+                                                                              (len(boxes), "table(s)")) if count)
+                    log(f"  {model}: reading {what} on p. {page.number} ({done}/{len(todo)})…")
+                zoned, calls = read_formulas(page, pngs, model, ocr) if page.formula_boxes else (page.text, 0)
+                if zoned is None:
+                    page.notes.append("a formula read alone is unusable: whole page sent to the model")
+                elif boxes:
+                    zoned, more, replaced = read_tables(pdf_page, page, zoned, model, ocr)
+                    calls += more
+            if zoned is None:
+                png = pdf_page.get_pixmap(dpi=dpi).tobytes("png")
+                if not kept(ocr, model, png):
+                    log(f"  {model}: reading p. {page.number} ({done}/{len(todo)})…")
+                calls += 1
+                text, truncated = ocr(model, png)
+                text = clean_model_output(text)
+        except Exception as error:  # network, missing model, unreadable answer: the conversion goes on
+            page.notes.append(f"reading by {model} failed ({error})")
+            # Server unreachable or frozen (timeout, TimeoutError): no point waiting a timeout
+            # per remaining page. An HTTP error (missing model…) only applies to this page.
+            unreachable = isinstance(error, OSError) and not isinstance(error, urllib.error.HTTPError)
+            continue
+        if not calls:
+            pass  # nothing was asked of the model: a table not found in the text
+        elif getattr(ocr, "hits", 0) - hits == calls:
+            # A reused reading says nothing about a model's time: it stays out of the estimate.
+            reused += 1
+            log(f"  {model}: p. {page.number} taken from an earlier reading ({done}/{len(todo)})")
+        else:
+            durations[model].append(time.monotonic() - started)
+            left = f"; {remaining(durations, chosen[done:])}" if done < len(todo) else ""
+            log(f"  {model}: p. {page.number} read in {durations[model][-1]:.0f} s{left}")
+        if zoned is not None:
+            # The text stays the PDF's: only the formulas come from the model, nothing to compare.
+            if page.formula_boxes:
+                page.text, page.reader, page.reason = zoned, model, "formulas, read one by one"
+            elif replaced:
+                page.text, page.reader, page.reason = zoned, model, "tables with formulas, read one by one"
+            continue  # otherwise the page stays as read in the PDF, and its notes say why
+        if truncated:
+            page.notes.append(f"answer from {model} truncated, the end of the page may be missing")
+        if scan:
+            if text:
+                page.text, page.reader = text, model
+            continue
+        missing, total = lost_words(page.text, text)
+        numbers = [word for word in missing if word.isdigit()]
+        if numbers:
+            # A wrong value costs only one word: it would pass under the threshold, and corrupt the note.
+            page.notes.append(f"reading by {model} rejected, it lacks "
+                              + ("the numbers " if len(numbers) > 1 else "the number ") + " ".join(numbers[:6])
+                              + ": PDF text kept")
+            continue
+        if total and len(missing) / total > MAX_LOSS:
+            page.notes.append(
+                f"reading by {model} rejected, it lacks {len(missing)} words out of {total}: PDF text kept")
+            continue
+        page.text, orphans = anchor_images(text, page.text, page.formula_boxes)
+        page.reader = model
+        if orphans:
+            page.notes.append(f"{orphans} figure(s) put at the end of the page for want of an anchor")
+    if reused:
+        log(f"  {reused} page(s) taken from earlier readings, without calling the model")
+
+
+# --- structure ---------------------------------------------------------------------
+
+
+def find_title(lines, title, start):
+    """Looks for a bookmark's title from line `start` on. Returns (start, end) or None."""
+    key = norm(title)
+    if not key:
+        return None
+    texts = [(i, norm(line)) for i, line in enumerate(lines)
+             if i >= start and isinstance(line, str) and line.strip() and not NOT_A_TITLE_RE.match(line)]
+    # A line set as a heading wins over an identical line of running text.
+    for headings_only in (True, False):
+        for n, (i, text) in enumerate(texts):
+            if headings_only and not HEADING_RE.match(lines[i]):
+                continue
+            if text == key:
+                return i, i + 1
+            # A long title is cut over two lines by the layout.
+            if n + 1 < len(texts) and key.startswith(text) and text + texts[n + 1][1] == key:
+                return i, texts[n + 1][0] + 1
+    near = [(similarity(key, text), i) for i, text in texts if 0.7 < len(text) / len(key) < 1.4]
+    if near and max(near)[0] >= 0.85:
+        return max(near)[1], max(near)[1] + 1
+    return None
+
+
+def demote(line):
+    """Turns back into bold a heading the bookmarks do not know ("Note:", caption, step)."""
+    match = re.match(r"^#{1,6}\s+(.*?)\s*$", line)
+    if not match:
+        return line
+    text = match.group(1).replace("**", "").strip()
+    return f"**{text}**" if text else ""
+
+
+def mark_headings(text, bookmarks):
+    """Replaces in a page the title of each bookmark with the bookmark's index.
+
+    `bookmarks` lists the (index, title) of the page's bookmarks, in order. A bookmark
+    whose title cannot be found is placed where the search had got to. Returns the
+    lines — text, or bookmark index — and the indices of the bookmarks not found.
+    """
+    lines = text.split("\n")
+    position, missing = 0, []
+    for index, title in bookmarks:
+        found = find_title(lines, title, position)
+        if found:
+            lines[found[0]:found[1]] = [index]
+            position = found[0] + 1
+        else:
+            lines.insert(position, index)
+            missing.append(index)
+            position += 1
+    return [line if isinstance(line, int) else demote(line) for line in lines], missing
+
+
+def split_sections(stream, toc, level, first_page):
+    """Opens a section at each bookmark of level `level` or less."""
+    sections = [Section(None, first_page)]
+    for page, line in stream:
+        if isinstance(line, int) and toc[line][0] <= level:
+            sections.append(Section(line, page))
+        sections[-1].items.append((page, line))
+    return sections
+
+
+def render(section, toc):
+    """Text of a section: headings at the level relative to the one that opens it, page markers."""
+    base = toc[section.bookmark][0] if section.bookmark is not None else 1
+    out, current = [], None
+    for page, line in section.items:
+        new_page, current = page != current, page
+        marker = [f"<!-- p. {page} -->", ""] if new_page else []
+        if isinstance(line, int):
+            depth = min(max(toc[line][0] - base + 1, 1), 6)
+            out += ["", "#" * depth + " " + " ".join(toc[line][1].split()), "", *marker]
+        else:
+            out += [*marker, line.rstrip()]
+    # Blank lines merge into one, except in a code block, where they count.
+    kept, in_code = [], False
+    for line in out:
+        if line.lstrip().startswith("```"):
+            in_code = not in_code
+        if in_code or line or (kept and kept[-1]):
+            kept.append(line)
+    return "\n".join(kept).strip("\n") + "\n"
+
+
+def fold_preamble(sections):
+    """Puts under the first heading what precedes it on its page (a cover logo)."""
+    if len(sections) > 1 and sections[0].bookmark is None:
+        first, second = sections[:2]
+        if all(page == second.page for page, _ in first.items):
+            second.items[1:1] = first.items
+            del sections[0]
+    return sections
+
+
+def has_text(section):
+    return any(isinstance(line, int) or line.strip() for _, line in section.items)
+
+
+def link(filename, label):
+    # A lone bracket in a bookmark title ("Note] end") would close the link's label.
+    label = re.sub(r"([\\\[\]])", r"\\\1", label)
+    return f"[{label}]({urllib.parse.quote(filename)})"
+
+
+def index_note(title, pdf, sections, toc, marked, report):
+    """The entry note: contents linked to the files, and the conversion report."""
+    opened = {section.bookmark: section for section in sections}
+    lines = [f"# {title}", "", "## Contents", ""]
+    if None in opened:
+        section = opened[None]
+        lines.append(f"- {link(section.filename, pathlib.Path(section.filename).stem)} — p. {section.page}")
+    for index in sorted(marked):
+        depth, name, page = toc[index][:3]
+        name = " ".join(name.split())
+        label = link(opened[index].filename, name) if index in opened else name
+        lines.append(f"{'  ' * (depth - 1)}- {label} — p. {page}")
+    today = datetime.date.today().isoformat()
+    lines += ["", "## Conversion", "",
+              f"- Source: `{pdf.name}`, converted on {today} by pdf2md {__version__}"]
+    lines += [("  " if line.startswith("  ") else "") + "- " + line.strip() for line in report.lines()]
+    return "\n".join(lines) + "\n"
+
+
+# --- review ------------------------------------------------------------------------
+
+REVIEW_STYLE = """
+body { font: 15px/1.5 system-ui, sans-serif; margin: 2rem; color: #1c1c1c; background: #fafafa; }
+h1 { font-size: 1.4rem; } h2 { font-size: 1.1rem; margin: 0 0 .4rem; }
+.summary, section { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 1rem; margin: 0 0 1.2rem; }
+.sides { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1rem; align-items: start; }
+.sides img { width: 100%; border: 1px solid #ccc; }
+.text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; }
+.notes { margin: .2rem 0 .8rem; padding-left: 1.2rem; color: #8a3b00; }
+.missing { color: #a00000; }
+@media (max-width: 900px) { .sides { grid-template-columns: 1fr; } }
+"""
+# Formulas are displayed if the browser reaches this script; otherwise their LaTeX stays readable as is.
+# Rendered as SVG: in CHTML, horizontal braces depend on a font that not every browser
+# loads, and they disappeared (seen on 04/12/2026).
+REVIEW_MATH = """<script>window.MathJax = {tex: {inlineMath: [['$', '$']]}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>"""
+
+
+def write_review(doc, pdf, pages, sections, report, files, folder):
+    """Writes the report for a program, and the review of the flagged pages for an eye.
+
+    A word check does not see a badly closed root or a lost sign: only the page next
+    to its converted text shows it, without reopening the PDF.
+    """
+    by_page = collections.defaultdict(list)
+    for section in sections:
+        for number in dict.fromkeys(number for number, _ in section.items):
+            by_page[number].append(section.filename)
+    flagged = [page for page in pages if page.reader != "pdf" or page.missing
+               or any(note != "blank page" for note in page.notes)]
+    (folder / "pages").mkdir(parents=True, exist_ok=True)
+    data = {
+        "pdf2md": __version__, "pdf": str(pdf), "output": str(report.out),
+        "date": datetime.datetime.now().isoformat(timespec="seconds"),
+        "code": 2 if report.unread else 0, "pages": report.pages, "files": files, "images": report.images,
+        "bookmarks": report.bookmarks, "pdf_bookmarks": report.toc,
+        "misplaced_bookmarks": [{"title": title, "page": number} for title, number in report.misplaced],
+        "unread_pages": report.unread, "flagged_pages": [page.number for page in flagged],
+        "details": [{"page": page.number, "reader": page.reader, "reason": page.reason, "notes": page.notes,
+                     "missing_words": page.missing, "files": by_page[page.number]} for page in pages],
+    }
+    (folder / "report.json").write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n",
+                                        encoding="utf-8", newline="\n")
+    escape = html.escape
+    body = [f"<h1>Review of {escape(pdf.name)}</h1>",
+            '<div class="summary">' + "<br>".join(escape(line) for line in report.lines()[:4])
+            + f"<br>{len(flagged)} page(s) to review out of {report.pages}.</div>"]
+    for page in flagged:
+        name = f"pages/p{page.number:04d}.jpg"
+        (folder / name).write_bytes(doc[page.number - 1].get_pixmap(dpi=REVIEW_DPI).tobytes("jpeg", jpg_quality=75))
+        reader = page.reader if page.reader in ("pdf", UNREAD) else f"{page.reader} ({page.reason})"
+        body.append(f'<section id="p{page.number}"><h2>p. {page.number} — {escape(reader)}'
+                    f' — {escape(", ".join(by_page[page.number]))}</h2>')
+        if page.notes:
+            body.append('<ul class="notes">' + "".join(f"<li>{escape(note)}</li>" for note in page.notes) + "</ul>")
+        if page.missing:
+            body.append(f'<p class="missing">PDF words missing: {escape(" ".join(page.missing))}</p>')
+        body.append(f'<div class="sides"><img loading="lazy" src="{name}" alt="page {page.number}">'
+                    f'<div class="text">{escape(page.text)}</div></div></section>')
+    page_html = (f'<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
+                 f"<title>Review of {escape(pdf.name)}</title><style>{REVIEW_STYLE}</style>\n{REVIEW_MATH}</head>\n"
+                 "<body>\n" + "\n".join(body) + "\n</body></html>\n")
+    (folder / "review.html").write_text(page_html, encoding="utf-8", newline="\n")
+
+
+# --- conversion --------------------------------------------------------------------
+
+
+def convert(pdf, out=None, level=1, pages=None, ocr_pages=None, ocr=None, models=None,
+            dpi=150, overwrite=False, log=print, zones=True, review=None, tables=True):
+    """Converts `pdf` into the folder `out`. `ocr(model, png)` returns (text, truncated), or None.
+
+    With `zones`, formulas are read one by one: `ocr(model, png, True)` then receives
+    the image of a lone formula.
+    """
+    pdf = pathlib.Path(pdf)
+    out = pathlib.Path(out) if out else pdf.with_suffix("")
+    models = models or MODELS
+    if out.exists() and not out.is_dir():
+        raise NotADirectoryError(f"{out} is a file: the output must be a folder")
+    if out.exists() and any(out.iterdir()) and not overwrite:
+        raise FileExistsError(f"{out} exists and is not empty (--overwrite to write over it)")
+
+    doc = pymupdf.open(pdf)
+    try:
+        return convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, log, zones, review, tables)
+    finally:
+        doc.close()
+
+
+def classify(pdf_page):
+    """"text", "scan" (a large image, barely any text) or "blank"."""
+    if len(pdf_page.get_text().strip()) >= MIN_CHARS:
+        return "text"
+    area = abs(pdf_page.rect)
+    covered = sum(abs(pymupdf.Rect(info["bbox"]) & pdf_page.rect) for info in pdf_page.get_image_info())
+    if area and covered / area >= SCAN_COVER:
+        return "scan"
+    if pdf_page.get_text().strip():
+        return "text"  # a few lone words, "Part II": they are kept
+    if pdf_page.get_image_info() or pdf_page.get_drawings():
+        return "scan"  # a figure without text: only a model can read it
+    return "blank"
+
+
+def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, log, zones=True, review=None, tables=True):
+    numbers = parse_pages(pages, doc.page_count) if pages else list(range(1, doc.page_count + 1))
+    if not numbers:
+        raise ValueError(f"no page to convert: the PDF has {doc.page_count}, --pages asks for \"{pages}\"")
+    forced = set(parse_pages(ocr_pages, doc.page_count)) if ocr_pages else set()
+    if ocr_pages and not forced & set(numbers):
+        raise ValueError(f"--ocr-pages \"{ocr_pages}\" selects no converted page")
+    toc = doc.get_toc()
+    slug = slugify(pdf.stem)
+    report = Report(out, pages=len(numbers))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # Images go through a temporary folder: only those the final text cites
+        # are copied, and nothing has to be deleted in the output folder.
+        kinds = {n: classify(doc[n - 1]) for n in numbers}
+        scans = [n for n in numbers if kinds[n] == "scan"]
+        blanks = [n for n in numbers if kinds[n] == "blank"]
+        log(f"{pdf.name}: {len(numbers)} pages, of which {len(scans)} without text and {len(blanks)} blank; "
+            f"{len(toc)} bookmarks")
+        by_number, sources = read_native(doc, [n for n in numbers if kinds[n] == "text"], tmp, slug, dpi, log)
+        for number in scans:
+            by_number[number] = Page(number, f"*Page {number}: image without text, not converted.*",
+                                     reader=UNREAD, reason="page without text")
+        for number in blanks:  # nothing to read: neither a model, nor "unread"
+            by_number[number] = Page(number, "", notes=["blank page"])
+        ordered = [by_number[n] for n in numbers]
+        for page in ordered:
+            # The request comes before detected formulas: it is the one that gets the whole page,
+            # the only way to catch an inline formula the layout did not see.
+            if page.reader == "pdf" and page.number in forced and kinds[page.number] != "blank":
+                # On a blank page, a model can only invent: it stays flagged, nothing more.
+                page.reason = "reading requested"
+            elif page.reader == "pdf" and page.formula_boxes:
+                page.reason = "formulas"
+            elif page.reader == "pdf" and page.table_boxes and zones and tables:
+                page.reason = "tables with formulas"
+        read_with_models(doc, ordered, models, ocr, dpi, log, zones, tables)
+        for page in ordered:
+            drop_unknown_images(page, sources)
+        for page in ordered:
+            if page.expected is None or page.reader == UNREAD:
+                continue
+            missing = page.missing = sorted((page.expected - collections.Counter(all_words(page.text))).elements())
+            if missing:
+                page.notes.append(f"{len(missing)} PDF word(s) missing from the converted text: "
+                                  + " ".join(missing[:12]) + (" …" if len(missing) > 12 else ""))
+
+        on_page = collections.defaultdict(list)
+        for index, (_, title, number, *_) in enumerate(toc):
+            on_page[number].append((index, title))
+        stream, marked = [], set()
+        for page in ordered:
+            if toc:
+                lines, missing = mark_headings(page.text, on_page[page.number])
+                marked.update(index for index, _ in on_page[page.number])
+                report.misplaced += [(" ".join(toc[i][1].split()), page.number) for i in missing]
+            else:
+                lines = page.text.split("\n")
+            stream += [(page.number, line) for line in lines]
+            if page.reader == UNREAD:
+                report.unread.append(page.number)
+            elif page.reader != "pdf":
+                report.by_model.append((page.number, page.reader, page.reason))
+            report.notes += [(page.number, note) for note in page.notes]
+        report.bookmarks, report.toc = len(marked), len(toc)
+
+        sections = [s for s in fold_preamble(split_sections(stream, toc, level, numbers[0])) if has_text(s)]
+        width = len(str(len(sections)))
+        index_name = f"{safe_name(out.name)}.md"
+        for order, section in enumerate(sections, 0 if sections and sections[0].bookmark is None else 1):
+            if section.bookmark is None and not toc:
+                name = pdf.stem
+            elif section.bookmark is None:
+                # "Front matter" only suits an extract that starts at the beginning of the PDF.
+                name = "Front matter" if section.page == 1 else "Start of the extract"
+            else:
+                name = toc[section.bookmark][1]
+            section.filename = f"{order:0{width}d} - {safe_name(name)}.md"
+            # A folder named like a section ("3 - Installation") would give its name to the
+            # entry note, which would overwrite the section; case matters for Windows.
+            if section.filename.casefold() == index_name.casefold():
+                section.filename = f"{order:0{width}d} - {safe_name(name)} (section).md"
+
+        title = " ".join((doc.metadata.get("title") or "").split()) or pdf.stem
+        texts = {section.filename: render(section, toc) for section in sections}
+        cited = sorted({name for text in texts.values() for name in IMAGE_RE.findall(text) if name in sources})
+        report.files, report.images = len(texts) + 1, len(cited)
+        texts[index_name] = index_note(title, pdf, sections, toc, marked, report)
+
+        out.mkdir(parents=True, exist_ok=True)
+        if cited:
+            (out / "images").mkdir(exist_ok=True)
+        for name in cited:
+            shutil.copyfile(pathlib.Path(tmp) / sources[name], out / "images" / name)
+        for filename, text in texts.items():
+            (out / filename).write_text(text, encoding="utf-8", newline="\n")
+        if review:
+            write_review(doc, pdf, ordered, sections, report, sorted(texts), pathlib.Path(review))
+    return report
+
+
+def positive(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"a positive integer is expected, not {value}")
+    return number
+
+
+def resolution(value):
+    # A US page at 1500 dpi already weighs 630 MB in memory; above 600, nothing reads better.
+    number = positive(value)
+    if number > MAX_DPI:
+        raise argparse.ArgumentTypeError(f"at most {MAX_DPI} dpi, not {value}")
+    return number
+
+
+def reader(args, environ=None):
+    """The reader the command line asks for: (ocr, models, notice)."""
+    environ = os.environ if environ is None else environ
+    given = {"formulas": args.formula_model, "scan": args.scan_model}
+    if not args.api:
+        url = args.ollama if "://" in args.ollama else "http://" + args.ollama
+        models = {role: given[role] or MODELS[role] for role in MODELS}
+        ocr = ((lambda model, png, formula=False: ask_ollama(url, model, png, formula=formula))
+               if args.ocr == "auto" else None)
+        return ocr, models, ""
+    if args.ocr != "auto":
+        return None, MODELS, ""
+    url, variable = SERVICES.get(args.api.lower(), (args.api, API_KEY_VARIABLE))
+    if "://" not in url:
+        raise ValueError(f"--api \"{args.api}\" is neither an address nor a known service ({', '.join(SERVICES)})")
+    # The default models are Ollama's: a service does not know them under that name.
+    only = given["formulas"] or given["scan"]
+    if not only:
+        raise ValueError("with --api, name the model with --formula-model or --scan-model "
+                         "(one is enough for both)")
+    key = environ.get(variable, "").strip()
+    if not key and args.api.lower() in SERVICES:
+        raise ValueError(f"the key for {args.api} is expected in the environment variable {variable}")
+    models = {role: given[role] or only for role in MODELS}
+    host = urllib.parse.urlsplit(url).hostname
+    notice = f"Pages to be read by a model are sent to {host}: they leave this machine."
+    return (lambda model, png, formula=False: ask_api(url, key, model, png, formula=formula)), models, notice
+
+
+class Parser(argparse.ArgumentParser):
+    """An argparse that exits with 1: code 2 is reserved for unread pages."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(1, f"Error: {message}\n")
+
+
+# The French options of versions up to 0.8 stay accepted for a while, hidden from --help.
+DEPRECATED_OPTIONS = {
+    "--sortie": "--output", "--niveau": "--level", "--pages-ocr": "--ocr-pages", "--formules": "--formulas",
+    "--tableaux": "--tables", "--modele-formules": "--formula-model", "--modele-scan": "--scan-model",
+    "--ecraser": "--overwrite", "--revue": "--review", "--sans-cache": "--no-cache",
+}
+DEPRECATED_VALUES = {("--ocr", "non"): "no"}
+
+
+def modernise(argv, warn):
+    """Rewrites the French options of `argv` into their English names, and warns once for each."""
+    out, warned, previous = [], set(), None
+    for k, arg in enumerate(argv):
+        if arg == "--":  # what follows is positional, even if it looks like an option
+            return out + argv[k:]
+        name, equals, value = arg.partition("=")
+        if name in DEPRECATED_OPTIONS:
+            new = DEPRECATED_OPTIONS[name]
+            if name not in warned:
+                warn(f"pdf2md: {name} is deprecated, use {new}")
+                warned.add(name)
+            arg, name = new + equals + value, new
+        if equals and (name, value) in DEPRECATED_VALUES:
+            old, value = value, DEPRECATED_VALUES[name, value]
+            warn(f"pdf2md: {name} {old} is deprecated, use {name} {value}")
+            arg = f"{name}={value}"
+        elif (previous, arg) in DEPRECATED_VALUES:
+            old, arg = arg, DEPRECATED_VALUES[previous, arg]
+            warn(f"pdf2md: {previous} {old} is deprecated, use {previous} {arg}")
+        out.append(arg)
+        previous = name if not equals else None
+    return out
+
+
+def main(argv=None):
+    # The Windows console is not UTF-8 by default: to set before argparse, which writes
+    # the help and its errors.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    argv = modernise(sys.argv[1:] if argv is None else list(argv), lambda message: print(message, file=sys.stderr))
+    parser = Parser(
+        description="Converts a PDF into a folder of Markdown notes, images included.")
+    parser.add_argument("pdf", type=pathlib.Path)
+    parser.add_argument("-o", "--output", type=pathlib.Path,
+                        help="output folder (default: next to the PDF, named after it)")
+    parser.add_argument("--level", type=positive, default=1,
+                        help="bookmark level that opens a new file (default: 1, one file per chapter)")
+    parser.add_argument("--pages", help="pages to convert, for example 1-40,78 (default: all)")
+    parser.add_argument("--ocr", choices=["auto", "no"], default="auto",
+                        help="auto: a model reads the pages without text and the pages with formulas; no: never")
+    parser.add_argument("--ocr-pages", help="pages to send whole to the model, even without a detected formula")
+    parser.add_argument("--formulas", choices=["zones", "page"], default="zones",
+                        help="zones: the model reads each formula alone, the text stays the PDF's; "
+                             "page: it rereads the whole page (default: zones)")
+    parser.add_argument("--tables", choices=["zones", "pdf"], default="zones",
+                        help="zones: the model rereads on their own the tables that carry formulas, and its reading "
+                             "is kept only if it has the shape and the words of the table; pdf: never "
+                             "(default: zones)")
+    parser.add_argument("--ollama", default=os.environ.get("OLLAMA_HOST") or "http://localhost:11434",
+                        help="address of the Ollama server (default: $OLLAMA_HOST, otherwise localhost)")
+    parser.add_argument("--api", metavar="SERVICE|URL",
+                        help="reads through a remote service rather than Ollama: "
+                             + ", ".join(SERVICES) + ", or the address of an OpenAI-compatible API. "
+                             "The key is given through the environment, never as an argument")
+    parser.add_argument("--formula-model",
+                        help=f"model for the pages with formulas (default: {MODELS['formulas']} with Ollama)")
+    parser.add_argument("--scan-model",
+                        help=f"model for the pages without text (default: {MODELS['scan']} with Ollama)")
+    parser.add_argument("--dpi", type=resolution, default=150, help="resolution of the figures and of the pages sent to the model")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="writes over an existing folder, without deleting anything in it")
+    parser.add_argument("--cache", type=pathlib.Path,
+                        help="folder where the models' readings are kept, to resume a conversion "
+                             f"(default: $PDF2MD_CACHE, otherwise {cache_folder()})")
+    parser.add_argument("--review", type=pathlib.Path, metavar="DIR",
+                        help="writes into this folder, to choose outside a synchronised vault, report.json "
+                             "(the report for a program) and review.html (each flagged page, "
+                             "its image next to the converted text)")
+    parser.add_argument("--no-cache", action="store_true",
+                        help="neither reuse nor keep a reading: each page is read again by the model")
+    parser.add_argument("--version", action="version", version=f"pdf2md {__version__}")
+    args = parser.parse_args(argv)
+
+    # pymupdf4llm writes its messages to standard output, which an agent reads: they go to standard error.
+    pymupdf.set_messages(stream=sys.stderr)
+    try:
+        ocr, models, notice = reader(args)
+    except ValueError as error:
+        parser.error(str(error))
+    if notice:
+        print(notice, flush=True)
+    if ocr is not None and not args.no_cache:
+        ocr = Cached(ocr, args.cache or cache_folder(), args.api.lower() if args.api else args.ollama)
+    try:
+        report = convert(
+            args.pdf, args.output, level=args.level, pages=args.pages, ocr_pages=args.ocr_pages, ocr=ocr,
+            models=models,
+            dpi=args.dpi, overwrite=args.overwrite, log=lambda message: print(message, flush=True),
+            zones=args.formulas == "zones", review=args.review, tables=args.tables == "zones",
+        )
+    except (OSError, ValueError, RuntimeError, pymupdf.FileDataError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+    except MemoryError:
+        print("Error: not enough memory (try a lower --dpi)", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Conversion interrupted.", file=sys.stderr)
+        return 130
+    print(f"Written to {report.out}")
+    if args.review:
+        print(f"Review of the flagged pages: {args.review / 'review.html'}; report: {args.review / 'report.json'}")
+    for line in report.lines():
+        print(line)
+    return 2 if report.unread else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

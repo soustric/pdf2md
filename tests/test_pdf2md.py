@@ -1,0 +1,1380 @@
+"""Tests of pdf2md. The test PDF is made here: no real document is needed."""
+import pathlib
+import re
+import sys
+from unittest.mock import ANY
+
+import pymupdf
+import pytest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+import pdf2md  # noqa: E402
+
+BODY = "Le texte du chapitre parle de conduction et de convection dans un disque."
+
+
+def make_pdf(path, toc=True):
+    """Three pages: two chapters with text and figure, then an image page without text."""
+    doc = pymupdf.open()
+    picture = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 200, 120), False)
+    picture.set_rect(picture.irect, (200, 60, 60))
+
+    page = doc.new_page()
+    page.insert_text((72, 90), "Chapter 1: Alpha", fontsize=20)
+    page.insert_text((72, 130), BODY, fontsize=11)
+    page.insert_text((72, 300), "1.1. Detail: sub/part", fontsize=14)
+    page.insert_text((72, 330), "Un second paragraphe, sous le titre de detail.", fontsize=11)
+
+    page = doc.new_page()
+    page.insert_text((72, 90), "Chapter 2: Beta", fontsize=20)
+    page.insert_text((72, 130), "Figure 2.1: Un rectangle rouge", fontsize=11)
+    page.insert_image(pymupdf.Rect(72, 150, 272, 270), pixmap=picture)
+    page.insert_text((72, 320), "Le texte qui suit la figure du chapitre deux.", fontsize=11)
+
+    page = doc.new_page()
+    page.insert_image(page.rect, pixmap=picture)
+
+    if toc:
+        doc.set_toc([[1, "Chapter 1: Alpha", 1], [2, "1.1. Detail: sub/part", 1],
+                     [1, "Chapter 2: Beta", 2], [1, "Chapter 3: Gamma", 3]])
+    doc.save(path)
+
+
+def read(folder):
+    return {p.name: p.read_text(encoding="utf-8") for p in sorted(folder.glob("*.md"))}
+
+
+# --- pure functions ----------------------------------------------------------------
+
+
+def test_safe_name_removes_what_windows_and_obsidian_refuse():
+    assert pdf2md.safe_name('Chapter 2: A/B "x" [y] #z.') == "Chapter 2 A B x y z"
+    assert pdf2md.safe_name(" ... ") == "Untitled"
+
+
+def test_parse_pages():
+    assert pdf2md.parse_pages("3,1-2,9-12", 10) == [1, 2, 3, 9, 10]
+    assert pdf2md.parse_pages("9-12", 3) == [] and pdf2md.parse_pages("3-1", 3) == []
+    assert pdf2md.parse_pages("1-1000000000", 3) == [1, 2, 3]
+
+
+def test_mark_headings_finds_demotes_and_inserts():
+    text = "\n".join([
+        "fin du paragraphe précédent",
+        "## **2.1. Loads**",
+        "texte",
+        "### Note:",
+        "# A very long title that the layout",
+        "# cut in two lines",
+        "| Loads | x |",
+    ])
+    lines, missing = pdf2md.mark_headings(
+        text, [(4, "2.1. Loads"), (5, "A very long title that the layout cut in two lines"), (6, "Absent")])
+    assert lines == ["fin du paragraphe précédent", 4, "texte", "**Note:**", 5, 6, "| Loads | x |"]
+    assert missing == [6]
+
+
+def test_mark_headings_prefers_the_heading_over_an_identical_text_line():
+    lines, _ = pdf2md.mark_headings("Loads\n\n## Loads\n\nsuite", [(0, "Loads")])
+    assert lines == ["Loads", "", 0, "", "suite"]
+
+
+def test_render_uses_levels_relative_to_the_section():
+    toc = [[2, "2.1. Loads", 5], [3, "2.1.1. Heat  flow", 6]]
+    section = pdf2md.Section(0, 5, [(5, 0), (5, "texte"), (6, 1), (6, "suite")])
+    assert pdf2md.render(section, toc) == (
+        "# 2.1. Loads\n\n<!-- p. 5 -->\n\ntexte\n\n## 2.1.1. Heat flow\n\n<!-- p. 6 -->\n\nsuite\n")
+
+
+def test_lost_words_ignores_markup_and_picture_text():
+    native = ("The _Peclet_ number **MP**\n![](images/d-p0001-03.png)\n"
+              "<!-- Start of picture text -->\nSURF151<br><!-- End of picture text -->\nvalue 42")
+    missing, total = pdf2md.lost_words(native, "The Peclet number $Pe$ MP")
+    assert (missing, total) == (["42", "value"], 6)
+
+
+def test_anchor_images_follows_the_preceding_line_and_drops_formulas():
+    native = "\n".join([
+        "Premier paragraphe du texte.",
+        "![](images/d-p0001-02.png)",
+        "",
+        "<!-- Start of picture text -->",
+        "(4.1)<br><!-- End of picture text -->",
+        "**Figure 1: Le schéma**",
+        "",
+        "![](images/d-p0001-05.png)",
+        "Dernier paragraphe.",
+    ])
+    model = "Premier paragraphe du texte.\n$$a=b$$\nFigure 1: Le schéma\nDernier paragraphe."
+    text, orphans = pdf2md.anchor_images(model, native, dropped={2})
+    assert orphans == 0
+    assert text.split("\n") == [
+        "Premier paragraphe du texte.", "$$a=b$$", "Figure 1: Le schéma",
+        "", "![](images/d-p0001-05.png)", "", "Dernier paragraphe."]
+
+
+def test_clean_model_output():
+    assert pdf2md.clean_model_output("<|im_end|>```markdown\n# a\ntexte\n```") == "# a\ntexte"
+
+
+def test_all_words_cuts_indices_the_same_way_whatever_their_form():
+    assert pdf2md.all_words("12 ft<sup>2</sup> ![](images/d-p0001-03.png) H<sub>2</sub>O") == [
+        "12", "ft", "2", "h", "2", "o"]
+    assert pdf2md.all_words("ft2 H2O") == pdf2md.all_words("ft 2 H 2 O") == pdf2md.all_words("ft$^2$ H$_2$O")
+    assert pdf2md.all_words("3.5 l'énergie steady-state") == ["3", "5", "l", "énergie", "steady", "state"]
+
+
+def test_indices_do_not_count_as_lost_words():
+    assert pdf2md.lost_words("H<sub>2</sub>O et ft<sup>2</sup>", "H$_2$O et ft$^2$") == ([], 6)
+
+
+def test_render_keeps_blank_lines_inside_code_blocks():
+    section = pdf2md.Section(None, 1, [(1, "```"), (1, "a"), (1, ""), (1, ""), (1, "b"), (1, "```"), (1, ""), (1, ""),
+                                       (1, "suite")])
+    assert pdf2md.render(section, []) == "<!-- p. 1 -->\n\n```\na\n\n\nb\n```\n\nsuite\n"
+
+
+def test_leaders_of_a_printed_table_of_contents_are_collapsed():
+    assert pdf2md.LEADERS_RE.sub(" … ", "|1.1. Convection ......... 1|") == "|1.1. Convection … 1|"
+    assert pdf2md.LEADERS_RE.sub(" … ", "Version 2.5.1. Etc... fin") == "Version 2.5.1. Etc... fin"
+
+
+def test_what_precedes_the_first_title_on_its_page_is_folded_under_it():
+    cover = pdf2md.Section(None, 1, [(1, "![](images/d-p0001-00.png)")])
+    first = pdf2md.Section(0, 1, [(1, 0), (1, "texte")])
+    assert pdf2md.fold_preamble([cover, first]) == [first]
+    assert first.items == [(1, 0), (1, "![](images/d-p0001-00.png)"), (1, "texte")]
+    earlier = pdf2md.Section(None, 1, [(1, "avant-propos")])
+    later = pdf2md.Section(0, 2, [(2, 0)])
+    assert pdf2md.fold_preamble([earlier, later]) == [earlier, later]
+
+
+# --- full conversion ---------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def converted(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("pdf")
+    pdf = folder / "Mon guide (essai).pdf"
+    make_pdf(pdf)
+    calls = []
+
+    def ocr(model, png):
+        calls.append(model)
+        return "```markdown\n## Chapter 3: Gamma\n\nTexte lu sur l'image.\n```", False
+
+    report = pdf2md.convert(pdf, ocr=ocr, log=lambda message: None)
+    return pdf, report, calls
+
+
+def test_output_sits_next_to_the_pdf_with_one_file_per_chapter(converted):
+    pdf, report, _ = converted
+    out = pdf.with_suffix("")
+    assert report.out == out
+    assert sorted(read(out)) == [
+        "1 - Chapter 1 Alpha.md", "2 - Chapter 2 Beta.md", "3 - Chapter 3 Gamma.md", "Mon guide (essai).md"]
+
+
+def test_bookmarks_give_the_headings(converted):
+    pdf, report, _ = converted
+    notes = read(pdf.with_suffix(""))
+    first = notes["1 - Chapter 1 Alpha.md"]
+    assert first.startswith("# Chapter 1: Alpha\n\n<!-- p. 1 -->")
+    assert "\n## 1.1. Detail: sub/part\n" in first
+    assert "conduction et de convection" in first
+    assert re.findall(r"^#+ .*$", first, re.M) == ["# Chapter 1: Alpha", "## 1.1. Detail: sub/part"]
+    assert report.bookmarks == 4 and report.misplaced == []
+    assert report.notes == []  # no PDF word is missing
+
+
+def test_every_image_link_points_to_a_file(converted):
+    pdf, report, _ = converted
+    out = pdf.with_suffix("")
+    names = [name for text in read(out).values() for name in pdf2md.IMAGE_RE.findall(text)]
+    assert len(names) == report.images
+    assert sorted(names) == sorted(p.name for p in (out / "images").glob("*"))
+    assert all((out / "images" / name).stat().st_size > 0 for name in names)
+
+
+def test_page_without_text_goes_to_the_scan_model(converted):
+    pdf, report, calls = converted
+    third = read(pdf.with_suffix(""))["3 - Chapter 3 Gamma.md"]
+    assert calls == ["qwen3.6:35b"]
+    assert third.startswith("# Chapter 3: Gamma") and "Texte lu sur l'image." in third
+    assert report.by_model == [(3, "qwen3.6:35b", "page without text")] and report.unread == []
+
+
+def test_index_links_every_file_and_reports_the_conversion(converted):
+    pdf, _, _ = converted
+    index = read(pdf.with_suffix(""))["Mon guide (essai).md"]
+    assert "- [Chapter 1: Alpha](1%20-%20Chapter%201%20Alpha.md) — p. 1" in index
+    assert "  - 1.1. Detail: sub/part — p. 1" in index
+    assert "qwen3.6:35b (page without text) p. 3" in index
+
+
+def test_existing_folder_is_refused_without_overwrite(converted):
+    pdf, _, _ = converted
+    with pytest.raises(FileExistsError):
+        pdf2md.convert(pdf, log=lambda message: None)
+
+
+def test_finer_split_and_page_left_unread_without_model(tmp_path):
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    report = pdf2md.convert(pdf, tmp_path / "sortie", level=2, log=lambda message: None)
+    notes = read(tmp_path / "sortie")
+    assert "2 - 1.1. Detail sub part.md" in notes
+    assert notes["2 - 1.1. Detail sub part.md"].startswith("# 1.1. Detail: sub/part")
+    assert "1.1. Detail" not in notes["1 - Chapter 1 Alpha.md"]
+    assert report.unread == [3]
+    assert "image without text, not converted" in notes["4 - Chapter 3 Gamma.md"]
+
+
+def test_model_reading_that_loses_text_is_rejected(tmp_path):
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    report = pdf2md.convert(pdf, tmp_path / "sortie", ocr_pages="1", pages="1-2",
+                            ocr=lambda model, png: ("Chapter 1: Alpha", False), log=lambda message: None)
+    assert report.by_model == []
+    assert any("rejected" in note for _, note in report.notes)
+    assert "conduction" in read(tmp_path / "sortie")["1 - Chapter 1 Alpha.md"]
+
+
+def test_a_word_lost_on_the_way_is_reported(tmp_path):
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    reading = "\n\n".join(["## Chapter 1: Alpha", BODY.replace("convection", "$c$"),
+                           "## 1.1. Detail: sub/part", "Un second paragraphe, sous le titre de detail."])
+    report = pdf2md.convert(pdf, tmp_path / "sortie", ocr_pages="1", pages="1-2",
+                            ocr=lambda model, png: (reading, False), log=lambda message: None)
+    assert report.by_model == [(1, "glm-ocr", "reading requested")]
+    assert report.notes == [(1, "1 PDF word(s) missing from the converted text: convection")]
+    assert "- p. 1: 1 PDF word(s) missing" in read(tmp_path / "sortie")["sortie.md"]
+
+
+def test_pdf_without_bookmarks_gives_one_file(tmp_path):
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf, toc=False)
+    report = pdf2md.convert(pdf, tmp_path / "sortie", pages="1-2", log=lambda message: None)
+    assert sorted(read(tmp_path / "sortie")) == ["0 - guide.md", "sortie.md"]
+    assert report.bookmarks == 0
+
+
+# --- short pages, blank pages, and unexpected model outputs -------------------------
+
+
+LINE = "A single line of text that is longer than twenty characters."
+PARAGRAPH = [f"Paragraph line number {i} with enough words to be ordinary text." for i in range(12)]
+
+
+def make_simple_pdf(path, pages, toc=None):
+    """A PDF whose every page is a list of lines; an empty list makes a blank page."""
+    doc = pymupdf.open()
+    for lines in pages:
+        page = doc.new_page()
+        for i, line in enumerate(lines):
+            page.insert_text((72, 90 + 16 * i), line, fontsize=11)
+    if toc:
+        doc.set_toc(toc)
+    doc.save(path)
+
+
+def text_of(folder):
+    return "\n".join(read(folder).values())
+
+
+def never_called(model, png):
+    raise AssertionError(f"the model {model} was not to be called")
+
+
+def test_a_lone_line_is_kept(tmp_path):
+    pdf = tmp_path / "une-ligne.pdf"
+    make_simple_pdf(pdf, [[LINE]])
+    pdf2md.convert(pdf, tmp_path / "seule", log=lambda message: None)
+    assert LINE in text_of(tmp_path / "seule")
+    make_simple_pdf(pdf, [PARAGRAPH, [LINE], PARAGRAPH])
+    report = pdf2md.convert(pdf, tmp_path / "milieu", log=lambda message: None)
+    assert LINE in text_of(tmp_path / "milieu")
+    assert any(page == 2 and "text taken back as is" in note for page, note in report.notes)
+
+
+def test_a_repeated_footer_is_not_brought_back(tmp_path):
+    footer = "Release 2024 - All rights reserved - proprietary information"
+    pdf = tmp_path / "pied.pdf"
+    make_simple_pdf(pdf, [PARAGRAPH + [footer, "1"], [footer, "2"], PARAGRAPH + [footer, "3"],
+                          PARAGRAPH + [footer, "4"]])
+    report = pdf2md.convert(pdf, tmp_path / "sortie", log=lambda message: None)
+    # Page 2 has only the footer and its number: nothing to take back.
+    assert not any("text taken back" in note for _, note in report.notes)
+
+
+def test_a_short_page_keeps_its_text_and_is_not_sent_to_a_model(tmp_path):
+    pdf = tmp_path / "court.pdf"
+    make_simple_pdf(pdf, [PARAGRAPH, ["Part II"], PARAGRAPH])
+    report = pdf2md.convert(pdf, tmp_path / "sortie", ocr=never_called, log=lambda message: None)
+    assert "Part II" in text_of(tmp_path / "sortie")
+    assert report.unread == [] and report.by_model == []
+
+
+def test_a_blank_page_is_neither_sent_to_a_model_nor_unread(tmp_path):
+    pdf = tmp_path / "blanche.pdf"
+    make_simple_pdf(pdf, [PARAGRAPH, []])
+    report = pdf2md.convert(pdf, tmp_path / "sortie", ocr=never_called, log=lambda message: None)
+    assert report.unread == [] and (2, "blank page") in report.notes
+
+
+def test_pages_that_select_nothing_give_a_clear_error(tmp_path):
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    with pytest.raises(ValueError, match="no page"):
+        pdf2md.convert(pdf, tmp_path / "sortie", pages="9-12", log=lambda message: None)
+
+
+def test_a_figure_invented_by_a_model_is_dropped(tmp_path):
+    pdf = tmp_path / "texte.pdf"
+    make_simple_pdf(pdf, [PARAGRAPH, PARAGRAPH])
+    reading = "\n\n".join(PARAGRAPH) + "\n\n![](images/inexistant.png)\n"
+    report = pdf2md.convert(pdf, tmp_path / "sortie", ocr_pages="1",
+                            ocr=lambda model, png: (reading, False), log=lambda message: None)
+    assert "images/inexistant" not in text_of(tmp_path / "sortie")
+    assert report.images == 0
+    assert any("missing figure" in note for _, note in report.notes)
+
+
+def test_a_model_that_returns_nothing_does_not_stop_the_conversion(tmp_path):
+    pdf = tmp_path / "texte.pdf"
+    make_simple_pdf(pdf, [PARAGRAPH])
+    pdf2md.convert(pdf, tmp_path / "sortie", ocr_pages="1", ocr=lambda model, png: (None, False),
+                   log=lambda message: None)
+    assert "Paragraph line number 3" in text_of(tmp_path / "sortie")
+
+
+def test_an_extract_without_bookmarks_does_not_say_the_pdf_has_none(tmp_path):
+    pdf = tmp_path / "signets.pdf"
+    make_simple_pdf(pdf, [PARAGRAPH, PARAGRAPH, PARAGRAPH], toc=[[1, "Un", 1], [1, "Trois", 3]])
+    report = pdf2md.convert(pdf, tmp_path / "sortie", pages="2", log=lambda message: None)
+    assert "the PDF has no bookmarks" not in " ".join(report.lines())
+    assert "none of the PDF's 2 bookmarks" in " ".join(report.lines())
+    assert "0 - Start of the extract.md" in read(tmp_path / "sortie")
+
+
+def test_main_return_codes(tmp_path, capsys):
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    assert pdf2md.main([str(pdf), "-o", str(tmp_path / "a"), "--pages", "1-2", "--ocr", "no"]) == 0
+    assert pdf2md.main([str(pdf), "-o", str(tmp_path / "b"), "--ocr", "no"]) == 2
+    assert pdf2md.main([str(pdf), "-o", str(tmp_path / "c"), "--pages", "9"]) == 1
+    assert "Error: no page" in capsys.readouterr().err
+
+
+def test_french_options_of_earlier_versions_are_still_accepted(tmp_path, capsys):
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    assert pdf2md.main([str(pdf), "--sortie", str(tmp_path / "a"), "--niveau", "2", "--pages", "1-2",
+                        "--ocr", "non", "--revue", str(tmp_path / "r")]) == 0
+    assert "2 - 1.1. Detail sub part.md" in read(tmp_path / "a") and (tmp_path / "r" / "review.html").exists()
+    err = capsys.readouterr().err
+    assert "--niveau is deprecated, use --level" in err and "--ocr non is deprecated, use --ocr no" in err
+    assert pdf2md.main([str(pdf), "--sortie=" + str(tmp_path / "b"), "--pages", "1-2", "--ocr=non"]) == 0
+    assert "--sortie is deprecated, use --output" in capsys.readouterr().err
+    # Hidden from the help: only the English names are shown.
+    with pytest.raises(SystemExit):
+        pdf2md.main(["--help"])
+    help_text = capsys.readouterr().out
+    assert "--level" in help_text and "--niveau" not in help_text and "{auto,no}" in help_text
+
+
+def test_spans_and_report_lines_group_pages():
+    assert pdf2md.spans([9, 3, 4, 5, 11]) == "3-5, 9, 11"
+    report = pdf2md.Report(pathlib.Path("x"), by_model=[(3, "m", "scan"), (4, "m", "scan"), (7, "g", "formulas")],
+                           unread=[1, 2])
+    lines = report.lines()
+    assert "Pages read by a model, to review first: m (scan) p. 3-4; g (formulas) p. 7" in lines
+    assert "Unread pages: p. 1-2" in lines
+
+
+def test_footers_of_one_pdf_do_not_follow_into_the_next(tmp_path):
+    footer = "Release 2024 - All rights reserved - proprietary information"
+    first, second = tmp_path / "premier.pdf", tmp_path / "second.pdf"
+    make_simple_pdf(first, [PARAGRAPH + [footer], PARAGRAPH + [footer], PARAGRAPH + [footer], [footer]])
+    make_simple_pdf(second, [PARAGRAPH, [footer], PARAGRAPH])
+    # Directly: a closed document often leaves its address to the next one.
+    doc = pymupdf.open(first)
+    assert pdf2md.line_key(footer) in pdf2md.repeated_lines(doc)
+    doc.close()
+    del doc
+    doc = pymupdf.open(second)
+    assert pdf2md.line_key(footer) not in pdf2md.repeated_lines(doc)
+    doc.close()
+    # Through two conversions in a row: the lone line of the second PDF is its content.
+    pdf2md.convert(first, tmp_path / "a", log=lambda message: None)
+    pdf2md.convert(second, tmp_path / "b", log=lambda message: None)
+    assert footer in text_of(tmp_path / "b")
+
+
+def test_a_blank_page_asked_for_is_still_not_sent_to_a_model(tmp_path):
+    pdf = tmp_path / "blanche.pdf"
+    make_simple_pdf(pdf, [PARAGRAPH, []])
+    calls = []  # never_called is not enough: its error would pass for a model failure
+    report = pdf2md.convert(pdf, tmp_path / "sortie", ocr_pages="2", ocr=lambda model, png: calls.append(model),
+                            log=lambda message: None)
+    assert calls == [] and report.by_model == [] and (2, "blank page") in report.notes
+
+
+def test_a_model_that_times_out_is_not_asked_again(tmp_path):
+    pdf = tmp_path / "scan.pdf"
+    doc = pymupdf.open()
+    for _ in range(3):
+        page = doc.new_page()
+        page.insert_image(page.rect, pixmap=pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 40), False))
+    doc.save(pdf)
+    calls = []
+
+    def stuck(model, png):
+        calls.append(model)
+        raise TimeoutError("timed out")
+
+    report = pdf2md.convert(pdf, tmp_path / "sortie", ocr=stuck, log=lambda message: None)
+    assert len(calls) == 1 and report.unread == [1, 2, 3]
+
+
+def test_main_gives_clear_messages(tmp_path, capsys, monkeypatch):
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    assert pdf2md.main([str(pdf), "--pages", "2-abc", "--ocr", "no"]) == 1
+    assert 'invalid page number: "2-abc"' in capsys.readouterr().err
+    (tmp_path / "fichier.txt").write_text("x")
+    assert pdf2md.main([str(pdf), "-o", str(tmp_path / "fichier.txt"), "--ocr", "no"]) == 1
+    assert "is a file" in capsys.readouterr().err
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pdf2md, "convert", interrupted)
+    assert pdf2md.main([str(pdf), "--ocr", "no"]) == 130
+    assert "Conversion interrupted" in capsys.readouterr().err
+
+
+def test_argument_errors_exit_one_not_two(capsys):
+    # Code 2 belongs to "unread pages": a command-line error must not carry
+    # this code, otherwise it is mistaken for an incomplete conversion by whoever
+    # reads the return code.
+    with pytest.raises(SystemExit) as excinfo:
+        pdf2md.main(["guide.pdf", "--level", "0", "--ocr", "no"])
+    assert excinfo.value.code == 1
+    with pytest.raises(SystemExit) as exit_info:
+        pdf2md.main(["--ocr", "no"])
+    assert exit_info.value.code == 1
+    assert "Error: the following arguments are required: pdf" in capsys.readouterr().err
+
+
+def test_a_section_named_like_the_folder_is_not_overwritten_by_the_index(tmp_path):
+    pdf = tmp_path / "1 - Chapter 1.pdf"
+    make_simple_pdf(pdf, [["Chapter 1"] + PARAGRAPH, ["Chapter 2"] + PARAGRAPH],
+                    toc=[[1, "Chapter 1", 1], [1, "Chapter 2", 2]])
+    report = pdf2md.convert(pdf, log=lambda message: None)
+    files = read(tmp_path / "1 - Chapter 1")
+    assert report.files == len(files) == 3
+    assert "Paragraph line number 3" in files["1 - Chapter 1 (section).md"]
+    assert "## Contents" in files["1 - Chapter 1.md"]
+
+
+def test_pages_ocr_that_selects_no_converted_page_is_an_error(tmp_path):
+    pdf = tmp_path / "texte.pdf"
+    make_simple_pdf(pdf, [PARAGRAPH, PARAGRAPH, PARAGRAPH])
+    with pytest.raises(ValueError, match="selects no converted page"):
+        pdf2md.convert(pdf, tmp_path / "a", ocr_pages="999", log=lambda message: None)
+    with pytest.raises(ValueError, match="selects no converted page"):
+        pdf2md.convert(pdf, tmp_path / "b", pages="1", ocr_pages="3", log=lambda message: None)
+
+
+def test_a_lone_bracket_in_a_bookmark_does_not_break_its_link(tmp_path):
+    pdf = tmp_path / "crochet.pdf"
+    make_simple_pdf(pdf, [["Note] fin"] + PARAGRAPH], toc=[[1, "Note] fin", 1]])
+    pdf2md.convert(pdf, tmp_path / "sortie", log=lambda message: None)
+    assert "- [Note\\] fin](1%20-%20Note%20fin.md) — p. 1" in read(tmp_path / "sortie")["sortie.md"]
+
+
+def test_dpi_is_bounded_and_lack_of_memory_is_reported(tmp_path, capsys, monkeypatch):
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    with pytest.raises(SystemExit) as exit_info:
+        pdf2md.main([str(pdf), "--dpi", "601", "--ocr", "no"])
+    assert exit_info.value.code == 1 and "at most 600 dpi" in capsys.readouterr().err
+
+    def no_memory(*args, **kwargs):
+        raise MemoryError
+
+    monkeypatch.setattr(pdf2md, "convert", no_memory)
+    assert pdf2md.main([str(pdf), "--ocr", "no"]) == 1
+    assert "not enough memory" in capsys.readouterr().err
+
+
+def test_image_names_carry_the_index_of_their_box(tmp_path):
+    # Removing figures from a model's reading relies on this naming internal to
+    # pymupdf4llm (document_layout.py): if it changes, this test must say so.
+    import pymupdf4llm
+
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    doc = pymupdf.open(pdf)
+    chunks = pymupdf4llm.to_markdown(doc, page_chunks=True, write_images=True, image_path=str(tmp_path),
+                                     image_format="png", header=False, footer=False, use_ocr=False)
+    checked = 0
+    for chunk in chunks:
+        boxes = {box["index"]: box["class"] for box in chunk["page_boxes"]}
+        for name in pdf2md.IMAGE_RE.findall(pdf2md.relink_images(chunk["text"], "guide", {})):
+            assert boxes.get(pdf2md.image_index(name)) == "picture", name
+            checked += 1
+    assert checked >= 2
+
+
+def test_overwrite_deletes_nothing(tmp_path):
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    out = tmp_path / "sortie"
+    pdf2md.convert(pdf, out, ocr=None, log=lambda message: None)
+    (out / "mes notes.md").write_text("à garder")
+    (out / "images" / "ancienne.png").write_bytes(b"png")
+    before = set(read(out))
+    pdf2md.convert(pdf, out, ocr=None, overwrite=True, log=lambda message: None)
+    assert (out / "mes notes.md").read_text() == "à garder"
+    assert (out / "images" / "ancienne.png").read_bytes() == b"png"
+    assert set(read(out)) == before
+
+
+def test_ask_ollama_retries_without_think_and_reports_truncation():
+    import http.server
+    import json
+    import threading
+
+    received = []
+
+    class Ollama(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.append((self.path, body))
+            if "think" in body:  # a model without reasoning refuses this field
+                self.send_response(400)
+                self.end_headers()
+                return
+            reply = json.dumps({"message": {"content": "Texte lu."}, "done_reason": "length"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Ollama)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/"
+        assert pdf2md.ask_ollama(url, "glm-ocr", b"png", timeout=10) == ("Texte lu.", True)
+    finally:
+        server.shutdown()
+    assert [path for path, _ in received] == ["/api/chat", "/api/chat"]
+    first, second = received[0][1], received[1][1]
+    assert "think" in first and "think" not in second
+    assert second["model"] == "glm-ocr" and second["messages"][0]["images"] == ["cG5n"]
+
+
+def test_remaining_time_is_estimated_from_pages_already_read():
+    assert pdf2md.duration(30) == "less than a minute"
+    assert pdf2md.duration(14 * 60) == "14 min"
+    assert pdf2md.duration(170 * 60) == "2 h 50"
+    # The first call, which loads the model, is set aside as soon as other measurements exist.
+    durations = {"glm-ocr": [120, 60, 60], "qwen3.6:35b": []}
+    assert pdf2md.remaining(durations, ["glm-ocr", "glm-ocr", "qwen3.6:35b"]) == (
+        "remaining ≈ 2 min (3 p.), including 1 p. for qwen3.6:35b, not measured yet")
+
+
+def test_model_reading_announces_its_pages_and_what_remains(tmp_path):
+    pdf = tmp_path / "scan.pdf"
+    doc = pymupdf.open()
+    for _ in range(3):
+        page = doc.new_page()
+        page.insert_image(page.rect, pixmap=pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 40), False))
+    doc.save(pdf)
+    messages = []
+    pdf2md.convert(pdf, tmp_path / "sortie", ocr=lambda model, png: ("Texte lu.", False), log=messages.append)
+    assert "  3 pages to read by a model: 3 by qwen3.6:35b" in messages
+    read = [message for message in messages if " read in " in message]
+    assert len(read) == 3
+    assert all("remaining ≈" in message for message in read[:2]) and "remaining" not in read[2]
+
+
+def test_repair_math_restores_symbols_cut_by_pymupdf():
+    cut = "".join(chr(ord(c) - 0x10000) for c in "𝑝𝜎𝜀")
+    assert pdf2md.repair_math(f"triaxiality {cut[0]}/{cut[1]}vm, strain {cut[2]}") == "triaxiality p/σvm, strain ε"
+    assert pdf2md.repair_math("𝑇𝑅") == "TR"
+
+
+def test_repair_math_leaves_korean_text_alone():
+    korean = "한국어 " + chr(0xD45D)
+    assert pdf2md.repair_math(korean) == korean
+
+
+def test_all_words_matches_ligatures_and_math_letters():
+    assert pdf2md.all_words("deﬁned oﬀ 𝑝") == ["defined", "off", "p"]
+
+
+def serve_api(replies):
+    """A fake OpenAI-compatible service, which returns `replies` in order: (code, headers, body)."""
+    import http.server
+    import json
+    import threading
+
+    received = []
+
+    class Api(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.append((self.path, dict(self.headers), body))
+            code, headers, payload = replies[min(len(received), len(replies)) - 1]
+            reply = json.dumps(payload).encode()
+            self.send_response(code)
+            for name, value in {"Content-Length": str(len(reply)), **headers}.items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Api)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}/v1/", received
+
+
+def api_reply(text, finish="stop"):
+    return 200, {}, {"choices": [{"message": {"content": text}, "finish_reason": finish}]}
+
+
+def test_ask_api_sends_the_page_as_an_openai_request():
+    server, url, received = serve_api([api_reply("Texte lu.", "length")])
+    try:
+        assert pdf2md.ask_api(url, "secret", "z-ai/glm-ocr", b"png", timeout=10) == ("Texte lu.", True)
+    finally:
+        server.shutdown()
+    path, headers, body = received[0]
+    assert path == "/v1/chat/completions"
+    assert headers["Authorization"] == "Bearer secret" and headers["User-Agent"].startswith("pdf2md/")
+    text, image = body["messages"][0]["content"]
+    # A service's model keeps the prompt its name calls for at Ollama.
+    assert body["model"] == "z-ai/glm-ocr" and text == {"type": "text", "text": "Text Recognition:"}
+    assert image == {"type": "image_url", "image_url": {"url": "data:image/png;base64,cG5n"}}
+    assert body["temperature"] == 0 and body["max_tokens"] == pdf2md.NUM_PREDICT
+    assert body["reasoning_effort"] == "none"  # otherwise a reasoning model returns an empty page
+
+
+def test_ask_api_drops_the_fields_a_model_refuses():
+    refused = (400, {}, {"error": {"message": 'field "max_completion_tokens" is not supported'}})
+    vague = (400, {}, {"error": {"message": "invalid request"}})
+    server, url, received = serve_api([refused, vague, api_reply("Lu.")])
+    try:
+        assert pdf2md.ask_api(url, "secret", "modele", b"png", timeout=10) == ("Lu.", False)
+    finally:
+        server.shutdown()
+    sent = [sorted(set(body) & {"max_tokens", "reasoning_effort"}) for _, _, body in received]
+    # The named field goes alone; failing a name, all those the tool can do without.
+    assert sent == [["max_tokens", "reasoning_effort"], ["reasoning_effort"], []]
+    # A refusal that persists with no field left to remove is passed on as is.
+    server, url, received = serve_api([vague])
+    try:
+        with pytest.raises(RuntimeError, match="HTTP 400: invalid request"):
+            pdf2md.ask_api(url, "secret", "modele", b"png", timeout=10)
+    finally:
+        server.shutdown()
+    assert len(received) == 2
+
+
+def test_ask_api_asks_again_when_the_service_is_busy(monkeypatch):
+    waits = []
+    monkeypatch.setattr(pdf2md.time, "sleep", waits.append)
+    busy = {"error": {"message": "rate limited"}}
+    server, url, received = serve_api([(429, {"Retry-After": "7"}, busy), (503, {}, busy), api_reply("Lu.")])
+    try:
+        assert pdf2md.ask_api(url, "", "modele", b"png", timeout=10) == ("Lu.", False)
+    finally:
+        server.shutdown()
+    assert len(received) == 3 and waits == [7, 10]
+    assert "Authorization" not in received[0][1]  # without a key, no empty header
+
+
+def test_ask_api_gives_up_and_says_why(monkeypatch):
+    monkeypatch.setattr(pdf2md.time, "sleep", lambda seconds: None)
+    for replies, kind, said, calls in [
+        ([(401, {}, {"error": {"message": "No auth\n credentials"}})], PermissionError,
+         "HTTP 401: No auth credentials", 1),
+        ([(404, {}, {"error": "model not found"})], RuntimeError, "HTTP 404: model not found", 1),
+        ([(500, {}, {})], RuntimeError, "HTTP 500", pdf2md.API_TRIES),
+        # An exhausted quota is not asked again; a lasting 429 is, then stops the reading.
+        ([(429, {}, {"error": {"type": "FreeUsageLimitError", "message": "Free usage limit reached."}})],
+         PermissionError, "HTTP 429: Free usage limit reached.", 1),
+        ([(429, {}, {"error": {"message": "Provider returned error"}})], PermissionError,
+         "HTTP 429: Provider returned error", pdf2md.API_TRIES),
+        ([(200, {}, {"error": {"message": "provider down"}})], RuntimeError, "provider down", 1),
+    ]:
+        server, url, received = serve_api(replies)
+        try:
+            with pytest.raises(kind) as raised:
+                pdf2md.ask_api(url, "secret", "modele", b"png", timeout=10)
+        finally:
+            server.shutdown()
+        assert str(raised.value) == said and len(received) == calls
+    # A refused key stops the reading; an unknown model only applies to its page.
+    assert issubclass(PermissionError, OSError) and not issubclass(RuntimeError, OSError)
+
+
+def test_a_refused_key_stops_the_reading_after_one_page(tmp_path):
+    pdf = tmp_path / "scan.pdf"
+    doc = pymupdf.open()
+    for _ in range(3):
+        page = doc.new_page()
+        page.insert_image(page.rect, pixmap=pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 40), False))
+    doc.save(pdf)
+    calls = []
+
+    def refused(model, png):
+        calls.append(model)
+        raise PermissionError("HTTP 401: key refused")
+
+    report = pdf2md.convert(pdf, tmp_path / "sortie", ocr=refused, log=lambda message: None)
+    assert len(calls) == 1 and report.unread == [1, 2, 3]
+    assert any("HTTP 401" in note for _, note in report.notes)
+
+
+def reader_for(*argv, environ=None):
+    import argparse
+
+    args = argparse.Namespace(api=None, ocr="auto", ollama="hote:11434", formula_model=None, scan_model=None)
+    for name, value in zip(argv[::2], argv[1::2]):
+        setattr(args, name, value)
+    return pdf2md.reader(args, environ or {})
+
+
+def test_reader_keeps_ollama_and_its_models_by_default():
+    ocr, models, notice = reader_for()
+    assert ocr and models == pdf2md.MODELS and notice == ""
+    assert reader_for("scan_model", "inkling-2-mini")[1] == {"formulas": "glm-ocr", "scan": "inkling-2-mini"}
+    assert reader_for("ocr", "no")[0] is None
+
+
+def test_reader_uses_a_service_with_its_key_and_named_models():
+    key = {"OPENROUTER_API_KEY": "secret"}
+    ocr, models, notice = reader_for("api", "OpenRouter", "formula_model", "a/b", environ=key)
+    assert ocr and models == {"formulas": "a/b", "scan": "a/b"}
+    assert "openrouter.ai" in notice and "secret" not in notice
+    models = reader_for("api", "scaleway", "formula_model", "f", "scan_model", "s",
+                        environ={"SCW_SECRET_KEY": "secret"})[1]
+    assert models == {"formulas": "f", "scan": "s"}
+    # An address given in full (a local server) needs no key.
+    assert reader_for("api", "http://hote:8000/v1", "scan_model", "m")[0]
+    for argv, said in [
+        (("api", "openrouter"), "name the model"),
+        (("api", "openrouter", "scan_model", "m"), "OPENROUTER_API_KEY"),
+        (("api", "inconnu", "scan_model", "m"), "neither an address nor a known service"),
+    ]:
+        with pytest.raises(ValueError, match=said):
+            reader_for(*argv)
+    # With no model to ask, neither key nor model is required.
+    assert reader_for("api", "openrouter", "ocr", "no")[0] is None
+
+
+def test_api_without_key_is_a_command_line_error(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("SCW_SECRET_KEY", raising=False)
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    with pytest.raises(SystemExit) as stopped:
+        pdf2md.main([str(pdf), "--api", "scaleway", "--scan-model", "m"])
+    assert stopped.value.code == 1 and "SCW_SECRET_KEY" in capsys.readouterr().err
+    assert not (tmp_path / "guide").exists()
+
+
+def test_all_words_matches_greek_letters_written_in_latex():
+    pdf = "density ρref and ρ0, strain εmax, stress Σ"
+    latex = r"density $\rho_{ref}$ and $\rho_0$, strain $\varepsilon_{max}$, stress $\Sigma$"
+    assert pdf2md.all_words(pdf) == pdf2md.all_words(latex) == [
+        "density", "ρ", "ref", "and", "ρ", "0", "strain", "ε", "max", "stress", "σ"]
+    # A command that starts like a Greek letter is not one.
+    assert pdf2md.all_words(r"\etalon \pim") == ["etalon", "pim"]
+
+
+def test_a_page_of_greek_symbols_read_in_latex_is_not_rejected():
+    native = "The parameters ρ η μ ρ η μ ρ0 relate the volume."
+    model = r"The parameters $\rho$ $\eta$ $\mu$ $\rho$ $\eta$ $\mu$ $\rho_0$ relate the volume."
+    assert pdf2md.lost_words(native, model) == ([], 13)
+    # A symbol really lost is still counted.
+    assert pdf2md.lost_words(native, model.replace(r"$\mu$", ""))[0] == ["μ", "μ"]
+
+
+def test_model_output_uses_the_math_delimiters_obsidian_renders():
+    clean = pdf2md.clean_model_output
+    assert clean(r"Thus \( \mu \) and \(\eta\) are") == r"Thus $\mu$ and $\eta$ are"
+    assert clean("\\[\n v_0 = \\frac{V_0}{M} \n\\]") == r"$$v_0 = \frac{V_0}{M}$$"
+    assert clean(r"| \(v_r = \left(\frac{v}{v_0}\right)\) | < 1 |") == r"| $v_r = \left(\frac{v}{v_0}\right)$ | < 1 |"
+    # A LaTeX line break followed by spacing is not a formula; dollars stay as they are.
+    kept = r"$$a = b \\[2pt] c = d$$ and $x$ [1] (see 2)"
+    assert clean(kept) == kept
+
+
+def test_cache_keeps_each_successful_reading(tmp_path):
+    calls = []
+
+    def ocr(model, png):
+        calls.append((model, png))
+        if png == b"panne":
+            raise TimeoutError("serveur figé")
+        return f"lu par {model}", model == "court"
+
+    cached = pdf2md.Cached(ocr, tmp_path / "cache", "http://hote:11434")
+    assert cached("glm-ocr", b"page") == ("lu par glm-ocr", False)
+    assert cached("glm-ocr", b"page") == ("lu par glm-ocr", False)
+    assert len(calls) == 1 and cached.hits == 1
+    # Another page, another model or another address read again.
+    cached("glm-ocr", b"autre page")
+    cached("qwen", b"page")
+    pdf2md.Cached(ocr, tmp_path / "cache", "https://service")("glm-ocr", b"page")
+    assert len(calls) == 4
+    # A truncated answer is kept as is; a failure is not.
+    assert cached("court", b"page") == cached("court", b"page") == ("lu par court", True)
+    for _ in range(2):
+        with pytest.raises(TimeoutError):
+            cached("glm-ocr", b"panne")
+    assert len(calls) == 7
+    assert not list((tmp_path / "cache").rglob("*.tmp"))
+
+
+def test_cache_out_of_reach_does_not_stop_the_reading(tmp_path):
+    (tmp_path / "fichier").write_text("pas un dossier")
+    cached = pdf2md.Cached(lambda model, png: ("lu", False), tmp_path / "fichier", "hote")
+    assert cached("m", b"page") == cached("m", b"page") == ("lu", False)
+    assert cached.hits == 0
+    # An unreadable kept reading is read again, not returned.
+    folder = tmp_path / "cache"
+    cached = pdf2md.Cached(lambda model, png: ("relu", False), folder, "hote")
+    path = cached.path("m", b"page")
+    path.parent.mkdir(parents=True)
+    path.write_text("{tronqué")
+    assert cached("m", b"page") == ("relu", False) and cached.hits == 0
+
+
+def test_an_interrupted_conversion_resumes_from_kept_readings(tmp_path):
+    pdf = tmp_path / "scan.pdf"
+    doc = pymupdf.open()
+    for shade in (40, 120, 200):  # three different images: three distinct readings
+        page = doc.new_page()
+        picture = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 40), False)
+        picture.set_rect(picture.irect, (shade, 60, 60))
+        page.insert_image(page.rect, pixmap=picture)
+    doc.save(pdf)
+    calls = []
+
+    def stops_at_the_third(model, png):
+        calls.append(png)
+        if len(calls) == 3:
+            raise KeyboardInterrupt
+        return f"Texte {len(calls)}.", False
+
+    cached = pdf2md.Cached(stops_at_the_third, tmp_path / "cache", "hote")
+    with pytest.raises(KeyboardInterrupt):
+        pdf2md.convert(pdf, tmp_path / "sortie", ocr=cached, log=lambda message: None)
+    assert not (tmp_path / "sortie").exists()
+
+    messages = []
+    cached = pdf2md.Cached(lambda model, png: ("Texte 3.", False), tmp_path / "cache", "hote")
+    report = pdf2md.convert(pdf, tmp_path / "sortie", ocr=cached, log=messages.append)
+    assert cached.hits == 2 and report.unread == []
+    assert sum("taken from an earlier reading" in message for message in messages) == 2
+    assert sum(" read in " in message for message in messages) == 1
+    assert "  2 page(s) taken from earlier readings, without calling the model" in messages
+    text = "\n".join(read(tmp_path / "sortie").values())
+    assert all(f"Texte {n}." in text for n in (1, 2, 3))
+
+
+def test_cache_folder_never_defaults_to_the_output(tmp_path):
+    assert pdf2md.cache_folder({"PDF2MD_CACHE": str(tmp_path)}) == tmp_path
+    assert pdf2md.cache_folder({"XDG_CACHE_HOME": "/cache"}) == pathlib.Path("/cache/pdf2md")
+    assert pdf2md.cache_folder({}).parts[-2:] == (".cache", "pdf2md")
+
+
+def test_command_line_keeps_readings_unless_told_not_to(tmp_path, monkeypatch):
+    pdf = tmp_path / "scan.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_image(page.rect, pixmap=pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 40), False))
+    doc.save(pdf)
+    calls = []
+    monkeypatch.setattr(pdf2md, "ask_ollama",
+                        lambda url, model, png, formula=False: calls.append(model) or ("Lu.", False))
+    monkeypatch.setenv("PDF2MD_CACHE", str(tmp_path / "cache"))
+    for out in ("a", "b"):
+        assert pdf2md.main([str(pdf), "-o", str(tmp_path / out)]) == 0
+    assert len(calls) == 1
+    assert pdf2md.main([str(pdf), "-o", str(tmp_path / "c"), "--no-cache"]) == 0
+    assert len(calls) == 2
+
+
+FORMULA_PAGE = "\n".join([
+    "Relative volume: ", "", "![](images/g-p0001-03.png)", "", "",
+    "<!-- Start of picture text -->", "vr = V = v<br>V0 v0<br><!-- End of picture text -->", "",
+    "A figure: ", "", "![](images/g-p0001-05.png)", "", "The end."])
+
+
+def formula_page():
+    doc = pymupdf.open()
+    doc.new_page()
+    page = pdf2md.Page(1, FORMULA_PAGE, reason="formulas", formula_boxes={3: (100.0, 100.0, 300.0, 140.0)})
+    return doc, page
+
+
+def test_formulas_are_read_one_by_one_and_put_back_in_the_pdf_text():
+    doc, page = formula_page()
+    calls, messages = [], []
+
+    def ocr(model, png, formula=False):
+        calls.append(formula)
+        return "$$ v_r = \\frac{V}{V_0}\n= \\frac{v}{v_0} $$", False
+
+    pdf2md.read_with_models(doc, [page], pdf2md.MODELS, ocr, 150, messages.append)
+    assert calls == [True]
+    # The PDF's text and the figure stay; the formula's image and its broken text go.
+    assert page.text == "\n".join([
+        "Relative volume: ", "", r"$$v_r = \frac{V}{V_0} = \frac{v}{v_0}$$", "",
+        "A figure: ", "", "![](images/g-p0001-05.png)", "", "The end."])
+    assert (page.reader, page.reason, page.notes) == ("glm-ocr", "formulas, read one by one", [])
+    assert any("reading 1 formula(s) on p. 1" in message for message in messages)
+
+
+def test_an_unusable_formula_sends_the_whole_page_to_the_model():
+    for answer in (("", False), ("$$ a $$", True), ("$a$ and $b$", False)):
+        doc, page = formula_page()
+        calls = []
+
+        def ocr(model, png, formula=False):
+            calls.append(formula)
+            return answer if formula else ("Relative volume:\n\n$$v_r$$\n\nA figure:\n\nThe end.", False)
+
+        pdf2md.read_with_models(doc, [page], pdf2md.MODELS, ocr, 150, lambda message: None)
+        assert calls == [True, False] and page.reason == "formulas" and page.reader == "glm-ocr"
+        assert "$$v_r$$" in page.text and "images/g-p0001-05.png" in page.text
+        assert page.notes == ["a formula read alone is unusable: whole page sent to the model"]
+
+
+def test_formulas_can_still_be_read_with_their_whole_page():
+    doc, page = formula_page()
+    calls = []
+    pdf2md.read_with_models(doc, [page], pdf2md.MODELS, lambda model, png: calls.append(1) or (FORMULA_PAGE, False),
+                            150, lambda message: None, zones=False)
+    assert calls == [1] and page.reason == "formulas"
+
+
+def test_place_formulas_gives_up_when_a_formula_has_no_place():
+    assert pdf2md.place_formulas(FORMULA_PAGE, {3: "$$a$$", 9: "$$b$$"}) is None
+    assert pdf2md.place_formulas("Sans image.", {}) == "Sans image."
+
+
+def test_block_formula_keeps_one_formula_between_double_dollars():
+    assert pdf2md.block_formula("$$ a = b $$") == pdf2md.block_formula("$a = b$") == "$$a = b$$"
+    assert pdf2md.block_formula(r"\[ a = b \]") == pdf2md.block_formula("a = b") == "$$a = b$$"
+    assert pdf2md.block_formula("") == pdf2md.block_formula("$a$ . $b$") == ""
+    # Two equations of the same box, returned as two blocks, stay two blocks.
+    assert pdf2md.block_formula("$$c_0 = 1$$\n\n$$ s =\n2 $$") == "$$c_0 = 1$$\n\n$$s = 2$$"
+    assert pdf2md.block_formula("$$a$$ puis $$b$$") == ""
+
+
+def test_words_in_a_formula_get_back_the_spaces_math_mode_swallows():
+    space = pdf2md.space_words
+    # As glm-ocr writes it: left alone, the formula displays "ifV" and "0(Arrhenius)".
+    assert space(r"\mathrm {S H K C 1} & \mathrm {i f} V _ {\mathrm {u}} \geq 1") == (
+        r"\mathrm {S H K C 1} & \mathrm {i f}\  V _ {\mathrm {u}} \geq 1")
+    assert space(r"x \mathrm{otherwise} y") == r"x \ \mathrm{otherwise}\  y"
+    assert space(r"\mathrm {i f} B _ {*} = 0 (\mathrm {A r r h e n i u s}) \\ e") == (
+        r"\mathrm {i f}\  B _ {*} = 0\ (\mathrm {A r r h e n i u s}) \\ e")
+    # A subscript, a superscript, an argument, a unit, a function name are not words to space.
+    for kept in (r"\sigma_ {\mathrm {m a j o r}}", r"x ^ {\mathrm {i g n i t i o n}}", r"\frac {m}{\mathrm {K g}}",
+                 r"\mathrm {m a x} (a, b)", r"f (\mathrm {x})", r"g (\mathrm {S H K V B})", r"(\mathrm {i f})", r"\mathrm {a n d}."):
+        assert space(kept) == kept
+    assert pdf2md.block_formula(r"$$ a & \mathrm {i f} b $$") == r"$$a & \mathrm {i f}\  b$$"
+
+
+def test_formula_zone_grows_without_reaching_into_its_neighbours():
+    page = pymupdf.Rect(0, 0, 600, 800)
+    box = {"bbox": (270, 124, 340, 150)}
+    above, below = {"bbox": (70, 74, 540, 117)}, {"bbox": (70, 158, 110, 168)}
+    aside = {"bbox": (500, 130, 540, 145)}  # an equation number, on the right: it bounds nothing
+    margin = pdf2md.ZONE_MARGIN
+    assert pdf2md.formula_zone(box, [box, below, aside], page) == (270 - margin, 124 - margin, 340 + margin, 150 + margin)
+    wide_below = {"bbox": (70, 158, 540, 168)}
+    assert pdf2md.formula_zone(box, [above, box, wide_below], page) == (270 - margin, 117, 340 + margin, 158)
+    assert pdf2md.formula_zone({"bbox": (2, 3, 50, 20)}, [], page)[:2] == (0, 0)
+
+
+def test_a_formula_is_sent_surrounded_by_white():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.draw_rect(pymupdf.Rect(100, 100, 172, 136), color=(0, 0, 0), fill=(0, 0, 0))
+    image = pymupdf.Pixmap(pdf2md.formula_png(page, (100, 100, 172, 136)))
+    pad = round(pdf2md.ZONE_PAD * pdf2md.ZONE_DPI / 72)
+    # To within a pixel: rendering rounds the edges of the zone.
+    assert abs(image.width - 300 - 2 * pad) <= 1 and abs(image.height - 150 - 2 * pad) <= 1
+    assert image.pixel(2, 2) == (255, 255, 255) and image.pixel(image.width // 2, image.height // 2) == (0, 0, 0)
+
+
+def test_a_formula_has_its_own_prompt_and_its_own_kept_reading(tmp_path):
+    assert pdf2md.prompt_for("z-ai/glm-ocr", True) == "Formula Recognition:"
+    assert pdf2md.prompt_for("autre", True) == pdf2md.DEFAULT_FORMULA_PROMPT != pdf2md.prompt_for("autre")
+    calls = []
+    cached = pdf2md.Cached(lambda model, png, formula=False: calls.append(formula) or ("lu", False),
+                           tmp_path, "hote")
+    cached("glm-ocr", b"image")
+    cached("glm-ocr", b"image", True)
+    cached("glm-ocr", b"image", True)
+    assert calls == [False, True] and cached.hits == 1
+
+
+def test_a_requested_page_is_read_whole_even_with_formulas(tmp_path, monkeypatch):
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    native = pdf2md.read_native
+
+    def with_a_formula(*args, **kwargs):
+        pages, sources = native(*args, **kwargs)
+        for page in pages.values():
+            page.formula_boxes = {99: (10.0, 10.0, 60.0, 30.0)}
+        return pages, sources
+
+    monkeypatch.setattr(pdf2md, "read_native", with_a_formula)
+    calls = []
+
+    def ocr(model, png, formula=False):
+        calls.append(formula)
+        return ("$$x$$", False) if formula else ("", False)
+
+    pdf2md.convert(pdf, tmp_path / "sortie", pages="1-2", ocr_pages="1", ocr=ocr, log=lambda message: None)
+    # Page 1 requested: whole. Page 2: its formula alone, then whole for want of an image to put it in.
+    assert calls == [False, True, False]
+
+
+def test_review_tells_a_program_and_shows_an_eye_the_flagged_pages(tmp_path):
+    import json
+
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    out, review = tmp_path / "sortie", tmp_path / "revue"
+
+    def ocr(model, png):
+        return "Texte <lu> par le modèle : $$a < b$$", False
+
+    report = pdf2md.convert(pdf, out, ocr=ocr, review=review, log=lambda message: None)
+    data = json.loads((review / "report.json").read_text(encoding="utf-8"))
+    assert data["pdf2md"] == pdf2md.__version__ and data["code"] == 0 and data["pages"] == 3
+    assert data["files"] == sorted(name for name in read(out)) and data["unread_pages"] == []
+    assert data["flagged_pages"] == [3]
+    third = data["details"][2]
+    assert (third["page"], third["reader"], third["reason"]) == (3, "qwen3.6:35b", "page without text")
+    assert third["files"] == ["3 - Chapter 3 Gamma.md"] and data["details"][0]["reader"] == "pdf"
+    page = (review / "review.html").read_text(encoding="utf-8")
+    assert 'id="p3"' in page and 'id="p1"' not in page and "1 page(s) to review out of 3" in page
+    # The converted text is shown as is, without becoming HTML.
+    assert "Texte &lt;lu&gt; par le modèle : $$a &lt; b$$" in page
+    assert [path.name for path in (review / "pages").iterdir()] == ["p0003.jpg"]
+    assert pymupdf.Pixmap(str(review / "pages" / "p0003.jpg")).width > 100
+    # Nothing of the review goes into the output folder.
+    assert not any("review" in name or "report" in name or name.endswith(".jpg") for name in read(out))
+    assert report.unread == []
+
+
+def test_review_reports_unread_pages_and_missing_words(tmp_path):
+    import json
+
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    pdf2md.convert(pdf, tmp_path / "sortie", ocr=None, review=tmp_path / "revue", log=lambda message: None)
+    data = json.loads((tmp_path / "revue" / "report.json").read_text(encoding="utf-8"))
+    assert data["code"] == 2 and data["unread_pages"] == [3] and data["details"][2]["reader"] == pdf2md.UNREAD
+    assert all(isinstance(entry["missing_words"], list) for entry in data["details"])
+
+
+def test_command_line_writes_the_review_where_asked(tmp_path, capsys):
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    assert pdf2md.main([str(pdf), "-o", str(tmp_path / "sortie"), "--ocr", "no", "--review", str(tmp_path / "r")]) == 2
+    assert (tmp_path / "r" / "review.html").exists() and "report.json" in capsys.readouterr().out
+
+
+NATIVE_TABLE = "\n".join([
+    "|VARIABLES|COMPRESSION|NO LOAD|", "|---|---|---|",
+    "|υr= <sup>υ</sup><br>υ0<br>=<sup>ρ0</sup><br>ρ|< 1|1|", "|μ= <sup>1</sup><br>υr<br>−1|> 0|0|"])
+READ_TABLE = "\n".join([
+    "| VARIABLES | COMPRESSION | NO LOAD |", "|---|---|---|",
+    r"| $v_r = \frac{v}{v_0} = \frac{\rho_0}{\rho}$ | < 1 | 1 |", r"| $\mu = \frac{1}{v_r} - 1$ | > 0 | 0 |"])
+
+
+def table_page(reason="tables with formulas", formulas=None):
+    doc = pymupdf.open()
+    doc.new_page()
+    page = pdf2md.Page(1, f"Avant le tableau.\n\n{NATIVE_TABLE}\n\nAprès.", reason=reason,
+                       formula_boxes=formulas or {}, table_boxes={7: ((50.0, 100.0, 400.0, 200.0), NATIVE_TABLE, None)})
+    return doc, page
+
+
+def test_a_table_with_formulas_is_read_alone_and_replaces_the_flattened_one():
+    doc, page = table_page()
+    calls, messages = [], []
+
+    def ocr(model, png, kind=False):
+        calls.append(kind)
+        return READ_TABLE, False
+
+    pdf2md.read_with_models(doc, [page], pdf2md.MODELS, ocr, 150, messages.append)
+    assert calls == [pdf2md.TABLE]
+    assert page.text == f"Avant le tableau.\n\n{READ_TABLE}\n\nAprès."
+    assert (page.reader, page.reason, page.notes) == ("glm-ocr", "tables with formulas, read one by one", [])
+    assert any("reading 1 table(s) on p. 1" in message for message in messages)
+
+
+def test_a_table_reading_that_changes_shape_or_loses_words_is_refused():
+    shifted = READ_TABLE.replace("| VARIABLES | COMPRESSION | NO LOAD |", "| | COMPRESSION | NO LOAD |\n| VARIABLES | | |")
+    for answer, why in ((shifted, "of a different shape (4 rows × 3 columns instead of 3 × 3)"),
+                        (READ_TABLE.replace("COMPRESSION", "").replace("NO LOAD", ""), "incomplete, it lacks 3 words out of"),
+                        ("Je ne vois pas de tableau.", "unusable")):
+        doc, page = table_page()
+        pdf2md.read_with_models(doc, [page], pdf2md.MODELS, lambda model, png, kind=False: (answer, False),
+                                150, lambda message: None)
+        # The page stays the PDF's, and the report says why.
+        assert NATIVE_TABLE in page.text and page.reader == "pdf"
+        assert len(page.notes) == 1 and why in page.notes[0], page.notes
+    assert pdf2md.table_refusal(NATIVE_TABLE, READ_TABLE) == ""
+
+
+def test_tables_follow_the_formulas_of_their_page_and_can_be_left_alone():
+    doc, page = table_page("formulas", {3: (10.0, 10.0, 60.0, 30.0)})
+    page.text = "![](images/g-p0001-03.png)\n\n" + page.text
+    calls = []
+
+    def ocr(model, png, kind=False):
+        calls.append(kind)
+        return (READ_TABLE if kind == pdf2md.TABLE else "$$a = b$$"), False
+
+    pdf2md.read_with_models(doc, [page], pdf2md.MODELS, ocr, 150, lambda message: None)
+    assert calls == [True, pdf2md.TABLE] and page.reason == "formulas, read one by one"
+    assert page.text.startswith("$$a = b$$") and READ_TABLE in page.text
+    doc, page = table_page("formulas", {3: (10.0, 10.0, 60.0, 30.0)})
+    page.text = "![](images/g-p0001-03.png)\n\n" + page.text
+    calls.clear()
+    pdf2md.read_with_models(doc, [page], pdf2md.MODELS, ocr, 150, lambda message: None, tables=False)
+    assert calls == [True] and NATIVE_TABLE in page.text
+
+
+def test_table_markdown_reads_html_and_markdown_answers():
+    html_table = ('<table border="1"><tr><td>VARIABLES</td><td>NO LOAD</td></tr>'
+                  r'<tr><td>$v_{r}=\frac{v}{v_{0}}$</td><td>&lt;1</td></tr><tr><td>a|b</td><td>x<br>y</td></tr></table>')
+    assert pdf2md.table_markdown(html_table) == "\n".join([
+        "|VARIABLES|NO LOAD|", "|---|---|", r"|$v_{r}=\frac{v}{v_{0}}$|<1|", r"|a\|b|x y|"])
+    assert pdf2md.table_markdown("Voici :\n\n" + READ_TABLE + "\n\nFin.") == READ_TABLE
+    # Merged cell, uneven rows, table without a body: nothing safe to draw from it.
+    assert pdf2md.table_markdown('<table><tr><td colspan="2">a</td></tr><tr><td>b</td><td>c</td></tr></table>') == ""
+    assert pdf2md.table_markdown("<table><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table>") == ""
+    assert pdf2md.table_markdown("| a | b |\n|---|---|") == ""
+    assert pdf2md.table_shape(NATIVE_TABLE) == pdf2md.table_shape(READ_TABLE) == (3, 3)
+    assert pdf2md.table_shape(r"| a \| b | c |") == (1, 2)
+
+
+def test_a_table_has_its_own_prompt_and_upsilon_reads_as_v():
+    assert pdf2md.prompt_for("glm-ocr", pdf2md.TABLE) == "Table Recognition:"
+    assert pdf2md.prompt_for("autre", pdf2md.TABLE) == pdf2md.DEFAULT_TABLE_PROMPT
+    # The LS-DYNA manuals encode their italic "v" as upsilon: every model reads a "v" there.
+    assert pdf2md.all_words("υr = υ / υ0") == pdf2md.all_words(r"$v_r = v / v_0$") == ["v", "r", "v", "v", "0"]
+    assert pdf2md.all_words(r"\upsilon") == ["v"]
+
+
+def test_a_table_is_measured_against_the_words_of_the_pdf_not_its_flattened_reading(tmp_path):
+    import collections
+
+    # The direct reading sticks "ParameterZin" together and splits "com- plete": the model reads right.
+    native = "|VARIABLE|DESCRIPTION|\n|---|---|\n|Z|ParameterZin the fraction (see Remarks)|\n|RMAX|The reaction is com-<br>plete.|"
+    table = "| VARIABLE | DESCRIPTION |\n|---|---|\n| Z | Parameter $Z$ in the fraction (see Remarks) |\n| RMAX | The reaction is complete. |"
+    expected = collections.Counter(pdf2md.all_words(
+        "VARIABLE DESCRIPTION Z Parameter Z in the fraction (see Remarks) RMAX The reaction is complete."))
+    assert "incomplete" in pdf2md.table_refusal(native, table)
+    assert pdf2md.table_refusal(native, table, expected) == ""
+    # box_words joins back a word hyphenated at the end of a line and only takes the box.
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "The reaction is com-", fontsize=11)
+    page.insert_text((72, 114), "plete for densities.", fontsize=11)
+    page.insert_text((72, 300), "Hors de la boîte.", fontsize=11)
+    assert sorted(pdf2md.box_words(page, (60, 80, 400, 130)).elements()) == [
+        "complete", "densities", "for", "is", "reaction", "the"]
+
+
+def test_a_table_reading_that_changes_a_number_is_refused():
+    native = "|Name|TATB|PETN|\n|---|---|---|\n|A3 (Mbar)|.42788|4.4774|\n|R1|16.688|44.169|"
+    assert pdf2md.table_refusal(native, native.replace(".42788", "4.2788")) == "unfaithful, it lacks the number 42788"
+    assert pdf2md.table_refusal(native, native.replace("A3 (Mbar)", "$A_3$ (Mbar)")) == ""
+
+
+def test_a_page_reading_that_loses_a_number_is_rejected():
+    words = " ".join(f"mot{chr(97 + i)}" for i in range(26))
+    for answer, kept in ((f"{words} vaut 16.688 Mbar", True), (f"{words} vaut 1.6688 Mbar", False)):
+        doc = pymupdf.open()
+        doc.new_page()
+        page = pdf2md.Page(1, f"{words} vaut 16.688 Mbar", reason="reading requested")
+        pdf2md.read_with_models(doc, [page], pdf2md.MODELS, lambda model, png: (answer + " $x$", False), 150,
+                                lambda message: None)
+        assert (page.reader == "glm-ocr") is kept
+        assert kept or page.notes == ["reading by glm-ocr rejected, it lacks the numbers 16 688: PDF text kept"]
+
+
+def fused_page():
+    """Two cards drawn with rules, then a "name, description" list without rules."""
+    doc = pymupdf.open()
+    page = doc.new_page()
+    for top, name, values in ((100, "Card 1", ("EOSID", "A1")), (200, "Card 2", ("ADIAB", ""))):
+        for x in (70, 130, 190, 250):
+            page.draw_line((x, top), (x, top + 60))
+        for y in (top, top + 60):
+            page.draw_line((70, y), (250, y))
+        for column, texts in enumerate(((name, "Variable", "Type"), ("1", values[0], "F"), ("2", values[1], ""))):
+            for row, text in enumerate(texts):
+                page.insert_text((76 + 60 * column, top + 14 + 20 * row), text, fontsize=9)
+    page.draw_line((70, 302), (130, 302))  # the underline of a header is not a table
+    for y, name, lines in ((300, "VARIABLE", ["DESCRIPTION"]), (320, "EOSID", ["Equation of state ID. A unique num-", "ber must be specified."]),
+                           (350, "V0", ["Initial relative volume"])):
+        page.insert_text((76, y), name, fontsize=9)
+        for k, line in enumerate(lines):
+            page.insert_text((200, y + 12 * k), line, fontsize=9)
+    return doc, page
+
+
+def test_tables_merged_by_the_layout_are_separated_along_the_ruled_lines():
+    doc, page = fused_page()
+    parts = pdf2md.split_table(page, {"bbox": (72, 100, 400, 360)})
+    assert [markdown for _, markdown in parts] == [
+        "|Card 1|1|2|\n|---|---|---|\n|Variable|EOSID|A1|\n|Type|F||",
+        "|Card 2|1|2|\n|---|---|---|\n|Variable|ADIAB||\n|Type|F||",
+        "|VARIABLE|DESCRIPTION|\n|---|---|\n|EOSID|Equation of state ID. A unique number must be specified.|\n"
+        "|V0|Initial relative volume|"]
+    # A lone table, or one without rules, stays with the direct reading.
+    assert pdf2md.split_table(page, {"bbox": (72, 100, 400, 165)}) is None
+    assert pdf2md.split_table(page, {"bbox": (72, 290, 400, 360)}) is None
+
+
+def test_a_separation_is_kept_only_if_it_gives_back_the_words_of_the_pdf():
+    doc, page = fused_page()
+    hashed = "|Card 1 1 2|Card 2|\n|---|---|\n|Variable EOSID A1|Equati on of sta te|\n\n\n"
+    chunk = {"text": "Avant.\n\n" + hashed + "Après.", "page_boxes": [
+        {"index": 0, "class": "text", "bbox": (72, 60, 400, 80), "pos": (0, 8)},
+        {"index": 1, "class": "table", "bbox": (72, 100, 400, 360), "pos": (8, 8 + len(hashed))}]}
+    text, tables = pdf2md.separate_tables(page, chunk)
+    assert text.startswith("Avant.\n\n|Card 1|1|2|") and text.endswith("|V0|Initial relative volume|\n\nAprès.")
+    assert len(tables) == 3 and "Equati on" not in text
+    # If the merged table already gave back all the words, it stays as is.
+    whole = " ".join(word[4] for word in page.get_text("words")) + "\n\n"
+    chunk = {"text": whole, "page_boxes": [{"index": 0, "class": "table", "bbox": (72, 100, 400, 360),
+                                            "pos": (0, len(whole))}]}
+    monkey = pdf2md.split_table
+    try:
+        pdf2md.split_table = lambda page, box: [(pymupdf.Rect(box["bbox"]), "|un|tableau|\n|---|---|\n|sans|mots|")]
+        assert pdf2md.separate_tables(page, chunk)[0] == whole
+    finally:
+        pdf2md.split_table = monkey
+
+
+def test_a_name_on_two_lines_stays_in_one_row_of_the_list():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    for y, name, text in ((100, "VARIABLE", "DESCRIPTION"), (125, "C, Si,", "Constants in the equation of state"),
+                          (137, "GAMMA0", ""), (162, "A", "First order volume correction"), (187, "E0", "")):
+        page.insert_text((76, y), name, fontsize=9)
+        page.insert_text((200, y), text, fontsize=9)
+    assert pdf2md.list_table(page, pymupdf.Rect(60, 85, 500, 200)) == "\n".join([
+        "|VARIABLE|DESCRIPTION|", "|---|---|", "|C, Si, GAMMA0|Constants in the equation of state|",
+        "|A|First order volume correction|", "|E0||"])
+
+
+def test_a_card_whose_cells_span_two_columns_takes_the_columns_of_its_body():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    for x in (70, 130, 210, 290):  # the body's rules, over the whole height
+        page.draw_line((x, 100), (x, 160))
+    for x in (170, 250):  # those that only separate the column numbers
+        page.draw_line((x, 100), (x, 120))
+    for x, texts in ((76, ("Card 2", "Variable", "Type")), (146, ("1", "", "")), (186, ("2", "", "")),
+                     (226, ("3", "", "")), (266, ("4", "", "")), (160, ("", "[VAR]1", "F")), (240, ("", "[VAR]2", "F"))):
+        for row, text in enumerate(texts):
+            page.insert_text((x, 114 + 20 * row), text, fontsize=9)
+    drawings = page.get_drawings()
+    assert pdf2md.grid_table(page, pymupdf.Rect(60, 95, 300, 165), drawings) == "\n".join([
+        "|Card 2|1–2|3–4|", "|---|---|---|", "|Variable|[VAR]1|[VAR]2|", "|Type|F|F|"])
+
+
+def test_formulas_are_displayed_as_the_pdf_prints_them():
+    # In an array, MathJax would set the limits of a sum beside it: each cell gets the display style.
+    array = r"\begin{array}{c c} a & b \\ \hline \sum_{i} x_i & \frac{1}{2} \\ \end{array}"
+    assert pdf2md.displayed(array) == (r"\begin{array}{c c} \displaystyle a & \displaystyle b \\ \hline "
+                                       r"\displaystyle \sum_{i} x_i & \displaystyle \frac{1}{2} \\ \end{array}")
+    assert pdf2md.displayed(r"\begin{array}{l} a = b \\ c \end{array}") == r"\begin{array}{l} a = b \\ c \end{array}"
+    # A long arrow over one letter overhangs the "d" before it; over two letters it is the right one.
+    # Even the short one touches a differential "d" glued to it: a thin space separates them.
+    assert pdf2md.displayed(r"d \overrightarrow {\mathbf {p}} + \overrightarrow{\theta} + \overrightarrow{AB} = \overrightarrow {0}") == (
+        r"d \, \vec {\mathbf {p}} + \vec {\theta} + \overrightarrow{AB} = \vec {0}")
+    assert pdf2md.block_formula(r"$$\frac{d \overrightarrow{p}}{dt}$$") == r"$$\frac{d \, \vec {p}}{dt}$$"
+    assert pdf2md.displayed(r"\mathrm{d}\vec{s} + d \, \vec{s} + \vec{d}") == r"\mathrm{d}\vec{s} + d \, \vec{s} + \vec{d}"
+
+
+def test_a_formula_box_is_split_at_the_lines_of_text_it_holds():
+    doc = pymupdf.open()
+    pdf_page = doc.new_page()
+    pdf_page.insert_text((72, 100), "Now, we can sum all torques of all external forces:", fontsize=10)
+    pdf_page.insert_text((72, 130), "T = 938 N, F = m a", fontsize=10)
+    pdf_page.insert_text((72, 160), "Rx = Ax + Bx, Ry = Ay + By", fontsize=10)
+    zone = (60.0, 85.0, 400.0, 170.0)
+    assert pdf2md.formula_parts(pdf_page, (62.0, 88.0, 398.0, 168.0), zone) == [
+        ("text", "Now, we can sum all torques of all external forces:"), ("formula", (60.0, ANY, 400.0, 170.0))]
+    # Symbols such as "Rx" or "By" are not words: a box of formulas alone is left whole.
+    assert pdf2md.formula_parts(pdf_page, (62.0, 118.0, 398.0, 168.0), zone) == []
+
+
+def test_the_text_of_a_formula_box_stays_the_pdfs_and_only_formulas_go_to_the_model():
+    doc, page = formula_page()
+    page.formula_parts = {3: [("formula", (100.0, 100.0, 300.0, 115.0)), ("text", "Refer to the free-body diagram."),
+                              ("formula", (100.0, 125.0, 300.0, 140.0))]}
+    answers = iter([("$$ a = b $$", False), ("$$ c = d $$", False)])
+    calls = []
+
+    def ocr(model, png, formula=False):
+        calls.append(formula)
+        return next(answers)
+
+    pdf2md.read_with_models(doc, [page], pdf2md.MODELS, ocr, 150, lambda message: None)
+    assert calls == [True, True]
+    assert "$$a = b$$\n\nRefer to the free-body diagram.\n\n$$c = d$$" in page.text
+
+
+def test_a_line_crossed_by_a_formula_is_not_taken_for_text():
+    # A tall formula touching a line of a definition list: read left to right, the words would be shuffled.
+    doc = pymupdf.open()
+    pdf_page = doc.new_page()
+    pdf_page.insert_text((72, 100), "For the weak texture model the yield function is defined as", fontsize=10)
+    pdf_page.insert_text((90, 106), "R = Q [1 - exp(-C e)]", fontsize=10)
+    pdf_page.insert_text((72, 130), "T = 938 N", fontsize=10)
+    pdf_page.insert_text((72, 160), "Body text of the page, at the size of the body.", fontsize=10)
+    assert pdf2md.formula_parts(pdf_page, (62.0, 88.0, 398.0, 135.0), (60.0, 85.0, 400.0, 138.0)) == []
+
+
+def test_powers_of_ten_and_table_cells_are_not_lost_words():
+    # The PDF glues an exponent to its base: "1012" is 10<sup>12</sup>, or 10^{12} in a model's LaTeX.
+    assert pdf2md.all_words("1 Tm = 10<sup>12</sup> m") == ["1", "tm", "1012", "m"]
+    assert pdf2md.all_words("1.00 × 10^{3} and 10 ^ { 12 }") == pdf2md.all_words("1.00 × 103 and 1012")
+    assert pdf2md.all_words("ft<sup>2</sup> 10<sup>–2</sup>") == ["ft", "2", "10", "2"]
+    # A hyphen at the end of a table cell does not glue the next cell, on the same row, to it.
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "atto-", fontsize=11)
+    page.insert_text((140, 100), "a", fontsize=11)
+    assert sorted(pdf2md.box_words(page, (60, 80, 400, 130)).elements()) == ["a", "atto"]
+    assert sorted(pdf2md.source_words(page, []).elements()) == ["a", "atto"]
