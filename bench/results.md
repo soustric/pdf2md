@@ -23,3 +23,6 @@ does not measure the model.
 | 2026-12-05 | openstax-physics-1 | 0.9.7 | `deepseek-ocr`, prompt `Free OCR.` | Ollama | zones | 0/29 | 0.262 | 50 |  |
 | 2026-12-05 | openstax-physics-1 | 0.9.7 | `maternion/LightOnOCR-3:4b`, image alone | Ollama | zones | 15/29 | 0.930 | 61 |  |
 | 2026-12-05 | openstax-physics-1 | 0.9.7 | `llamaindex/ocria-1`, image alone | Ollama | zones | 10/29 | 0.512 | 72 |  |
+| 2026-12-05 | openstax-physics-1 | 0.9.8 | `llamaindex/ocria-1` | Ollama | zones | 21/29 | 0.928 | cache |  |
+| 2026-12-05 | openstax-physics-1 | 0.9.8 | `llamaindex/ocria-1`, image alone | Ollama | zones | 20/29 | 0.925 | cache |  |
+| 2026-12-05 | openstax-physics-1 | 0.9.8 | `richardyoung/olmocr2:7b-q8` | Ollama | zones | 12/29 | 0.853 | cache |  |

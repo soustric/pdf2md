@@ -989,6 +989,16 @@ def test_block_formula_keeps_one_formula_between_double_dollars():
     assert pdf2md.block_formula("$$a$$ puis $$b$$") == ""
 
 
+def test_an_equation_number_written_beside_the_block_goes_into_it():
+    # ocria-1, deepseek-ocr and olmocr2 write the number outside the $$: the reading was thrown away.
+    assert pdf2md.block_formula("$$a = b$$ (2.25)") == r"$$a = b \tag{2.25}$$"
+    assert pdf2md.block_formula("(10.28)\n$$\nd W = c\n$$") == r"$$d W = c \tag{10.28}$$"
+    assert pdf2md.block_formula("```markdown\n$$x = 1$$\n(12.7)\n```<|endoftext|>") == r"$$x = 1 \tag{12.7}$$"
+    # A number already tagged is not doubled; anything else beside the block still voids it.
+    assert pdf2md.block_formula(r"$$a \tag{3} $$ (3)") == ""
+    assert pdf2md.block_formula("$$a$$ (see below)") == pdf2md.block_formula("$$a$$ (2.5) $$b$$") == ""
+
+
 def test_words_in_a_formula_get_back_the_spaces_math_mode_swallows():
     space = pdf2md.space_words
     # As glm-ocr writes it: left alone, the formula displays "ifV" and "0(Arrhenius)".

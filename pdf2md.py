@@ -43,7 +43,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.7"
+__version__ = "0.9.8"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -1039,6 +1039,9 @@ LARGE_RE = re.compile(r"\\(?:sum|prod|int|oint|frac|lim)(?![A-Za-z])")
 ARROW_RE = re.compile(r"\\overrightarrow\s*\{\s*(\\mathbf\s*\{\s*[A-Za-z0-9]\s*\}|\\[A-Za-z]+|[A-Za-z0-9])\s*\}")
 # Even the short arrow leans left over an upright letter and touches a differential "d" glued to it.
 DIFFERENTIAL_RE = re.compile(r"(?<![\\A-Za-z])d\s*(?=\\vec(?![A-Za-z]))")
+# Several models write the equation number beside the block, "$$...$$ (2.25)" or "(2.25) $$...$$".
+NUMBERED_RE = re.compile(r"\s*(?:\((?P<before>\d+(?:\.\d+)*[a-z]?)\)\s*)?\$\$(?P<latex>.+?)\$\$"
+                         r"\s*(?:\((?P<after>\d+(?:\.\d+)*[a-z]?)\))?\s*", re.S)
 
 
 def displayed(latex):
@@ -1062,6 +1065,10 @@ def displayed(latex):
 def block_formula(text):
     """A model's answer to a lone formula, between "$$". Empty if it is unusable."""
     text = clean_model_output(text)
+    numbered = NUMBERED_RE.fullmatch(text)
+    # The number is the formula's tag, unless it already has one or the "block" spans several.
+    if numbered and bool(numbered["before"]) != bool(numbered["after"]) and not re.search(r"\\tag|\$", numbered["latex"]):
+        text = f"$${numbered['latex'].strip()} \\tag{{{numbered['before'] or numbered['after']}}}$$"
     # Two equations in the same box sometimes come back as two blocks: they are kept as they are.
     blocks = re.findall(r"\$\$(.+?)\$\$", text, re.S)
     if len(blocks) > 1 and not re.sub(r"\$\$.+?\$\$", "", text, flags=re.S).strip():
