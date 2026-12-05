@@ -291,7 +291,7 @@
     420.0,
     604.0
    ],
-   "latex": "$$\\begin{array}{c c} \\displaystyle \\mathrm {R o t a t i o n a l} & \\displaystyle \\mathrm {T r a n s l a t i o n a l} \\\\ \\hline \\displaystyle I = \\sum_ {i} m _ {i} r _ {i} ^ {2} & \\displaystyle m \\\\ \\displaystyle K = \\frac {1}{2} I \\omega^ {2} & \\displaystyle K = \\frac {1}{2} m v ^ {2} \\\\ \\displaystyle \\sum_ {i} \\tau_ {i} = I \\alpha & \\displaystyle \\sum_ {i} \\vec {\\mathbf {F}} _ {i} = m \\vec {\\mathbf {a}} \\\\ \\displaystyle W _ {A B} = \\int_ {\\theta A} ^ {\\theta B} \\left(\\sum_ {i} \\tau_ {i}\\right) d \\theta & \\displaystyle W = \\int \\vec {\\mathbf {F}} \\cdot d \\, \\vec {\\mathbf {s}} \\\\ \\displaystyle P = \\tau \\omega & \\displaystyle P = \\vec {\\mathbf {F}} \\cdot \\vec {\\mathbf {v}} \\\\ \\end{array}$$",
+   "latex": "$$\\begin{array}{c c} \\displaystyle \\mathrm {R o t a t i o n a l} & \\displaystyle \\mathrm {T r a n s l a t i o n a l} \\\\ \\hline \\displaystyle I = \\sum_ {i} m _ {i} r _ {i} ^ {2} & \\displaystyle m \\\\ \\displaystyle K = \\frac {1}{2} I \\omega^ {2} & \\displaystyle K = \\frac {1}{2} m v ^ {2} \\\\ \\displaystyle \\sum_ {i} \\tau_ {i} = I \\alpha & \\displaystyle \\sum_ {i} \\vec {\\mathbf {F}} _ {i} = m \\vec {\\mathbf {a}} \\\\ \\displaystyle W _ {A B} = \\int_ {\\theta_ {A}} ^ {\\theta_ {B}} \\left(\\sum_ {i} \\tau_ {i}\\right) d \\theta & \\displaystyle W = \\int \\vec {\\mathbf {F}} \\cdot d \\, \\vec {\\mathbf {s}} \\\\ \\displaystyle P = \\tau \\omega & \\displaystyle P = \\vec {\\mathbf {F}} \\cdot \\vec {\\mathbf {v}} \\\\ \\end{array}$$",
    "reviewed": true
   },
   {

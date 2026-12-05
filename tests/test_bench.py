@@ -1,4 +1,5 @@
-"""Tests of the test bench: the comparison of formulas, without PDF or model."""
+"""Tests of the test bench: the comparison of formulas and the results table, without PDF or model."""
+import datetime
 import json
 import pathlib
 import sys
@@ -22,6 +23,23 @@ def test_style_spacing_and_braces_are_not_differences():
     # Braces that delimit an argument do count: that is the root closed too early.
     assert bench.tokens(r"\sqrt{a b} c") != bench.tokens(r"\sqrt{a} b c")
     assert bench.tokens(r"a \\ b") == ["a", r"\\", "b"]
+
+
+def test_the_ways_models_write_the_same_layout_are_not_differences():
+    # Seen on 2026-12-05: eight models judged against references written in glm-ocr's way.
+    system = r"\left\{ \begin{array}{l l} R_x = A_x, \\ R_y = A_y. \\ \end{array} \right."
+    assert bench.similarity(system, r"\begin{cases} R_x &= A_x, \\[4pt] R_y &= A_y. \end{cases}") == 1.0
+    assert bench.similarity(system, r"\left\{\begin{aligned} R_{x} &= A_{x}, \\ R_{y} &= A_{y}. \end{aligned}\right.") == 1.0
+    assert bench.similarity(r"\vec{\mathbf{F}} \times \vec{\mathbf{B}} \tag{9.24}",
+                            r"\overset{\rightharpoonup}{F} \times \vec{{\bf B}} \eqno (9.24)") == 1.0
+    assert bench.similarity(r"F_1 + \dots + F_N, \quad r^\prime_k", r"F_1 + \cdots + F_N, r_{k}'") == 1.0
+    assert bench.similarity(r"F_{kx} \hat{i} = \vec{f}_j", r"F_{kx} {\hat i} = \vec{\mathrm f}_j") == 1.0
+    # What a reader would see differently still counts.
+    assert bench.similarity(r"x \tag{9.24}", "x") < 1.0
+    assert bench.similarity(r"\int_{\theta_A}^{\theta_B}", r"\int_{\theta A}^{\theta B}") < 1.0
+    assert bench.similarity(r"\hat{i} + \hat{j}", r"\hat{\imath} + \hat{\jmath}") < 1.0
+    assert bench.similarity(r"\begin{pmatrix} a \\ b \end{pmatrix}", r"a \\ b") < 1.0
+    assert bench.tokens(r"\frac{a}{b + c}") != bench.tokens(r"\frac{a b}{+ c}")
 
 
 def test_what_a_word_count_misses_is_a_difference():
@@ -56,3 +74,32 @@ def test_a_reference_is_found_by_name_in_references_then_in_local(tmp_path, monk
     # A path is taken as given; a new name is seeded in references/.
     assert bench.load(str(local / "manual.json"))[1] == local / "manual.json"
     assert bench.reference_path("new", existing=False) == references / "new.json"
+
+
+def test_a_measurement_is_a_row_of_the_results_table(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "BENCH", tmp_path)
+    monkeypatch.setattr(bench, "REFERENCES", tmp_path / "references")
+    monkeypatch.setattr(bench, "LOCAL", tmp_path / "local")
+    # A reference that is not published keeps its results out of the published table.
+    assert bench.results_path(tmp_path / "references" / "book.json") == tmp_path / "results.md"
+    assert bench.results_path(tmp_path / "local" / "manual.json") == tmp_path / "local" / "results.md"
+    assert bench.results_path(tmp_path / "elsewhere" / "manual.json") == tmp_path / "local" / "results.md"
+    summary = {"reference": "book", "model": "glm-ocr", "service": "Ollama", "formulas_read": "zones",
+               "pdf2md": "1.2.3", "readings": 29, "cached_readings": 0, "formulas": 29, "exact": 27,
+               "mean_score": 0.9912, "reviewed_references": 29, "seconds": 87.0, "seconds_per_page": 8.7}
+    table = tmp_path / "results.md"
+    bench.record(summary, table, datetime.date(2026, 12, 4))
+    bench.record({**summary, "cached_readings": 29, "formulas_read": "page", "lost_words": 3, "words": 900,
+                  "reviewed_references": 28}, table, datetime.date(2026, 12, 5))
+    bench.record({**summary, "cached_readings": 10}, table, datetime.date(2026, 12, 6))
+    bench.record({**summary, "prompt": "Free OCR."}, table, datetime.date(2026, 12, 7))
+    bench.record({**summary, "prompt": ""}, table, datetime.date(2026, 12, 8))
+    lines = table.read_text(encoding="utf-8").splitlines()
+    assert lines.count(bench.RESULTS_HEAD.splitlines()[-2]) == 1
+    assert lines[-5:] == [
+        "| 2026-12-04 | book | 1.2.3 | `glm-ocr` | Ollama | zones | 27/29 | 0.991 | 9 |  |",
+        "| 2026-12-05 | book | 1.2.3 | `glm-ocr` | Ollama | page | 27/29 (1 unreviewed) | 0.991 | cache | 3/900 |",
+        "| 2026-12-06 | book | 1.2.3 | `glm-ocr` | Ollama | zones | 27/29 | 0.991 | 9 (10/29 from cache) |  |",
+        "| 2026-12-07 | book | 1.2.3 | `glm-ocr`, prompt `Free OCR.` | Ollama | zones | 27/29 | 0.991 | 9 |  |",
+        "| 2026-12-08 | book | 1.2.3 | `glm-ocr`, image alone | Ollama | zones | 27/29 | 0.991 | 9 |  |",
+    ]

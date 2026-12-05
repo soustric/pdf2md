@@ -116,6 +116,9 @@ def test_anchor_images_follows_the_preceding_line_and_drops_formulas():
 
 def test_clean_model_output():
     assert pdf2md.clean_model_output("<|im_end|>```markdown\n# a\ntexte\n```") == "# a\ntexte"
+    # mistral-small-3.2 fences a formula as code: the fence would end up in the note.
+    assert pdf2md.block_formula("```latex\n\\frac{a}{b}\n```") == r"$$\frac{a}{b}$$"
+    assert pdf2md.clean_model_output("```tex\na = b\n```") == "a = b"
 
 
 def test_all_words_cuts_indices_the_same_way_whatever_their_form():
@@ -1319,6 +1322,10 @@ def test_formulas_are_displayed_as_the_pdf_prints_them():
     assert pdf2md.displayed(array) == (r"\begin{array}{c c} \displaystyle a & \displaystyle b \\ \hline "
                                        r"\displaystyle \sum_{i} x_i & \displaystyle \frac{1}{2} \\ \end{array}")
     assert pdf2md.displayed(r"\begin{array}{l} a = b \\ c \end{array}") == r"\begin{array}{l} a = b \\ c \end{array}"
+    # The space asked between two rows stays with their break: "\\ \displaystyle [6pt]" prints "[6pt]".
+    spaced = r"\begin{array}{l} \sum a \\[6pt] \sum b \\ [2pt] c \\[4pt] \end{array}"
+    assert pdf2md.displayed(spaced) == (r"\begin{array}{l} \displaystyle \sum a \\[6pt] \displaystyle \sum b "
+                                        r"\\ [2pt] \displaystyle c \\[4pt] \end{array}")
     # A long arrow over one letter overhangs the "d" before it; over two letters it is the right one.
     # Even the short one touches a differential "d" glued to it: a thin space separates them.
     assert pdf2md.displayed(r"d \overrightarrow {\mathbf {p}} + \overrightarrow{\theta} + \overrightarrow{AB} = \overrightarrow {0}") == (

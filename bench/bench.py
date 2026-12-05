@@ -8,6 +8,9 @@ LaTeX a model returns for each formula with a reference reviewed once by a human
     bench.py measure NAME --model glm-ocr          # scores a model: time, exact formulas
     bench.py measure NAME --api scaleway --model mistral-small-3.2-24b-instruct-2506 --formulas page
 
+Each measurement adds a row to bench/results.md, or to bench/local/results.md for a
+reference that is not public.
+
 NAME is a reference name, looked up in bench/references/ then in bench/local/ (git-ignored,
 for references built on documents that cannot be published), or the path of a JSON file.
 A reference is corrected by hand in its file, then marked "reviewed": true.
@@ -16,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import datetime
 import difflib
 import html
 import json
@@ -33,12 +37,41 @@ import pymupdf  # noqa: E402
 BENCH = pathlib.Path(__file__).resolve().parent
 REFERENCES = BENCH / "references"
 LOCAL = BENCH / "local"
+RESULTS = "results.md"
+RESULTS_HEAD = """# Formula bench results
+
+One row per `bench.py measure`. "cache": the readings came from the cache, so the time
+does not measure the model.
+
+| Date | Reference | pdf2md | Model | Service | Formulas read | Exact | Mean score | s per page | Words lost |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+"""
 
 # What changes the look of a formula without changing its meaning is not a mistake.
 STYLE_RE = re.compile(r"\\(?:mathrm|mathbf|mathit|mathsf|boldsymbol|bm|text|textrm|textbf|operatorname)\s*"
                       r"\{([^{}]*)\}")
-SPACING_RE = re.compile(r"\\(?:left|right|displaystyle|quad|qquad|limits|nolimits)(?![A-Za-z])"
+SPACING_RE = re.compile(r"\\(?:left|right|displaystyle|textstyle|scriptstyle|scriptsize|small|large|Large|"
+                        r"quad|qquad|limits|nolimits|mathop|eqno|leqno|"
+                        # a style left without braces applies to the next symbol: it is set aside too
+                        r"bf|rm|it|sf|mathrm|mathbf|mathit|mathsf|boldsymbol|bm)(?![A-Za-z])"
                         r"|(?<!\\)\\[,;!: ]|~")
+# Models write the same layout in several ways: these are brought to one before comparing.
+OLD_STYLE_RE = re.compile(r"\{\s*\\(bf|rm|it|sf)(?![A-Za-z])\s*([^{}]*)\}")  # {\bf v} is \mathbf{v}
+EMPTY_DELIMITER_RE = re.compile(r"\\(?:left|right)\s*\.")  # \right. draws nothing
+CASES_RE = re.compile(r"\\begin\s*\{cases\}")  # cases is an array opened by a brace
+# An array, aligned or cases: the rows and their content count, not the name nor the alignment.
+LAYOUTS = r"(?:array|aligned|align|alignat|gathered|gather|split|eqnarray|matrix|cases)\*?"  # not pmatrix: it draws
+ENVIRONMENT_RE = re.compile(r"(?:\\\\\s*)?\\end\s*\{" + LAYOUTS + r"\}"
+                            r"|\\begin\s*\{" + LAYOUTS + r"\}(?:\s*\{[lcr| ]*\})?|(?<!\\)&")
+TAG_RE = re.compile(r"\\tag\*?\s*\{([^{}]*)\}")  # an equation number, \tag{12.7} or (12.7)
+DOTS_RE = re.compile(r"\\(?:ldots|cdots|dotsc|dotsb|dots)(?![A-Za-z])|\.\s*\.\s*\.")
+PRIME_RE = re.compile(r"\^\s*(?:\{\s*\\prime\s*\}|\\prime(?![A-Za-z]))")
+ROW_SPACE_RE = re.compile(r"(?<=\\\\)\s*\[\s*-?[0-9.]+\s*(?:pt|em|ex|mm)\s*\]")  # "\\[10pt]": space between rows
+HARPOON_RE = re.compile(r"\\overset\s*\{\s*\\(?:rightharpoonup|rightarrow|to)\s*\}")  # the book's vector arrow
+# Commands whose braces delimit an argument; around anything else, braces only group.
+ONE_ARGUMENT = {r"\sqrt", r"\vec", r"\hat", r"\bar", r"\dot", r"\ddot", r"\tilde", r"\widehat", r"\widetilde",
+                r"\underline", r"\boxed", r"\check", r"\breve", r"\mathring"}
+TWO_ARGUMENTS = {r"\frac", r"\binom", r"\overset", r"\underset", r"\stackrel"}
 SAME = {r"\overline": r"\bar", r"\overrightarrow": r"\vec", r"\dfrac": r"\frac", r"\tfrac": r"\frac", r"\varepsilon": r"\epsilon",
         r"\le": r"\leq", r"\ge": r"\geq", r"\ne": r"\neq"}
 TOKEN_RE = re.compile(r"\\[A-Za-z]+|\\.|\S")
@@ -62,8 +95,17 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; margin: .
 
 
 def tokens(latex):
-    """The tokens of a formula, rid of style, spacing and superfluous braces."""
+    """The tokens of a formula, rid of style, spacing, layout and superfluous braces."""
     latex = latex.replace("$$", " ").strip().strip("$")  # two blocks of the same box read one after the other
+    latex = OLD_STYLE_RE.sub(r"\\mathbf{\2}", latex)
+    latex = EMPTY_DELIMITER_RE.sub(" ", latex)
+    latex = CASES_RE.sub(r"\\{ ", latex)
+    latex = ENVIRONMENT_RE.sub(" ", latex)
+    latex = TAG_RE.sub(r"(\1)", latex)
+    latex = DOTS_RE.sub(r" \\dots ", latex)
+    latex = PRIME_RE.sub("'", latex)
+    latex = HARPOON_RE.sub(r"\\vec", latex)
+    latex = ROW_SPACE_RE.sub(" ", latex)
 
     def unstyle(match):
         # In a subscript or superscript, braces carry meaning: "x^{EM}" is not "x^E M".
@@ -74,24 +116,43 @@ def tokens(latex):
     while previous != latex:  # a style may contain another
         previous, latex = latex, STYLE_RE.sub(unstyle, latex, count=1)
     found = [SAME.get(token, token) for token in TOKEN_RE.findall(SPACING_RE.sub(" ", latex))]
-    # Braces only count if they delimit the argument of what precedes them: "{x}"
-    # is worth "x", and so is a group set there with nothing before it ("= {\frac a b}", dear to Qwen).
-    kept, opened = [], []
+    # Braces only count if they delimit an argument or a script: "{x}" is worth "x", and so
+    # is a group set with nothing to take it ("= {\frac a b}", "F_{kx} {\hat i}", dear to Qwen).
+    kept, opened, second = [], [], None
     for token in found:
         if token == "{":
             before = kept[-1] if kept else ""
-            needed = before in ("^", "_", "}") or (before.startswith("\\") and before[1:].isalpha())
-            opened.append((len(kept), needed))
+            needed = before in ("^", "_") or before in ONE_ARGUMENT or before in TWO_ARGUMENTS or second == len(kept)
+            opened.append((len(kept), needed, before in TWO_ARGUMENTS))
             kept.append(token)
         elif token == "}" and opened:
-            start, needed = opened.pop()
+            start, needed, first_of_two = opened.pop()
             if needed and len(kept) - start != 2:
                 kept.append(token)
             else:
                 del kept[start]
+            second = len(kept) if first_of_two else None  # \frac{a}{b}: the next group is its second argument
         else:
             kept.append(token)
-    return kept
+    return prime_first(kept)
+
+
+def prime_first(found):
+    """A prime set before or after a subscript prints the same: it is put before."""
+    out = []
+    for token in found:
+        start = len(out) - 1
+        if token == "'" and out and out[-1] == "}":
+            depth = 0
+            for start in range(len(out) - 1, -1, -1):
+                depth += {"}": 1, "{": -1}.get(out[start], 0)
+                if depth == 0:
+                    break
+        if token == "'" and start > 0 and out[start - 1] == "_":
+            out.insert(start - 1, token)
+        else:
+            out.append(token)
+    return out
 
 
 def similarity(reference, reading):
@@ -221,8 +282,11 @@ def review(args):
 
 
 def measure(args):
-    data, _ = load(args.name)
+    data, path = load(args.name)
     ocr, model = reader(args)
+    if args.prompt is not None:
+        # The model's own prompt, tried before it is written into pdf2md; "" sends the image alone.
+        pdf2md.FORMULA_PROMPTS = {model.rsplit("/", 1)[-1]: args.prompt, **pdf2md.FORMULA_PROMPTS}
     if not args.no_cache:
         ocr = pdf2md.Cached(ocr, args.cache or pdf2md.cache_folder(), args.api.lower() if args.api else args.ollama)
     doc = open_pdf(args, data)
@@ -230,7 +294,7 @@ def measure(args):
     by_page = {}
     for formula in data["formulas"]:
         by_page.setdefault(formula["page"], []).append(formula)
-    results, seconds, lost, words = [], 0.0, 0, 0
+    results, seconds, lost, words, calls = [], 0.0, 0, 0, 0
     for number, formulas in by_page.items():
         started = time.monotonic()
         if args.formulas == "zones":
@@ -245,6 +309,7 @@ def measure(args):
             readings = [best_match(f["latex"], blocks) for f in formulas]
         spent = time.monotonic() - started
         seconds += spent
+        calls += len(formulas) if args.formulas == "zones" else 1
         exact = 0
         for formula, reading in zip(formulas, readings):
             score = similarity(formula["latex"], reading)
@@ -261,7 +326,13 @@ def measure(args):
                   + "; ".join(result["differences"][:4]))
     exact = sum(result["score"] == 1.0 for result in results)
     read = sum(result["reviewed"] for result in results)
-    summary = {"reference": args.name, "model": model, "formulas_read": args.formulas, "pdf2md": pdf2md.__version__,
+    # Only a known service is named: an address may be private, and the table may be published.
+    service = ("Ollama" if not args.api else args.api.lower() if args.api.lower() in pdf2md.SERVICES
+               else "other API")
+    summary = {"reference": path.stem, "model": model, "prompt": pdf2md.prompt_for(model, True),
+               "service": service, "formulas_read": args.formulas,
+               "pdf2md": pdf2md.__version__, "readings": calls,
+               "cached_readings": getattr(ocr, "hits", 0),
                "formulas": len(results), "exact": exact, "mean_score": round(sum(r["score"] for r in results)
                                                                              / max(len(results), 1), 3),
                "reviewed_references": read, "seconds": round(seconds, 1),
@@ -275,7 +346,42 @@ def measure(args):
     if args.output:
         args.output.write_text(json.dumps({"summary": summary, "details": results}, ensure_ascii=False, indent=1)
                                + "\n", encoding="utf-8", newline="\n")
+    if not args.no_record:
+        table = results_path(path)
+        record(summary, table)
+        print(f"Recorded in {table}")
     return summary
+
+
+def results_path(reference):
+    """A measurement goes to the published table only if its reference is published."""
+    public = reference.resolve().parent == REFERENCES.resolve()
+    return (BENCH if public else LOCAL) / RESULTS
+
+
+def record(summary, table, today=None):
+    """Adds a measurement as one row of a Markdown table, which is created with its head."""
+    exact = f"{summary['exact']}/{summary['formulas']}"
+    if summary["reviewed_references"] < summary["formulas"]:
+        exact += f" ({summary['formulas'] - summary['reviewed_references']} unreviewed)"
+    cached, readings = summary["cached_readings"], summary["readings"]
+    speed = f"{summary['seconds_per_page']:.0f}"
+    if cached and cached >= readings:
+        speed = "cache"
+    elif cached:
+        speed += f" ({cached}/{readings} from cache)"
+    lost = f"{summary['lost_words']}/{summary['words']}" if "lost_words" in summary else ""
+    model, prompt = f"`{summary['model']}`", summary.get("prompt", pdf2md.DEFAULT_FORMULA_PROMPT)
+    if prompt != pdf2md.DEFAULT_FORMULA_PROMPT:  # a model's own prompt is part of what was measured
+        model += f", prompt `{prompt}`" if prompt else ", image alone"
+    cells = [(today or datetime.date.today()).isoformat(), summary["reference"], summary["pdf2md"],
+             model, summary["service"], summary["formulas_read"], exact,
+             f"{summary['mean_score']:.3f}", speed, lost]
+    table.parent.mkdir(parents=True, exist_ok=True)
+    new = not table.exists()
+    with table.open("a", encoding="utf-8", newline="\n") as file:
+        file.write((RESULTS_HEAD if new else "") + "| " + " | ".join(str(cell).replace("|", "\\|") for cell in cells)
+                   + " |\n")
 
 
 def main(argv=None):
@@ -312,6 +418,9 @@ def main(argv=None):
     command.add_argument("--cache", type=pathlib.Path)
     command.add_argument("--no-cache", action="store_true")
     command.add_argument("-o", "--output", type=pathlib.Path, help="writes the details as JSON")
+    command.add_argument("--prompt", help="formula prompt to try instead of pdf2md's for this model (\"\" for none)")
+    command.add_argument("--no-record", action="store_true",
+                         help="does not add the measurement to the results table")
     model_options(command)
     command.set_defaults(run=measure)
 

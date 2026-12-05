@@ -43,7 +43,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.6"
+__version__ = "0.9.7"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -874,7 +874,8 @@ class Cached:
 
 def clean_model_output(text):
     text = re.sub(r"<\|[^|>]*\|>", "", text or "").strip()
-    fenced = re.fullmatch(r"```(?:markdown|md)?[ \t]*\n(.*?)\n?```", text, re.S)
+    # mistral-small-3.2 fences a lone formula as LaTeX code: the fence would stay in the note.
+    fenced = re.fullmatch(r"```(?:markdown|md|latex|tex)?[ \t]*\n(.*?)\n?```", text, re.S)
     text = (fenced.group(1) if fenced else text).strip()
     # Obsidian only renders formulas between dollars: delimited the LaTeX way, they
     # would stay raw text there (seen with nemotron-3.5-super-vl).
@@ -1048,7 +1049,8 @@ def displayed(latex):
         body = match.group(2)
         if not LARGE_RE.search(body) or r"\displaystyle" in body:
             return match.group(0)
-        body = re.sub(r"\\\\(?!\s*$)\s*", r"\\\\ \\displaystyle ", body)
+        # The space asked between two rows, "\\[6pt]", stays with the break: after the style it would print.
+        body = re.sub(r"\\\\(\s*\[[^\]]*\])?(?!\s*(?:\[[^\]]*\]\s*)?$)\s*", r"\\\\\1 \\displaystyle ", body)
         body = re.sub(r"(?<!\\)&\s*", r"& \\displaystyle ", body)
         # A rule opens its row: the style goes after it.
         body = re.sub(r"\\displaystyle (\\hline|\\cline\s*\{[^{}]*\})\s*", r"\1 \\displaystyle ", body)

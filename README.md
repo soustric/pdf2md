@@ -139,6 +139,10 @@ The shipped reference, `openstax-physics-1`, covers 29 formulas from *University
 Volume 1* (OpenStax, CC BY 4.0, https://openstax.org/books/university-physics-volume-1).
 Download the PDF from its `source` into `bench/local/`, which git ignores.
 
+Each measurement adds a row to [`bench/results.md`](bench/results.md), or to
+`bench/local/results.md` for a reference kept local; `--no-record` leaves the table alone.
+`--prompt` tries a model's own prompt (`""` for the image alone) before it is written into pdf2md.
+
 ## Development
 
 ```

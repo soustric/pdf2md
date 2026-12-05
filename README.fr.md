@@ -139,6 +139,10 @@ La référence fournie, `openstax-physics-1`, porte 29 formules de *University P
 Volume 1* (OpenStax, CC BY 4.0, https://openstax.org/books/university-physics-volume-1).
 Téléchargez le PDF depuis sa `source` dans `bench/local/`, que git ignore.
 
+Chaque mesure ajoute une ligne à [`bench/results.md`](bench/results.md), ou à
+`bench/local/results.md` pour une référence gardée en local ; `--no-record` n'y touche pas.
+`--prompt` essaie la consigne propre à un modèle (`""` pour l'image seule) avant de l'écrire dans pdf2md.
+
 ## Développement
 
 ```
