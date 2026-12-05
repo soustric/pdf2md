@@ -43,7 +43,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.9"
+__version__ = "0.9.10"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -1116,14 +1116,44 @@ def formula_pieces(page):
     return {index: page.formula_parts.get(index, [("formula", zone)]) for index, zone in page.formula_boxes.items()}
 
 
-def read_formulas(page, pngs, model, ocr):
+def formula_losses(pdf_page, zone, latex):
+    """What the PDF prints in a formula's zone and its reading lacks: words of three letters or more, digits.
+
+    The word check skips formula zones, whose PDF text is unreadable as such. But the layout
+    sometimes takes a whole table for a formula: on 2026-12-05, the "PDDT | Damage Tensor"
+    table of an LS-DYNA manual lost its header and its row numbers, and one of its 6x6
+    matrices came back 5x5, without a word in the report. Letters and digits survive the PDF's
+    broken math text, so they are compared; a command name counts as read (\\max reads "max").
+    """
+    x0, y0, x1, y1 = zone
+    printed = " ".join(word for wx0, wy0, wx1, wy1, word, *_ in pdf_page.get_text("words")
+                       if x0 <= (wx0 + wx1) / 2 <= x1 and y0 <= (wy0 + wy1) / 2 <= y1)
+    read = re.sub(r"[^A-Za-z0-9]", "", latex).lower()
+    words = [word for word in dict.fromkeys(re.findall(r"[A-Za-z]{3,}", printed)) if word.lower() not in read]
+    digits = collections.Counter(char for char in printed if char.isdigit())
+    digits.subtract(char for char in read if char.isdigit())
+    return words, {digit: count for digit, count in sorted(digits.items()) if count > 0}
+
+
+def losses_note(model, words, digits):
+    """The note that sends a formula whose reading lacks what the PDF prints to the review."""
+    lacks = []
+    if words:
+        lacks.append("the words " + ", ".join(words[:8]) + (" …" if len(words) > 8 else ""))
+    if digits:
+        lacks.append("the digits " + " ".join(digit if count == 1 else f"{digit}×{count}" for digit, count in digits.items()))
+    return f"formula read by {model} lacks what the PDF prints in it: " + "; ".join(lacks)
+
+
+def read_formulas(page, pngs, model, ocr, pdf_page=None):
     """Has the formulas of a page read one by one. Returns its text, or None, and the number of calls.
 
     `pngs` are the images of the formulas of `formula_pieces`, in order. The PDF's text does not
     go through the model: it can be neither lost nor rewritten. And a lone formula reads in a
-    few seconds, where the whole page takes a hundred.
+    few seconds, where the whole page takes a hundred. With `pdf_page`, a reading that lacks
+    words or digits the PDF prints in its zone is noted for review.
     """
-    formulas, calls, images = {}, 0, iter(pngs)
+    formulas, calls, images, notes = {}, 0, iter(pngs), []
     for index, parts in formula_pieces(page).items():
         read = []
         for kind, part in parts:
@@ -1135,8 +1165,13 @@ def read_formulas(page, pngs, model, ocr):
             latex = "" if truncated else block_formula(text)
             if not latex:
                 return None, calls
+            if pdf_page is not None:
+                words, digits = formula_losses(pdf_page, part, latex)
+                if words or digits:
+                    notes.append(losses_note(model, words, digits))
             read.append(latex)
         formulas[index] = "\n\n".join(read)
+    page.notes.extend(notes)
     return place_formulas(page.text, formulas), calls
 
 
@@ -1279,7 +1314,8 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
                     what = " and ".join(f"{count} {name}" for count, name in ((len(pngs), "formula(s)"),
                                                                               (len(boxes), "table(s)")) if count)
                     log(f"  {model}: reading {what} on p. {page.number} ({done}/{len(todo)})…")
-                zoned, calls = read_formulas(page, pngs, model, ask) if page.formula_boxes else (page.text, 0)
+                zoned, calls = (read_formulas(page, pngs, model, ask, pdf_page) if page.formula_boxes
+                                else (page.text, 0))
                 if zoned is None:
                     page.notes.append("a formula read alone is unusable: whole page sent to the model")
                 elif boxes:

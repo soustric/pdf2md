@@ -112,7 +112,9 @@ guide/
 ## Le recours aux modèles
 
 - **Les formules** sont découpées et lues une à une. Si l'une d'elles reste illisible, c'est
-  la page entière qui est confiée au modèle.
+  la page entière qui est confiée au modèle. Une lecture à laquelle manquent des mots ou des
+  chiffres que le PDF imprime dans la zone de la formule (un numéro d'équation perdu, un
+  tableau pris pour une formule) est signalée pour relecture.
 - **Les tableaux à symboles** sont relus par le modèle des formules. Sa lecture ne remplace
   le tableau du PDF que si elle en garde la forme, tous les nombres, et au moins 90 % des
   mots.

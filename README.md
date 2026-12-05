@@ -112,7 +112,9 @@ guide/
 ## How models are used
 
 - **Formulas** are cropped and read one by one. A formula that cannot be read sends the
-  whole page to the model instead.
+  whole page to the model instead. A reading that lacks words or digits the PDF prints in
+  the formula's zone (a lost equation number, a table taken for a formula) is flagged for
+  review.
 - **Tables** that carry symbols are reread by the formula model. The reading replaces the
   PDF's table only if it has the same shape, every number of the PDF, and loses at most
   10 % of its words.

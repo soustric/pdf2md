@@ -1326,6 +1326,27 @@ def test_a_card_whose_cells_span_two_columns_takes_the_columns_of_its_body():
         "|Card 2|1–2|3–4|", "|---|---|---|", "|Variable|[VAR]1|[VAR]2|", "|Type|F|F|"])
 
 
+def test_a_formula_reading_that_lacks_what_the_pdf_prints_is_noted():
+    # Seen on 2026-12-05: a table taken for a formula lost its header and its row numbers.
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "PDDT   Damage Tensor", fontsize=11)
+    page.insert_text((72, 130), "2    1 - D1   0   0", fontsize=11)
+    page.insert_text((72, 150), "3    0   1 - D2   0", fontsize=11)
+    page.insert_text((72, 300), "Text outside the zone 9", fontsize=11)
+    zone = (60, 85, 400, 160)
+    words, digits = pdf2md.formula_losses(page, zone, r"\begin{array}{ccc} 1 - D_{1} & 0 & 0 \\ 0 & 1 - D_{2} & 0 \end{array}")
+    assert words == ["PDDT", "Damage", "Tensor"]
+    assert digits == {"2": 1, "3": 1}
+    assert pdf2md.losses_note("glm-ocr", words, digits) == (
+        "formula read by glm-ocr lacks what the PDF prints in it: the words PDDT, Damage, Tensor; the digits 2 3")
+    # A reading that keeps it all says nothing, whatever its LaTeX: spaced letters, commands, styles.
+    page.insert_text((72, 200), "max ext 12", fontsize=11)
+    assert pdf2md.formula_losses(page, (60, 185, 400, 210), r"\max f^{\mathrm {e x t}} = 1 2") == ([], {})
+    # Each digit lost counts: a 6x6 matrix read 5x5 loses zeros (four printed here, two read).
+    assert pdf2md.formula_losses(page, (60, 120, 400, 160), r"2 \; 1 - D_1 \; 0 \\ 3 \; 0 \; 1 - D_2")[1] == {"0": 2}
+
+
 def test_formulas_are_displayed_as_the_pdf_prints_them():
     # In an array, MathJax would set the limits of a sum beside it: each cell gets the display style.
     array = r"\begin{array}{c c} a & b \\ \hline \sum_{i} x_i & \frac{1}{2} \\ \end{array}"
