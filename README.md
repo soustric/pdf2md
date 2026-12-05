@@ -13,8 +13,11 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/before-after.png" width="760"
-       alt="A passage of a physics textbook with two summation formulas, above the same passage as a Markdown note where the formulas are LaTeX rendered by MathJax.">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/before-after-dark.png">
+    <img src="docs/images/before-after.png" width="760"
+         alt="A passage of a physics textbook with two summation formulas, above the same passage as a Markdown note where the formulas are LaTeX rendered by MathJax.">
+  </picture>
   <br>
   <sub>A page of <i>University Physics Volume 1</i> (OpenStax, CC BY 4.0), converted by pdf2md with <code>glm-ocr</code>.</sub>
 </p>

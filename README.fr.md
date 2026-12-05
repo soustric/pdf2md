@@ -13,8 +13,11 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/before-after-fr.png" width="760"
-       alt="Un passage d'un manuel de physique contenant deux formules de sommes, puis le même passage devenu note Markdown, où les formules sont du LaTeX rendu par MathJax.">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/before-after-fr-dark.png">
+    <img src="docs/images/before-after-fr.png" width="760"
+         alt="Un passage d'un manuel de physique contenant deux formules de sommes, puis le même passage devenu note Markdown, où les formules sont du LaTeX rendu par MathJax.">
+  </picture>
   <br>
   <sub>Une page de <i>University Physics Volume 1</i> (OpenStax, CC BY 4.0) convertie par pdf2md avec <code>glm-ocr</code>.</sub>
 </p>

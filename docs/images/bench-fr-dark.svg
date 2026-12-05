@@ -1,15 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="900" height="458" viewBox="0 0 900 458" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="488" viewBox="0 0 900 488" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">
 <text x="0" y="20" font-size="16" font-weight="600" fill="#efefef">Formules lues sans faute, sur 29</text>
 <text x="0" y="40" font-size="13" fill="#9c9c9c">Modèles locaux par Ollama, sur le banc openstax-physics-1.</text>
 <text x="896" y="46" text-anchor="end" font-size="12" fill="#9c9c9c">durée par page</text>
-<line x1="240.0" y1="52" x2="240.0" y2="418" stroke="#333333" stroke-width="1"/>
-<text x="240.0" y="436" text-anchor="middle" font-size="12" fill="#9c9c9c">0</text>
-<line x1="419.3103448275862" y1="52" x2="419.3103448275862" y2="418" stroke="#333333" stroke-width="1"/>
-<text x="419.3103448275862" y="436" text-anchor="middle" font-size="12" fill="#9c9c9c">10</text>
-<line x1="598.6206896551724" y1="52" x2="598.6206896551724" y2="418" stroke="#333333" stroke-width="1"/>
-<text x="598.6206896551724" y="436" text-anchor="middle" font-size="12" fill="#9c9c9c">20</text>
-<line x1="760.0" y1="52" x2="760.0" y2="418" stroke="#333333" stroke-width="1"/>
-<text x="760.0" y="436" text-anchor="middle" font-size="12" fill="#9c9c9c">29</text>
+<line x1="240.0" y1="52" x2="240.0" y2="448" stroke="#333333" stroke-width="1"/>
+<text x="240.0" y="466" text-anchor="middle" font-size="12" fill="#9c9c9c">0</text>
+<line x1="419.3103448275862" y1="52" x2="419.3103448275862" y2="448" stroke="#333333" stroke-width="1"/>
+<text x="419.3103448275862" y="466" text-anchor="middle" font-size="12" fill="#9c9c9c">10</text>
+<line x1="598.6206896551724" y1="52" x2="598.6206896551724" y2="448" stroke="#333333" stroke-width="1"/>
+<text x="598.6206896551724" y="466" text-anchor="middle" font-size="12" fill="#9c9c9c">20</text>
+<line x1="760.0" y1="52" x2="760.0" y2="448" stroke="#333333" stroke-width="1"/>
+<text x="760.0" y="466" text-anchor="middle" font-size="12" fill="#9c9c9c">29</text>
 <text x="228" y="78.0" text-anchor="end" font-size="13.5" font-weight="600" fill="#efefef">glm-ocr</text>
 <path d="M240,64.0 h462.2068965517241 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-462.2068965517241 z" fill="#338ced"><title>glm-ocr: 26/29, 19–31 s par page</title></path>
 <text x="712.2068965517242" y="78.0" font-size="13" font-weight="600" fill="#efefef">26</text>
@@ -42,20 +42,24 @@
 <path d="M240,274.0 h300.82758620689657 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-300.82758620689657 z" fill="#338ced"><title>Nanonets-OCR-s: 17/29, 733 s par page</title></path>
 <text x="550.8275862068965" y="288.0" font-size="13" font-weight="400" fill="#efefef">17</text>
 <text x="896" y="288.0" text-anchor="end" font-size="12.5" fill="#9c9c9c">733 s</text>
-<text x="228" y="318.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#efefef">inkling-2-mini</text>
-<path d="M240,304.0 h229.10344827586206 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-229.10344827586206 z" fill="#338ced"><title>inkling-2-mini: 13/29, 385 s par page</title></path>
-<text x="479.1034482758621" y="318.0" font-size="13" font-weight="400" fill="#efefef">13</text>
-<text x="896" y="318.0" text-anchor="end" font-size="12.5" fill="#9c9c9c">385 s</text>
-<text x="228" y="348.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#efefef">qwen4:35b-a3b</text>
-<path d="M240,334.0 h211.17241379310346 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-211.17241379310346 z" fill="#338ced"><title>qwen4:35b-a3b: 12/29, 128 s par page</title></path>
-<text x="461.1724137931035" y="348.0" font-size="13" font-weight="400" fill="#efefef">12</text>
-<text x="896" y="348.0" text-anchor="end" font-size="12.5" fill="#9c9c9c">128 s</text>
-<text x="228" y="378.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#efefef">olmOCR-2 7B</text>
-<path d="M240,364.0 h211.17241379310346 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-211.17241379310346 z" fill="#338ced"><title>olmOCR-2 7B: 12/29, 192 s par page</title></path>
+<text x="228" y="318.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#efefef">qwen3.6:35b, avec réflexion</text>
+<path d="M240,304.0 h247.0344827586207 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-247.0344827586207 z" fill="#338ced"><title>qwen3.6:35b, avec réflexion: 14/29, 427 s par page</title></path>
+<text x="497.0344827586207" y="318.0" font-size="13" font-weight="400" fill="#efefef">14</text>
+<text x="896" y="318.0" text-anchor="end" font-size="12.5" fill="#9c9c9c">427 s</text>
+<text x="228" y="348.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#efefef">inkling-2-mini</text>
+<path d="M240,334.0 h229.10344827586206 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-229.10344827586206 z" fill="#338ced"><title>inkling-2-mini: 13/29, 385 s par page</title></path>
+<text x="479.1034482758621" y="348.0" font-size="13" font-weight="400" fill="#efefef">13</text>
+<text x="896" y="348.0" text-anchor="end" font-size="12.5" fill="#9c9c9c">385 s</text>
+<text x="228" y="378.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#efefef">qwen4:35b-a3b</text>
+<path d="M240,364.0 h211.17241379310346 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-211.17241379310346 z" fill="#338ced"><title>qwen4:35b-a3b: 12/29, 128 s par page</title></path>
 <text x="461.1724137931035" y="378.0" font-size="13" font-weight="400" fill="#efefef">12</text>
-<text x="896" y="378.0" text-anchor="end" font-size="12.5" fill="#9c9c9c">192 s</text>
-<text x="228" y="408.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#efefef">deepseek-ocr</text>
-<path d="M240,394.0 h13.93103448275862 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-13.93103448275862 z" fill="#338ced"><title>deepseek-ocr: 1/29, 184 s par page</title></path>
-<text x="263.9310344827586" y="408.0" font-size="13" font-weight="400" fill="#efefef">1</text>
-<text x="896" y="408.0" text-anchor="end" font-size="12.5" fill="#9c9c9c">184 s</text>
+<text x="896" y="378.0" text-anchor="end" font-size="12.5" fill="#9c9c9c">128 s</text>
+<text x="228" y="408.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#efefef">olmOCR-2 7B</text>
+<path d="M240,394.0 h211.17241379310346 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-211.17241379310346 z" fill="#338ced"><title>olmOCR-2 7B: 12/29, 192 s par page</title></path>
+<text x="461.1724137931035" y="408.0" font-size="13" font-weight="400" fill="#efefef">12</text>
+<text x="896" y="408.0" text-anchor="end" font-size="12.5" fill="#9c9c9c">192 s</text>
+<text x="228" y="438.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#efefef">deepseek-ocr</text>
+<path d="M240,424.0 h13.93103448275862 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-13.93103448275862 z" fill="#338ced"><title>deepseek-ocr: 1/29, 184 s par page</title></path>
+<text x="263.9310344827586" y="438.0" font-size="13" font-weight="400" fill="#efefef">1</text>
+<text x="896" y="438.0" text-anchor="end" font-size="12.5" fill="#9c9c9c">184 s</text>
 </svg>
