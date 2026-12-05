@@ -26,8 +26,8 @@
 <path d="M240,154.0 h336.6896551724138 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-336.6896551724138 z" fill="#338ced"><title>OvisOCR2: 19/29, 15 s per page</title></path>
 <text x="586.6896551724137" y="168.0" font-size="13" font-weight="400" fill="#efefef">19</text>
 <text x="896" y="168.0" text-anchor="end" font-size="12.5" fill="#9c9c9c">15 s</text>
-<text x="228" y="198.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#efefef">qwen3.6:35b</text>
-<path d="M240,184.0 h318.7586206896552 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-318.7586206896552 z" fill="#338ced"><title>qwen3.6:35b: 18/29, 88 s per page</title></path>
+<text x="228" y="198.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#efefef">qwen3.6:35b-a3b</text>
+<path d="M240,184.0 h318.7586206896552 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-318.7586206896552 z" fill="#338ced"><title>qwen3.6:35b-a3b: 18/29, 88 s per page</title></path>
 <text x="568.7586206896551" y="198.0" font-size="13" font-weight="400" fill="#efefef">18</text>
 <text x="896" y="198.0" text-anchor="end" font-size="12.5" fill="#9c9c9c">88 s</text>
 <text x="228" y="228.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#efefef">PaddleOCR-VL-1.6</text>
@@ -42,8 +42,8 @@
 <path d="M240,274.0 h300.82758620689657 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-300.82758620689657 z" fill="#338ced"><title>Nanonets-OCR-s: 17/29, 733 s per page</title></path>
 <text x="550.8275862068965" y="288.0" font-size="13" font-weight="400" fill="#efefef">17</text>
 <text x="896" y="288.0" text-anchor="end" font-size="12.5" fill="#9c9c9c">733 s</text>
-<text x="228" y="318.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#efefef">qwen3.6:35b, with reasoning</text>
-<path d="M240,304.0 h247.0344827586207 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-247.0344827586207 z" fill="#338ced"><title>qwen3.6:35b, with reasoning: 14/29, 427 s per page</title></path>
+<text x="228" y="318.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#efefef">qwen3.6:35b-a3b, with reasoning</text>
+<path d="M240,304.0 h247.0344827586207 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-247.0344827586207 z" fill="#338ced"><title>qwen3.6:35b-a3b, with reasoning: 14/29, 427 s per page</title></path>
 <text x="497.0344827586207" y="318.0" font-size="13" font-weight="400" fill="#efefef">14</text>
 <text x="896" y="318.0" text-anchor="end" font-size="12.5" fill="#9c9c9c">427 s</text>
 <text x="228" y="348.0" text-anchor="end" font-size="13.5" font-weight="400" fill="#efefef">inkling-2-mini</text>
