@@ -3,8 +3,7 @@
 <h1 align="center">pdf2md</h1>
 
 <p align="center">
-  <b>Turn a documentation PDF into Markdown notes you can search,<br>
-  with the formulas in LaTeX and nothing silently lost.</b>
+  <b>Turns a PDF into Markdown notes, with its formulas in LaTeX.</b>
 </p>
 
 <p align="center">
@@ -21,7 +20,7 @@
 </p>
 
 pdf2md converts a manual, a guide or a textbook into a folder of Markdown notes, one file per
-chapter, ready for Obsidian or any Markdown tool.
+chapter, ready for [Obsidian](https://obsidian.md) or any Markdown tool.
 
 - **The text comes from the PDF**, read by [pymupdf4llm](https://pymupdf.readthedocs.io/en/latest/pymupdf4llm/):
   exact and fast, no model needed.
