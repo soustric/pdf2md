@@ -26,3 +26,6 @@ does not measure the model.
 | 2026-12-05 | openstax-physics-1 | 0.9.8 | `llamaindex/ocria-1` | Ollama | zones | 21/29 | 0.928 | cache |  |
 | 2026-12-05 | openstax-physics-1 | 0.9.8 | `llamaindex/ocria-1`, image alone | Ollama | zones | 20/29 | 0.925 | cache |  |
 | 2026-12-05 | openstax-physics-1 | 0.9.8 | `richardyoung/olmocr2:7b-q8` | Ollama | zones | 12/29 | 0.853 | cache |  |
+| 2026-12-05 | openstax-physics-1 | 0.9.8 | `qwen4:35b-a3b` | Ollama | zones | 12/29 | 0.951 | 128 |  |
+| 2026-12-05 | openstax-physics-1 | 0.9.8 | `hf.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF`, prompt `Formula Recognition:` | Ollama | zones | 17/29 | 0.954 | 38 |  |
+| 2026-12-05 | openstax-physics-1 | 0.9.8 | `hf.co/bartowski/ATH-MaaS_OvisOCR2-GGUF:Q8_0` | Ollama | zones | 19/29 | 0.916 | 15 |  |

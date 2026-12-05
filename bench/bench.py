@@ -48,12 +48,13 @@ does not measure the model.
 """
 
 # What changes the look of a formula without changing its meaning is not a mistake.
-STYLE_RE = re.compile(r"\\(?:mathrm|mathbf|mathit|mathsf|boldsymbol|bm|text|textrm|textbf|operatorname)\s*"
+STYLE_RE = re.compile(r"\\(?:mathrm|mathbf|mathit|mathsf|boldsymbol|bm|text|textrm|textbf|textup|textit|textsf|"
+                      r"operatorname)\s*"
                       r"\{([^{}]*)\}")
 SPACING_RE = re.compile(r"\\(?:left|right|displaystyle|textstyle|scriptstyle|scriptsize|small|large|Large|"
                         r"quad|qquad|limits|nolimits|mathop|eqno|leqno|"
                         # a style left without braces applies to the next symbol: it is set aside too
-                        r"bf|rm|it|sf|mathrm|mathbf|mathit|mathsf|boldsymbol|bm)(?![A-Za-z])"
+                        r"bf|rm|it|sf|mathrm|mathbf|mathit|mathsf|boldsymbol|bm|boldmath)(?![A-Za-z])"
                         r"|(?<!\\)\\[,;!: ]|~")
 # Models write the same layout in several ways: these are brought to one before comparing.
 OLD_STYLE_RE = re.compile(r"\{\s*\\(bf|rm|it|sf)(?![A-Za-z])\s*([^{}]*)\}")  # {\bf v} is \mathbf{v}
@@ -68,6 +69,7 @@ DOTS_RE = re.compile(r"\\(?:ldots|cdots|dotsc|dotsb|dots)(?![A-Za-z])|\.\s*\.\s*
 PRIME_RE = re.compile(r"\^\s*(?:\{\s*\\prime\s*\}|\\prime(?![A-Za-z]))")
 ROW_SPACE_RE = re.compile(r"(?<=\\\\)\s*\[\s*-?[0-9.]+\s*(?:pt|em|ex|mm)\s*\]")  # "\\[10pt]": space between rows
 HARPOON_RE = re.compile(r"\\overset\s*\{\s*\\(?:rightharpoonup|rightarrow|to)\s*\}")  # the book's vector arrow
+CARET_RE = re.compile(r"\\overset\s*\{\s*\\wedge\s*\}")  # a caret set over a letter is its hat
 # Commands whose braces delimit an argument; around anything else, braces only group.
 ONE_ARGUMENT = {r"\sqrt", r"\vec", r"\hat", r"\bar", r"\dot", r"\ddot", r"\tilde", r"\widehat", r"\widetilde",
                 r"\underline", r"\boxed", r"\check", r"\breve", r"\mathring"}
@@ -105,6 +107,7 @@ def tokens(latex):
     latex = DOTS_RE.sub(r" \\dots ", latex)
     latex = PRIME_RE.sub("'", latex)
     latex = HARPOON_RE.sub(r"\\vec", latex)
+    latex = CARET_RE.sub(r"\\hat", latex)
     latex = ROW_SPACE_RE.sub(" ", latex)
 
     def unstyle(match):

@@ -34,6 +34,8 @@ def test_the_ways_models_write_the_same_layout_are_not_differences():
                             r"\overset{\rightharpoonup}{F} \times \vec{{\bf B}} \eqno (9.24)") == 1.0
     assert bench.similarity(r"F_1 + \dots + F_N, \quad r^\prime_k", r"F_1 + \cdots + F_N, r_{k}'") == 1.0
     assert bench.similarity(r"F_{kx} \hat{i} = \vec{f}_j", r"F_{kx} {\hat i} = \vec{\mathrm f}_j") == 1.0
+    assert bench.similarity(r"\hat{\mathbf{k}} = \vec{\mathbf{a}}", r"\overset{\wedge}{k} = \vec{\boldmath a}") == 1.0
+    assert bench.similarity(r"f^{\mathrm{ext}}", r"f^{\textup{ext}}") == 1.0
     # What a reader would see differently still counts.
     assert bench.similarity(r"x \tag{9.24}", "x") < 1.0
     assert bench.similarity(r"\int_{\theta_A}^{\theta_B}", r"\int_{\theta A}^{\theta B}") < 1.0
