@@ -43,7 +43,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.8"
+__version__ = "0.9.9"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -54,6 +54,9 @@ BATCH = 25  # pages read at once: bounds memory and gives progress
 # context (4096) truncates the answer before the end of the page.
 NUM_CTX = 16384
 NUM_PREDICT = 8000
+# Reading is not reasoning: a model that thinks first is slower, and tempted to "correct" what it reads.
+# The bench switches it on to measure that (bench.py measure --think).
+THINK = False
 UNREAD = "unread"
 MODELS = {"formulas": "glm-ocr", "scan": "qwen3.6:35b"}  # Ollama's
 # Services that speak OpenAI's API (/chat/completions): address, variable that holds the key.
@@ -705,7 +708,7 @@ def ask_ollama(url, model, png, timeout=1800, formula=False):
         "model": model,
         "messages": [{"role": "user", "content": prompt, "images": [base64.b64encode(png).decode()]}],
         "stream": False,
-        "think": False,
+        "think": THINK,
         "options": {"temperature": 0, "num_ctx": NUM_CTX, "num_predict": NUM_PREDICT},
     }
 

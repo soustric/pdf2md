@@ -290,8 +290,14 @@ def measure(args):
     if args.prompt is not None:
         # The model's own prompt, tried before it is written into pdf2md; "" sends the image alone.
         pdf2md.FORMULA_PROMPTS = {model.rsplit("/", 1)[-1]: args.prompt, **pdf2md.FORMULA_PROMPTS}
+    if args.think:
+        if args.api:
+            sys.exit("Error: --think is for Ollama only")
+        pdf2md.THINK = True
     if not args.no_cache:
-        ocr = pdf2md.Cached(ocr, args.cache or pdf2md.cache_folder(), args.api.lower() if args.api else args.ollama)
+        # A reading with reasoning is kept apart: the cache key does not know about it.
+        folder = pathlib.Path(args.cache or pdf2md.cache_folder()) / ("think" if args.think else "")
+        ocr = pdf2md.Cached(ocr, folder, args.api.lower() if args.api else args.ollama)
     doc = open_pdf(args, data)
     pages = native_pages(doc, data["pages"])
     by_page = {}
@@ -332,7 +338,7 @@ def measure(args):
     # Only a known service is named: an address may be private, and the table may be published.
     service = ("Ollama" if not args.api else args.api.lower() if args.api.lower() in pdf2md.SERVICES
                else "other API")
-    summary = {"reference": path.stem, "model": model, "prompt": pdf2md.prompt_for(model, True),
+    summary = {"reference": path.stem, "model": model, "prompt": pdf2md.prompt_for(model, True), "think": args.think,
                "service": service, "formulas_read": args.formulas,
                "pdf2md": pdf2md.__version__, "readings": calls,
                "cached_readings": getattr(ocr, "hits", 0),
@@ -377,6 +383,8 @@ def record(summary, table, today=None):
     model, prompt = f"`{summary['model']}`", summary.get("prompt", pdf2md.DEFAULT_FORMULA_PROMPT)
     if prompt != pdf2md.DEFAULT_FORMULA_PROMPT:  # a model's own prompt is part of what was measured
         model += f", prompt `{prompt}`" if prompt else ", image alone"
+    if summary.get("think"):
+        model += ", with reasoning"
     cells = [(today or datetime.date.today()).isoformat(), summary["reference"], summary["pdf2md"],
              model, summary["service"], summary["formulas_read"], exact,
              f"{summary['mean_score']:.3f}", speed, lost]
@@ -421,6 +429,7 @@ def main(argv=None):
     command.add_argument("--cache", type=pathlib.Path)
     command.add_argument("--no-cache", action="store_true")
     command.add_argument("-o", "--output", type=pathlib.Path, help="writes the details as JSON")
+    command.add_argument("--think", action="store_true", help="lets the model reason before answering (Ollama only)")
     command.add_argument("--prompt", help="formula prompt to try instead of pdf2md's for this model (\"\" for none)")
     command.add_argument("--no-record", action="store_true",
                          help="does not add the measurement to the results table")

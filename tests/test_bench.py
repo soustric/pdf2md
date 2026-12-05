@@ -96,12 +96,14 @@ def test_a_measurement_is_a_row_of_the_results_table(tmp_path, monkeypatch):
     bench.record({**summary, "cached_readings": 10}, table, datetime.date(2026, 12, 6))
     bench.record({**summary, "prompt": "Free OCR."}, table, datetime.date(2026, 12, 7))
     bench.record({**summary, "prompt": ""}, table, datetime.date(2026, 12, 8))
+    bench.record({**summary, "think": True}, table, datetime.date(2026, 12, 9))
     lines = table.read_text(encoding="utf-8").splitlines()
     assert lines.count(bench.RESULTS_HEAD.splitlines()[-2]) == 1
-    assert lines[-5:] == [
+    assert lines[-6:] == [
         "| 2026-12-04 | book | 1.2.3 | `glm-ocr` | Ollama | zones | 27/29 | 0.991 | 9 |  |",
         "| 2026-12-05 | book | 1.2.3 | `glm-ocr` | Ollama | page | 27/29 (1 unreviewed) | 0.991 | cache | 3/900 |",
         "| 2026-12-06 | book | 1.2.3 | `glm-ocr` | Ollama | zones | 27/29 | 0.991 | 9 (10/29 from cache) |  |",
         "| 2026-12-07 | book | 1.2.3 | `glm-ocr`, prompt `Free OCR.` | Ollama | zones | 27/29 | 0.991 | 9 |  |",
         "| 2026-12-08 | book | 1.2.3 | `glm-ocr`, image alone | Ollama | zones | 27/29 | 0.991 | 9 |  |",
+        "| 2026-12-09 | book | 1.2.3 | `glm-ocr`, with reasoning | Ollama | zones | 27/29 | 0.991 | 9 |  |",
     ]

@@ -29,3 +29,5 @@ does not measure the model.
 | 2026-12-05 | openstax-physics-1 | 0.9.8 | `qwen4:35b-a3b` | Ollama | zones | 12/29 | 0.951 | 128 |  |
 | 2026-12-05 | openstax-physics-1 | 0.9.8 | `hf.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF`, prompt `Formula Recognition:` | Ollama | zones | 17/29 | 0.954 | 38 |  |
 | 2026-12-05 | openstax-physics-1 | 0.9.8 | `hf.co/bartowski/ATH-MaaS_OvisOCR2-GGUF:Q8_0` | Ollama | zones | 19/29 | 0.916 | 15 |  |
+| 2026-12-05 | openstax-physics-1 | 0.9.8 | `qwen4:35b-a3b`, with reasoning | Ollama | zones | 21/29 | 0.975 | 270 |  |
+| 2026-12-05 | openstax-physics-1 | 0.9.9 | `qwen3.6:35b` | Ollama | zones | 18/29 | 0.970 | 88 |  |

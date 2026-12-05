@@ -1,22 +1,48 @@
 [Version française](README.fr.md)
 
-# pdf2md
+<h1 align="center">pdf2md</h1>
 
-Converts a documentation PDF into a folder of Markdown notes, one file per chapter, so that
-a manual or a guide can be searched from Obsidian or any Markdown tool.
+<p align="center">
+  <b>Turn a documentation PDF into Markdown notes you can search,<br>
+  with the formulas in LaTeX and nothing silently lost.</b>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  <img alt="Tested on Linux with Python 3.12" src="https://img.shields.io/badge/tested-Linux%20%C2%B7%20Python%203.12-informational">
+  <img alt="A single file" src="https://img.shields.io/badge/a%20single%20file-pdf2md.py-success">
+</p>
+
+<p align="center">
+  <img src="docs/images/before-after.png" width="760"
+       alt="A passage of a physics textbook with two summation formulas, above the same passage as a Markdown note where the formulas are LaTeX rendered by MathJax.">
+  <br>
+  <sub>A page of <i>University Physics Volume 1</i> (OpenStax, CC BY 4.0), converted by pdf2md with <code>glm-ocr</code>.</sub>
+</p>
+
+pdf2md converts a manual, a guide or a textbook into a folder of Markdown notes, one file per
+chapter, ready for Obsidian or any Markdown tool.
 
 - **The text comes from the PDF**, read by [pymupdf4llm](https://pymupdf.readthedocs.io/en/latest/pymupdf4llm/):
   exact and fast, no model needed.
-- **The PDF bookmarks give the structure**: headings, levels, and the split into files.
-- **A vision model reads only what the text layer cannot give**: formulas, tables that
-  carry symbols, and scanned pages. Locally through Ollama, or through an OpenAI-compatible
-  service.
+- **The bookmarks give the structure**: headings, levels, and the split into files.
+- **A vision model reads only what the text cannot give**: formulas, tables that carry
+  symbols, scanned pages. Locally through Ollama, or through an OpenAI-compatible service.
 - **The conversion checks itself**: every PDF word missing from the result, and every page
   read by a model, is reported.
 
-A single file, `pdf2md.py`. Tested on Linux with Python 3.12.
+## How it works
 
-## Installation
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-dark.svg">
+  <img src="docs/images/how-it-works-light.svg" width="100%"
+       alt="The PDF gives its bookmarks and its text. The text and its layout go straight into the Markdown notes; only formulas, symbol tables and scanned pages go to a vision model, whose LaTeX takes their place. A word check then produces the report.">
+</picture>
+
+Each formula is cropped and read on its own; its LaTeX replaces the formula in the PDF's
+text, and the text itself never goes through the model.
+
+## Quick start
 
 With [uv](https://docs.astral.sh/uv/), nothing to install:
 
@@ -26,7 +52,7 @@ uv run pdf2md.py guide.pdf
 
 Otherwise: `pip install -r requirements.txt`, then `python pdf2md.py guide.pdf`.
 
-Models, only needed for formulas and scans:
+The models are only needed for formulas and scans:
 
 ```
 ollama pull glm-ocr        # formulas and tables
@@ -42,6 +68,9 @@ pdf2md.py guide.pdf --level 2                # one file per section
 pdf2md.py guide.pdf --ocr no                 # no model at all
 pdf2md.py guide.pdf --api openrouter --formula-model thinkingmachines/inkling-2-mini
 ```
+
+<details>
+<summary><b>All options</b></summary>
 
 | Option | Purpose |
 | --- | --- |
@@ -62,7 +91,9 @@ pdf2md.py guide.pdf --api openrouter --formula-model thinkingmachines/inkling-2-
 
 Exit code: `0` converted, `1` error, `2` converted with unread pages, `130` interrupted.
 
-## Output
+</details>
+
+## What you get
 
 ```
 guide/
@@ -78,9 +109,8 @@ guide/
 
 ## How models are used
 
-- **Formulas** are cropped and read one by one; their LaTeX replaces the formula in the
-  PDF text. The text itself never goes through the model. A formula that cannot be read
-  sends the whole page to the model instead.
+- **Formulas** are cropped and read one by one. A formula that cannot be read sends the
+  whole page to the model instead.
 - **Tables** that carry symbols are reread by the formula model. The reading replaces the
   PDF's table only if it has the same shape, every number of the PDF, and loses at most
   10 % of its words.
@@ -92,6 +122,20 @@ guide/
 
 Readings are cached: an interrupted conversion, run again with the same command, resumes
 without calling the model for pages already read.
+
+### Which formula model
+
+`glm-ocr`, the default, is a small model made for reading documents. On the formula bench
+below, it reads more formulas exactly than any other model tried locally, in a few
+seconds each.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-dark.svg">
+  <img src="docs/images/bench-light.svg" width="100%"
+       alt="Bar chart of formulas read exactly out of 29 by local models; the numbers are in bench/results.md.">
+</picture>
+
+Every measurement, local or remote, is in [`bench/results.md`](bench/results.md).
 
 ### Remote services
 
@@ -113,6 +157,11 @@ The "Conversion" section of the entry note lists the pages to check: those read 
 model, those where PDF words are missing (with the words), unread pages, and bookmarks not
 found. `--review DIR` adds `review.html`, each flagged page next to its conversion, and
 `report.json` for a program. Keep that folder outside a synced vault.
+
+<p align="center">
+  <img src="docs/images/review.png" width="760"
+       alt="The review page: a summary of the conversion, then a flagged page shown as the PDF image next to its Markdown with rendered formulas, and the PDF words found missing.">
+</p>
 
 The word check cannot see a formula symbol, a scanned page, or a missing figure: review
 the pages read by a model against the PDF.
@@ -141,7 +190,8 @@ Download the PDF from its `source` into `bench/local/`, which git ignores.
 
 Each measurement adds a row to [`bench/results.md`](bench/results.md), or to
 `bench/local/results.md` for a reference kept local; `--no-record` leaves the table alone.
-`--prompt` tries a model's own prompt (`""` for the image alone) before it is written into pdf2md.
+`--prompt` tries a model's own prompt (`""` for the image alone) before it is written into pdf2md;
+`--think` lets an Ollama model reason before answering.
 
 ## Development
 
@@ -155,4 +205,5 @@ The tests build their own PDFs and simulate the models.
 ## License
 
 MIT. Its dependencies pymupdf4llm and PyMuPDF are under the AGPL (or a commercial licence
-from Artifex).
+from Artifex). The images in `docs/images` show pages of *University Physics Volume 1*,
+OpenStax, under CC BY 4.0.
