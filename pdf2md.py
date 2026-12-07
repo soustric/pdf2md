@@ -43,7 +43,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.11"
+__version__ = "0.9.12"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -120,6 +120,10 @@ PICTURE_TEXT_RE = re.compile(r"<!-- Start of picture text -->.*?<!-- End of pict
 HEADING_RE = re.compile(r"^(#{1,6}\s|\*\*.*\*\*\s*$)")
 NOT_A_TITLE_RE = re.compile(r"^\s*(\||!\[|<!--)")
 LEADERS_RE = re.compile(r"\s*(?:\.\s?){5,}")  # leader dots of a table of contents
+# The comment that flags, beside it, a formula whose reading lacks what the PDF prints.
+REVIEW_COMMENT_RE = re.compile(r"<!-- pdf2md: .*? -->\n\n")
+# A monospaced font its PDF does not flag as such.
+MONO_FONT_RE = re.compile(r"courier|mono|consol", re.I)
 # A subscript or superscript tag counts as a space, and a digit is separated from the letter
 # it touches: "H<sub>2</sub>O", "H2O", "H 2 O" and "H$_2$O" give the same words.
 TAG_RE = re.compile(r"</?(?:sup|sub|br)>", re.I)
@@ -473,6 +477,74 @@ def split_table(page, box):
     return parts
 
 
+def monospaced_lines(page, bbox):
+    """The lines of a zone, spaces kept, if all its text is in a monospaced font; else None."""
+    rect, lines = pymupdf.Rect(bbox), []
+    for block in page.get_text("dict", clip=rect)["blocks"]:
+        for line in block.get("lines", []):
+            x0, y0, x1, y1 = line["bbox"]
+            if not rect.contains(pymupdf.Point((x0 + x1) / 2, (y0 + y1) / 2)):
+                continue
+            spans = [span for span in line["spans"] if span["text"].strip()]
+            if any(not span["flags"] & pymupdf.TEXT_FONT_MONOSPACED and not MONO_FONT_RE.search(span["font"])
+                   for span in spans):
+                return None
+            if spans:
+                lines.append((y0, "".join(span["text"] for span in line["spans"]).rstrip()))
+    return [text for _, text in sorted(lines)] or None
+
+
+def fence_code(page, chunk):
+    """The page text where a listing the layout took for list items is code again.
+
+    The layout takes the lines of a listing that start with "$" (comments of an LS-DYNA
+    input deck) for list items: they came out as bullets, several lines run into one, out
+    of the code block around them (three times in an LS-DYNA manual, 2026-12-07). A list
+    item all in a monospaced font is code. Returns the text and the boxes, with their
+    positions in the text moved to match.
+    """
+    text, boxes = chunk["text"], [dict(box) for box in chunk["page_boxes"]]
+    for box in sorted(boxes, key=lambda box: box["pos"][0], reverse=True):
+        lines = monospaced_lines(page, box["bbox"]) if box["class"] == "list-item" else None
+        if not lines:
+            continue
+        start, end = box["pos"]
+        code = "```\n" + "\n".join(lines) + "\n```\n\n"
+        text = text[:start] + code + text[end:]
+        for other in boxes:
+            if other["pos"][0] >= end:
+                other["pos"] = (other["pos"][0] + len(code) - (end - start), other["pos"][1] + len(code) - (end - start))
+        box["pos"] = (start, start + len(code))
+    return text, boxes
+
+
+def join_code_blocks(text):
+    """Code blocks that only blank lines separate, joined into one.
+
+    The layout cuts a listing into as many boxes as it finds groups of lines: one
+    function of nineteen evenly spaced lines came out as seven code blocks.
+    """
+    out, in_code, held = [], False, None
+    for line in text.split("\n"):
+        fence = line.strip() == "```"
+        if held is not None:  # a block just closed: drop the fences if another opens after blank lines
+            if not line.strip():
+                held.append(line)
+                continue
+            if fence:
+                in_code, held = True, None
+                continue
+            out += held
+            held = None
+        if line.lstrip().startswith("```"):
+            if in_code and fence:
+                held, in_code = [line], False
+                continue
+            in_code = not in_code
+        out.append(line)
+    return "\n".join(out + (held or []))
+
+
 def separate_tables(page, chunk):
     """The text of a page where wrongly merged tables are separated, and its tables.
 
@@ -570,8 +642,10 @@ def read_native(doc, numbers, image_dir, slug, dpi, log):
         if len(chunks) != len(batch):  # a shift would assign one page's text to another
             raise RuntimeError(f"pymupdf4llm returned {len(chunks)} pages instead of {len(batch)}")
         for number, chunk in zip(batch, chunks):
-            text, tables = separate_tables(doc[number - 1], chunk)
-            page = Page(number, relink_images(LEADERS_RE.sub(" … ", repair_math(text)), slug, sources))
+            text, boxes = fence_code(doc[number - 1], chunk)
+            text, tables = separate_tables(doc[number - 1], {**chunk, "text": text, "page_boxes": boxes})
+            text = join_code_blocks(LEADERS_RE.sub(" … ", repair_math(text)))
+            page = Page(number, relink_images(text, slug, sources))
             page.expected = source_words(doc[number - 1], chunk["page_boxes"])
             page.formula_boxes = {box["index"]: formula_zone(box, chunk["page_boxes"], doc[number - 1].rect)
                                   for box in chunk["page_boxes"] if box["class"] == "formula"}
@@ -1106,7 +1180,11 @@ def place_formulas(text, formulas):
         match = IMAGE_RE.search(line)
         index = image_index(match.group(1)) if match else None
         if index in formulas and index not in placed:
-            out.append(line.replace(match.group(0), formulas[index]))
+            formula = formulas[index]
+            if line.strip() != match.group(0):
+                # Inside a line (a sentence, a table row) a comment line would cut it: the report keeps the note.
+                formula = REVIEW_COMMENT_RE.sub("", formula)
+            out.append(line.replace(match.group(0), formula))
             placed.add(index)
             j = i + 1
             while j < len(lines) and not lines[j].strip():
@@ -1134,25 +1212,49 @@ def formula_losses(pdf_page, zone, latex):
     table of an LS-DYNA manual lost its header and its row numbers, and one of its 6x6
     matrices came back 5x5, without a word in the report. Letters and digits survive the PDF's
     broken math text, so they are compared; a command name counts as read (\\max reads "max").
+    Returns the words lacking, the digits lacking with their counts, and how many digits the PDF prints.
     """
     x0, y0, x1, y1 = zone
     printed = " ".join(word for wx0, wy0, wx1, wy1, word, *_ in pdf_page.get_text("words")
                        if x0 <= (wx0 + wx1) / 2 <= x1 and y0 <= (wy0 + wy1) / 2 <= y1)
+    printed = unicodedata.normalize("NFKC", printed)  # "diﬀerential" is not "di" and "erential"
     read = re.sub(r"[^A-Za-z0-9]", "", latex).lower()
-    words = [word for word in dict.fromkeys(re.findall(r"[A-Za-z]{3,}", printed)) if word.lower() not in read]
+    # Read with and without its commands: \mathrm {T M A X} _ {\mathrm {U B C}} reads "TMAXUBC" too.
+    spelt = read + " " + re.sub(r"[^A-Za-z0-9]", "", without_commands(latex)).lower()
+    words = [word for word in dict.fromkeys(re.findall(r"[A-Za-z]{3,}", printed)) if word.lower() not in spelt]
     digits = collections.Counter(char for char in printed if char.isdigit())
+    total = sum(digits.values())
     digits.subtract(char for char in read if char.isdigit())
-    return words, {digit: count for digit, count in sorted(digits.items()) if count > 0}
+    return words, {digit: count for digit, count in sorted(digits.items()) if count > 0}, total
 
 
-def losses_note(model, words, digits):
-    """The note that sends a formula whose reading lacks what the PDF prints to the review."""
+def line_above(pdf_page, zone, count=6):
+    """The last words of the line the PDF prints just above a zone: where to find it on the page."""
+    x0, y0, x1, y1 = zone
+    above = [word for word in pdf_page.get_text("words")
+             if (word[1] + word[3]) / 2 < y0 and word[2] > x0 - 50 and word[0] < x1 + 50]
+    if not above:
+        return ""
+    bottom = max(word[3] for word in above)
+    line = sorted((word for word in above if word[3] > bottom - 4), key=lambda word: word[0])
+    return " ".join(repair_math(word[4]) for word in line[-count:])
+
+
+def losses_note(model, words, digits, total, context=""):
+    """The note that sends a formula whose reading lacks what the PDF prints to the review.
+
+    It says what share is lacking, and where the formula is: "the digits 1 2 3x2" alone
+    did not tell a reader that two terms of nine were gone (2026-12-07).
+    """
     lacks = []
+    if digits:
+        lost = sum(digits.values())
+        detail = " ".join(digit if count == 1 else f"{digit}×{count}" for digit, count in digits.items())
+        lacks.append(f"{lost} of the {total} digits the PDF prints in it ({detail})")
     if words:
         lacks.append("the words " + ", ".join(words[:8]) + (" …" if len(words) > 8 else ""))
-    if digits:
-        lacks.append("the digits " + " ".join(digit if count == 1 else f"{digit}×{count}" for digit, count in digits.items()))
-    return f"formula read by {model} lacks what the PDF prints in it: " + "; ".join(lacks)
+    where = f", after “{context}”" if context else ""
+    return f"formula read by {model} may have lost terms or a line{where}: it lacks " + " and ".join(lacks)
 
 
 def zone_words(pdf_page, zone):
@@ -1319,9 +1421,12 @@ def read_formulas(page, pngs, model, ocr, pdf_page=None):
             if pdf_page is not None:
                 if RUN_TOGETHER_RE.search(latex):
                     notes.append(f"formula read by {model} holds words run together, as a model wrote them")
-                words, digits = formula_losses(pdf_page, part, latex)
+                words, digits, total = formula_losses(pdf_page, part, latex)
                 if words or digits:
-                    notes.append(losses_note(model, words, digits))
+                    note = losses_note(model, words, digits, total, line_above(pdf_page, part))
+                    notes.append(note)
+                    # Also beside the formula, where the reader of the note will be.
+                    read.append(f"<!-- pdf2md: {note.replace('--', '–')}; check it against the PDF -->")
             read.append(latex)
         formulas[index] = "\n\n".join(read)
     page.notes.extend(notes)

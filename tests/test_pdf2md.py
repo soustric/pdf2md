@@ -980,6 +980,14 @@ def test_place_formulas_gives_up_when_a_formula_has_no_place():
     assert pdf2md.place_formulas("Sans image.", {}) == "Sans image."
 
 
+def test_the_review_comment_of_a_formula_stays_off_a_line_it_would_cut():
+    flagged = "<!-- pdf2md: formula read by glm-ocr may have lost terms; check it against the PDF -->\n\n$$a$$"
+    alone = pdf2md.place_formulas("Before:\n\n![](images/g-p0001-03.png)\n\nAfter.", {3: flagged})
+    assert alone == "Before:\n\n" + flagged + "\n\nAfter."
+    in_row = pdf2md.place_formulas("|TSCL|Scale: ![](images/g-p0001-03.png)|", {3: flagged})
+    assert in_row == "|TSCL|Scale: $$a$$|"
+
+
 def test_block_formula_keeps_one_formula_between_double_dollars():
     assert pdf2md.block_formula("$$ a = b $$") == pdf2md.block_formula("$a = b$") == "$$a = b$$"
     assert pdf2md.block_formula(r"\[ a = b \]") == pdf2md.block_formula("a = b") == "$$a = b$$"
@@ -1335,14 +1343,26 @@ def test_a_formula_reading_that_lacks_what_the_pdf_prints_is_noted():
     page.insert_text((72, 150), "3    0   1 - D2   0", fontsize=11)
     page.insert_text((72, 300), "Text outside the zone 9", fontsize=11)
     zone = (60, 85, 400, 160)
-    words, digits = pdf2md.formula_losses(page, zone, r"\begin{array}{ccc} 1 - D_{1} & 0 & 0 \\ 0 & 1 - D_{2} & 0 \end{array}")
+    words, digits, total = pdf2md.formula_losses(page, zone, r"\begin{array}{ccc} 1 - D_{1} & 0 & 0 \\ 0 & 1 - D_{2} & 0 \end{array}")
     assert words == ["PDDT", "Damage", "Tensor"]
-    assert digits == {"2": 1, "3": 1}
-    assert pdf2md.losses_note("glm-ocr", words, digits) == (
-        "formula read by glm-ocr lacks what the PDF prints in it: the words PDDT, Damage, Tensor; the digits 2 3")
+    assert digits == {"2": 1, "3": 1} and total == 10
+    page.insert_text((72, 70), "The damage tensor is written as", fontsize=11)
+    assert pdf2md.line_above(page, zone, 3) == "is written as"
+    assert pdf2md.losses_note("glm-ocr", words, digits, total, "is written as") == (
+        "formula read by glm-ocr may have lost terms or a line, after “is written as”: it lacks "
+        "2 of the 10 digits the PDF prints in it (2 3) and the words PDDT, Damage, Tensor")
     # A reading that keeps it all says nothing, whatever its LaTeX: spaced letters, commands, styles.
     page.insert_text((72, 200), "max ext 12", fontsize=11)
-    assert pdf2md.formula_losses(page, (60, 185, 400, 210), r"\max f^{\mathrm {e x t}} = 1 2") == ([], {})
+    assert pdf2md.formula_losses(page, (60, 185, 400, 210), r"\max f^{\mathrm {e x t}} = 1 2") == ([], {}, 2)
+    # A name split by a style command is read all the same (seen on 2026-12-07: "TMAX_UBC").
+    page.insert_text((72, 230), "TMAXUBC", fontsize=11)
+    assert pdf2md.formula_losses(page, (60, 215, 400, 240), r"\mathrm {T M A X} _ {\mathrm {U B C}}") == ([], {}, 0)
+    # A ligature does not cut a word in two (seen on 2026-12-07: "diﬀerential").
+    class Ligature:  # the test fonts have no "ﬀ" glyph: the PDF's word is given as is
+        def get_text(self, kind):
+            return [(72, 250, 140, 262, "di\ufb00erential", 0, 0, 0)]
+    assert pdf2md.formula_losses(Ligature(), (60, 245, 400, 270), r"\text{differential}") == ([], {}, 0)
+    assert pdf2md.formula_losses(Ligature(), (60, 245, 400, 270), r"\mathrm {e n t i a l}")[0] == ["differential"]
     # Each digit lost counts: a 6x6 matrix read 5x5 loses zeros (four printed here, two read).
     assert pdf2md.formula_losses(page, (60, 120, 400, 160), r"2 \; 1 - D_1 \; 0 \\ 3 \; 0 \; 1 - D_2")[1] == {"0": 2}
 
@@ -1551,3 +1571,34 @@ def test_failed_readings_come_first_in_the_report(tmp_path):
     doc, page = formula_page()
     pdf2md.read_with_models(doc, [page], pdf2md.MODELS, None, 150, lambda m: None)
     assert not page.failed
+
+
+def test_a_listing_the_layout_took_for_list_items_is_code_again():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 90), "*DEFINE_FUNCTION", fontname="cour", fontsize=10)
+    page.insert_text((72, 101), "$ stress components", fontname="cour", fontsize=10)
+    page.insert_text((72, 112), "  float s1, float s2,", fontname="cour", fontsize=10)
+    page.insert_text((72, 140), "Text in a proportional font.", fontsize=10)
+    item = "- `$ stress components float s1, float s2,`\n\n"
+    text = "```\n*DEFINE_FUNCTION\n```\n\n" + item + "Text in a proportional font.\n"
+    start = text.index(item)
+    boxes = [{"class": "text", "bbox": (70, 80, 300, 92), "pos": (0, start)},
+             {"class": "list-item", "bbox": (70, 92, 300, 115), "pos": (start, start + len(item))},
+             {"class": "list-item", "bbox": (70, 130, 300, 143), "pos": (start + len(item), len(text))}]
+    fenced, moved = pdf2md.fence_code(page, {"text": text, "page_boxes": boxes})
+    assert "```\n$ stress components\n  float s1, float s2,\n```" in fenced
+    assert "- `" not in fenced
+    # The text after it is not code, and its box still points at it.
+    start, end = moved[2]["pos"]
+    assert fenced[start:end] == "Text in a proportional font.\n"
+    assert pdf2md.join_code_blocks(fenced).startswith(
+        "```\n*DEFINE_FUNCTION\n$ stress components\n  float s1, float s2,\n```\n\nText")
+
+
+def test_code_blocks_that_only_blank_lines_separate_are_joined():
+    assert pdf2md.join_code_blocks("```\na\n```\n\n```\nb\n```\n") == "```\na\nb\n```\n"
+    # A block with a language, or text between, keeps them apart.
+    assert pdf2md.join_code_blocks("```\na\n```\n\n```c\nb\n```") == "```\na\n```\n\n```c\nb\n```"
+    assert pdf2md.join_code_blocks("```\na\n```\nx\n```\nb\n```") == "```\na\n```\nx\n```\nb\n```"
+    assert pdf2md.join_code_blocks("```\na\n```\n\n") == "```\na\n```\n\n"

@@ -107,14 +107,17 @@ guide/
 
 - `<!-- p. 78 -->` marks each page of the PDF, to find the original.
 - Repeated headers and footers are dropped.
+- Code listings (text in a monospaced font) stay in code blocks, line by line, even where
+  the layout took some of their lines for list items.
 - **Nothing is ever deleted** in the output folder, even with `--overwrite`.
 
 ## How models are used
 
 - **Formulas** are cropped and read one by one. A formula that cannot be read sends the
   whole page to the model instead. A reading that lacks words or digits the PDF prints in
-  the formula's zone (a lost equation number, a table taken for a formula) is flagged for
-  review. What the PDF prints beside a formula, in the same zone, stays the PDF's: a label
+  the formula's zone (a lost term or line, a table taken for a formula) is flagged for
+  review, in the report and by a `<!-- pdf2md: … -->` comment just before the formula, which
+  says how many of the printed digits are lacking. What the PDF prints beside a formula, in the same zone, stays the PDF's: a label
   ("where", "EQ.0.0:") the model dropped is put back, and a sentence it wrote in the formula
   as run-together letters comes back in the PDF's words. A reading that still loses a
   sentence sends the whole page to the model.

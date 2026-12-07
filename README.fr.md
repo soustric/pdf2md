@@ -107,14 +107,19 @@ guide/
 
 - `<!-- p. 78 -->` repère chaque page du PDF, pour retrouver l'original.
 - Les en-têtes et pieds de page répétés sont retirés.
+- Les listings de code (le texte en police à chasse fixe) restent dans des blocs de code,
+  ligne à ligne, même là où la mise en page a pris certaines de leurs lignes pour des
+  éléments de liste.
 - **Rien n'est jamais effacé** dans le dossier de sortie, même avec `--overwrite`.
 
 ## Le recours aux modèles
 
 - **Les formules** sont découpées et lues une à une. Si l'une d'elles reste illisible, c'est
   la page entière qui est confiée au modèle. Une lecture à laquelle manquent des mots ou des
-  chiffres que le PDF imprime dans la zone de la formule (un numéro d'équation perdu, un
-  tableau pris pour une formule) est signalée pour relecture. Ce que le PDF imprime à côté
+  chiffres que le PDF imprime dans la zone de la formule (un terme ou une ligne perdus, un
+  tableau pris pour une formule) est signalée pour relecture, dans le compte rendu et par un
+  commentaire `<!-- pdf2md: … -->` placé juste avant la formule, qui dit combien des chiffres
+  imprimés manquent. Ce que le PDF imprime à côté
   d'une formule, dans la même zone, reste celui du PDF : une étiquette (« where »,
   « EQ.0.0: ») omise par le modèle est remise, et une phrase qu'il a écrite dans la formule
   en lettres collées est rendue avec les mots du PDF. Une lecture qui perd encore une phrase
