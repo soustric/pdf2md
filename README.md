@@ -115,9 +115,11 @@ guide/
 
 - **Formulas** are cropped and read one by one. A formula that cannot be read sends the
   whole page to the model instead. A reading that lacks words or digits the PDF prints in
-  the formula's zone (a lost term or line, a table taken for a formula) is flagged for
-  review, in the report and by a `<!-- pdf2md: … -->` comment just before the formula, which
-  says how many of the printed digits are lacking. What the PDF prints beside a formula, in the same zone, stays the PDF's: a label
+  the formula's zone (a lost term or line, a table taken for a formula) is
+  read again at 150 dpi, then at 400 dpi, and the reading that lacks least is kept; one that
+  still lacks something is flagged for review, in the report and by a `<!-- pdf2md: … -->`
+  comment just before the formula, which says how many of the printed digits are lacking.
+  What the PDF prints beside a formula, in the same zone, stays the PDF's: a label
   ("where", "EQ.0.0:") the model dropped is put back, and a sentence it wrote in the formula
   as run-together letters comes back in the PDF's words. A reading that still loses a
   sentence sends the whole page to the model.

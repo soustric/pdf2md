@@ -43,7 +43,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.12"
+__version__ = "0.9.13"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -96,6 +96,12 @@ ZONE_MARGIN = 12  # in points, without biting into the neighbouring text
 # A formula tight against the edge of the image reads badly: bounded by its neighbours, the cut-out
 # made two of those mistakes again; surrounded by white, none of the three.
 ZONE_PAD = 12  # in points
+# A formula whose reading lacks what the PDF prints is read again at these resolutions, cheapest
+# first, until a reading lacks nothing. Measured on 07/12/2026 with glm-ocr on the 15 formulas
+# flagged in 14 pages of the LS-DYNA manual: at 150 dpi, 7 lacked less (labels, a second line,
+# two of nine terms), in a few seconds; at 400 dpi, two more (boxes reduced to fractions), in up
+# to five minutes. 200 dpi found nothing 150 did not, 600 nothing 400 did not.
+REREAD_DPIS = (150, 400)
 # A lowercase word in a formula, letters spaced or not ("\mathrm {i f}"), and what is not
 # one: a function name sticks to its argument.
 WORD_RE = re.compile(r"\\mathrm\s*\{((?:[a-z] ?){2,})\}")
@@ -754,10 +760,10 @@ def formula_parts(pdf_page, bbox, zone):
     return parts if any(kind == "formula" for kind, _ in parts) else []
 
 
-def formula_png(pdf_page, zone):
+def formula_png(pdf_page, zone, dpi=ZONE_DPI):
     """The image of a formula, laid on a white background that extends beyond it."""
-    inner = pdf_page.get_pixmap(dpi=ZONE_DPI, clip=pymupdf.Rect(zone), colorspace=pymupdf.csRGB, alpha=False)
-    pad = round(ZONE_PAD * ZONE_DPI / 72)
+    inner = pdf_page.get_pixmap(dpi=dpi, clip=pymupdf.Rect(zone), colorspace=pymupdf.csRGB, alpha=False)
+    pad = round(ZONE_PAD * dpi / 72)
     canvas = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, inner.width + 2 * pad, inner.height + 2 * pad), False)
     canvas.clear_with(255)
     inner.set_origin(pad, pad)
@@ -1401,29 +1407,54 @@ def read_formulas(page, pngs, model, ocr, pdf_page=None):
     `pngs` are the images of the formulas of `formula_pieces`, in order. The PDF's text does not
     go through the model: it can be neither lost nor rewritten. And a lone formula reads in a
     few seconds, where the whole page takes a hundred. With `pdf_page`, a reading that lacks
-    words or digits the PDF prints in its zone is noted for review.
+    words or digits the PDF prints in its zone is read again at other resolutions, and the
+    reading that lacks least is kept; one that still lacks something is noted for review.
     """
     formulas, calls, images, notes = {}, 0, iter(pngs), []
     body = body_height(pdf_page) if pdf_page is not None else 0
+
+    def reading(png, zone):
+        nonlocal calls
+        calls += 1
+        text, truncated = ocr(model, png, True)
+        latex = "" if truncated else block_formula(text)
+        if latex and pdf_page is not None:
+            latex = faithful_formula(latex, zone_words(pdf_page, zone), body)
+        return latex
+
+    def lacking(losses):
+        return len(losses[0]) + sum(losses[1].values())
+
     for index, parts in formula_pieces(page).items():
         read = []
         for kind, part in parts:
             if kind == "text":
                 read.append(part)
                 continue
-            calls += 1
-            text, truncated = ocr(model, next(images), True)
-            latex = "" if truncated else block_formula(text)
-            if latex and pdf_page is not None:
-                latex = faithful_formula(latex, zone_words(pdf_page, part), body)
+            latex = reading(next(images), part)
             if not latex:
                 return None, calls
             if pdf_page is not None:
+                losses, kept_dpi = formula_losses(pdf_page, part, latex), ZONE_DPI
+                for dpi in REREAD_DPIS:
+                    if not lacking(losses):
+                        break
+                    # Unusable at another resolution: the first reading stands.
+                    other = reading(formula_png(pdf_page, part, dpi), part)
+                    other_losses = formula_losses(pdf_page, part, other) if other else losses
+                    # Only a reading that lacks strictly less: on a tie, the measured resolution wins.
+                    if lacking(other_losses) < lacking(losses):
+                        latex, losses, kept_dpi = other, other_losses, dpi
                 if RUN_TOGETHER_RE.search(latex):
                     notes.append(f"formula read by {model} holds words run together, as a model wrote them")
-                words, digits, total = formula_losses(pdf_page, part, latex)
+                words, digits, total = losses
+                if kept_dpi != ZONE_DPI and not (words or digits):
+                    notes.append(f"formula read by {model} again at {kept_dpi} dpi, where it lacks less of "
+                                 f"what the PDF prints than at {ZONE_DPI} dpi")
                 if words or digits:
-                    note = losses_note(model, words, digits, total, line_above(pdf_page, part))
+                    # One note per formula: the resolution kept goes into the one that flags it.
+                    reader = model if kept_dpi == ZONE_DPI else f"{model} at {kept_dpi} dpi"
+                    note = losses_note(reader, words, digits, total, line_above(pdf_page, part))
                     notes.append(note)
                     # Also beside the formula, where the reader of the note will be.
                     read.append(f"<!-- pdf2md: {note.replace('--', '–')}; check it against the PDF -->")

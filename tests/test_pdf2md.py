@@ -1367,6 +1367,48 @@ def test_a_formula_reading_that_lacks_what_the_pdf_prints_is_noted():
     assert pdf2md.formula_losses(page, (60, 120, 400, 160), r"2 \; 1 - D_1 \; 0 \\ 3 \; 0 \; 1 - D_2")[1] == {"0": 2}
 
 
+def test_a_formula_reading_that_lacks_something_is_read_again_at_other_resolutions():
+    # Seen on 2026-12-07: at 300 dpi, glm-ocr read 7 of 9 terms; at 150 dpi, all 9.
+    zone = (100.0, 100.0, 300.0, 140.0)
+    widths = {dpi: pymupdf.Pixmap(pdf2md.formula_png(pymupdf.open().new_page(), zone, dpi)).width
+              for dpi in (pdf2md.ZONE_DPI, *pdf2md.REREAD_DPIS)}
+
+    def read(answers):
+        doc, page = formula_page()
+        doc[0].insert_text((110, 125), "phi = 1 + 2 + 3", fontsize=11)
+        page.formula_parts = {3: [("formula", zone)]}
+        asked = []
+
+        def ocr(model, png, formula=False):
+            dpi = next(dpi for dpi, width in widths.items() if width == pymupdf.Pixmap(png).width)
+            asked.append(dpi)
+            return answers[dpi]
+
+        text, calls = pdf2md.read_formulas(page, [pdf2md.formula_png(doc[0], zone)], "glm-ocr", ocr, doc[0])
+        assert calls == len(asked)
+        return text, page.notes, asked
+
+    whole, two, one = ("$$ \\phi = 1 + 2 + 3 $$", False), ("$$ \\phi = 1 + 2 $$", False), ("$$ \\phi = 1 $$", False)
+    # Nothing lacking: read once.
+    text, notes, asked = read({300: whole})
+    assert asked == [300] and notes == [] and r"$$\phi = 1 + 2 + 3$$" in text
+    # Whole at 150 dpi: kept, said in the report, no review comment, 400 dpi not asked.
+    text, notes, asked = read({300: two, 150: whole})
+    assert asked == [300, 150] and r"$$\phi = 1 + 2 + 3$$" in text and "<!--" not in text
+    assert notes == ["formula read by glm-ocr again at 150 dpi, where it lacks less of what the PDF prints than at 300 dpi"]
+    # Worse at 150, whole at 400.
+    text, notes, asked = read({300: two, 150: one, 400: whole})
+    assert asked == [300, 150, 400] and r"$$\phi = 1 + 2 + 3$$" in text and "400 dpi" in notes[0]
+    # Unusable or no better elsewhere: the first reading stays, flagged.
+    text, notes, asked = read({300: two, 150: ("", False), 400: ("$$ \\phi = 1 + 3 $$", False)})
+    assert asked == [300, 150, 400] and r"$$\phi = 1 + 2$$" in text
+    assert len(notes) == 1 and "lacks 1 of the 3 digits" in notes[0] and "<!-- pdf2md:" in text
+    # Better elsewhere but still lacking: one note, which says the resolution kept.
+    text, notes, asked = read({300: one, 150: two, 400: one})
+    assert asked == [300, 150, 400] and r"$$\phi = 1 + 2$$" in text
+    assert len(notes) == 1 and notes[0].startswith("formula read by glm-ocr at 150 dpi may have lost terms")
+
+
 def test_a_sentence_read_as_a_run_of_letters_comes_back_in_the_words_of_the_pdf():
     # Seen on 2026-12-07 in an LS-DYNA manual: printed "whereithasbeenassumedthat", misspelt by the model.
     words = ["2H", "=", "where", "it", "has", "been", "assumed", "that", "is", "the", "uniaxial", "yield", "stress,"]

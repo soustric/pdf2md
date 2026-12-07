@@ -117,9 +117,10 @@ guide/
 - **Les formules** sont découpées et lues une à une. Si l'une d'elles reste illisible, c'est
   la page entière qui est confiée au modèle. Une lecture à laquelle manquent des mots ou des
   chiffres que le PDF imprime dans la zone de la formule (un terme ou une ligne perdus, un
-  tableau pris pour une formule) est signalée pour relecture, dans le compte rendu et par un
-  commentaire `<!-- pdf2md: … -->` placé juste avant la formule, qui dit combien des chiffres
-  imprimés manquent. Ce que le PDF imprime à côté
+  tableau pris pour une formule) est refaite à 150 dpi, puis à 400 dpi, et la lecture à
+  laquelle il manque le moins est gardée ; si quelque chose manque encore, elle est signalée
+  pour relecture, dans le compte rendu et par un commentaire `<!-- pdf2md: … -->` placé juste
+  avant la formule, qui dit combien des chiffres imprimés manquent. Ce que le PDF imprime à côté
   d'une formule, dans la même zone, reste celui du PDF : une étiquette (« where »,
   « EQ.0.0: ») omise par le modèle est remise, et une phrase qu'il a écrite dans la formule
   en lettres collées est rendue avec les mots du PDF. Une lecture qui perd encore une phrase
