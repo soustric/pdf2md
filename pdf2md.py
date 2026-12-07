@@ -43,7 +43,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.10"
+__version__ = "0.9.11"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -546,7 +546,7 @@ def rescue_text(page, pdf_page, boxes, repeated):
         lines = [line for line in lines if not is_page_number(line_key(line)) and line_key(line) not in repeated]
         if lines:
             kept.append(" ".join(lines))
-    text = "\n\n".join(kept)
+    text = repair_math("\n\n".join(kept))
     if not text:
         return
     page.text = "\n\n".join(part for part in (page.text.strip(), text) if part)
@@ -670,7 +670,7 @@ def formula_parts(pdf_page, bbox, zone):
         if sentence:
             if pending:
                 parts.append(("formula", (zone[0], top, zone[2], band_top)))
-            parts.append(("text", " ".join(w[4] for w in members)))
+            parts.append(("text", repair_math(" ".join(w[4] for w in members))))
             top, pending = band_bottom, False
         else:
             pending = True
@@ -1035,6 +1035,16 @@ def space_words(latex):
 
 # A word of a sentence: lowercase letters, or a capital and two more ("Rx", "By" are symbols).
 PROSE_WORD_RE = re.compile(r"(?:[a-z]{2,}|[A-Z][a-z]{2,})(?:-[a-z]+)*[,.;:]?")
+# A word that a sentence written in a formula can be given back with: letters, a closing punctuation.
+PLAIN_RE = re.compile(r"\(?[A-Za-z][A-Za-z'-]*[,.;:]?\)?[,.;:]?")
+# A label set beside a formula: "where", "Here,", "EQ.0.0:", "GT.0.02:".
+LABEL_RE = re.compile(r"[A-Za-z][A-Za-z0-9.'-]*[,.;:)]?")
+# Text in a formula, where a model writes a sentence it read in the formula's zone.
+PROSE_GROUP_RE = re.compile(r"\\(?:mathrm|text|textrm|textnormal|mathit|textit|operatorname)\s*\{([^{}]*)\}")
+# A dozen letters one by one: words that math mode prints run together.
+RUN_TOGETHER_RE = re.compile(r"\\(?:mathrm|mathit|operatorname)\s*\{\s*(?:[A-Za-z][,.:;]?\s+){11,}[A-Za-z]")
+# A word of a sentence, standing alone: a reading made of them is text, not a formula.
+SENTENCE_WORD_RE = re.compile(r"(?<![A-Za-z])(?:[a-z]{3,}|[A-Z][a-z]{2,})(?![A-Za-z])")
 # In an array, MathJax sets each cell in text style: the limits of a sum move beside it, fractions shrink.
 ARRAY_RE = re.compile(r"(\\begin\s*\{(?:array|cases)\}(?:\s*\{[^{}]*\})?)(.*?)(\\end\s*\{(?:array|cases)\})", re.S)
 LARGE_RE = re.compile(r"\\(?:sum|prod|int|oint|frac|lim)(?![A-Za-z])")
@@ -1145,6 +1155,144 @@ def losses_note(model, words, digits):
     return f"formula read by {model} lacks what the PDF prints in it: " + "; ".join(lacks)
 
 
+def zone_words(pdf_page, zone):
+    """The PDF's words in a zone, in the PDF's order, mathematical letters repaired: (x0, y0, x1, y1, word)."""
+    x0, y0, x1, y1 = zone
+    return [(wx0, wy0, wx1, wy1, repair_math(word)) for wx0, wy0, wx1, wy1, word, *_ in pdf_page.get_text("words")
+            if x0 <= (wx0 + wx1) / 2 <= x1 and y0 <= (wy0 + wy1) / 2 <= y1]
+
+
+def body_height(pdf_page):
+    """The height of the body's words: the most frequent on the page."""
+    heights = collections.Counter(round(w[3] - w[1], 1) for w in pdf_page.get_text("words"))
+    return heights.most_common(1)[0][0] if heights else 0
+
+
+def letters(text):
+    return re.sub(r"[^A-Za-z]", "", text).lower()
+
+
+def without_commands(latex):
+    """LaTeX without its command names: "\\theta" does not hold "the", "K_{\\mathrm{eq}}" reads "Keq"."""
+    return re.sub(r"\\[A-Za-z]+", " ", latex)
+
+
+def restore_prose(latex, words):
+    """Gives back in the PDF's words a sentence a model wrote in a formula as a run of letters.
+
+    glm-ocr writes a line of text that a formula's zone took in as "\\mathrm {w h e r e i t h a s}":
+    math mode drops the spaces and prints "whereithas", and the model adds misspellings of its
+    own ("uniaxil", "stranin"). Seen 47 times in an LS-DYNA manual on 2026-12-07. The letters are
+    matched against the runs of plain words the PDF prints (`words`, in its order); the closest
+    run, if close enough, replaces them.
+    """
+    plain = [PLAIN_RE.fullmatch(word) is not None for word in words]
+    spelled = [letters(word) for word in words]
+
+    def replace(match):
+        read = letters(match.group(1))
+        if len(read) < 6:
+            return match.group(0)
+        best, run = 0.0, None
+        for i in range(len(words)):
+            joined = ""
+            for j in range(i, len(words)):
+                if not plain[j] or len(joined) > 1.3 * len(read):
+                    break
+                joined += spelled[j]
+                ratio = difflib.SequenceMatcher(None, read, joined, autojunk=False).ratio()
+                if ratio > best:
+                    best, run = ratio, (i, j + 1)
+        # A lone word is only corrected when misspelt, and only a word of a sentence: a symbol's
+        # name in the PDF carries its subscript glued to it ("FADEXPi" for FADEXP_i).
+        if run is None or best < 0.8 or (run[1] - run[0] == 1 and (
+                spelled[run[0]] == read or not re.fullmatch(r"[a-z]{4,}[,.;:]?", words[run[0]]))):
+            return match.group(0)
+        # Plain words only: nothing in them that LaTeX would take for a command. The model sets
+        # the brackets around the run outside the text, "(\\mathrm {n o r m a l i z e d})".
+        text = " ".join(words[run[0]:run[1]])
+        if text.startswith("(") and not match.group(1).lstrip().startswith("("):
+            text = text[1:]
+        if text.endswith(")") and not match.group(1).rstrip().endswith(")"):
+            text = text[:-1]
+        return "\\text{" + text + "}"
+
+    return PROSE_GROUP_RE.sub(replace, latex)
+
+
+def edge_labels(words, latex, body):
+    """The words left and right of a formula, apart from it, that its reading lacks.
+
+    The layout gives a formula's box its label, "EQ.0.0:", "where", "Here," set left of it, and
+    glm-ocr reads the formula alone: on 2026-12-07 an LS-DYNA manual lost the conditions of its
+    piecewise definitions that way, which changes their meaning. A label is plain words, one
+    beside the other, in the body's size (a subscript is no label), that no other word of their
+    line comes close to. A label beside the second row of a formula belongs to that row, not to
+    the formula: it is left to the note.
+    """
+    read = re.sub(r"[^a-z0-9]", "", without_commands(latex).lower())
+
+    def beside(a, b):
+        return min(a[3], b[3]) - max(a[1], b[1]) > 0
+
+    def label(ordered, outer):
+        """The label at the end of the line of `ordered[0]`, read from it inward, if no word of its
+        column lies beyond its line (`outer` tells which: above it for a label before, below for
+        one after). A fraction's terms above the label's line are no such words: they stand aside."""
+        taken = []
+        for word in (w for w in ordered if beside(w, ordered[0])):
+            if not LABEL_RE.fullmatch(word[4]) or word[3] - word[1] < 0.85 * body:
+                break
+            taken.append(word)
+        while taken:
+            others = [w for w in words if w not in taken and any(beside(w, t) for t in taken)]
+            left, right = min(t[0] for t in taken), max(t[2] for t in taken)
+            if all(w[0] >= right + 2 or w[2] <= left - 2 for w in others):
+                break
+            taken.pop()
+        if taken and any(outer(w, taken) and min(w[2], max(t[2] for t in taken)) > max(w[0], min(t[0] for t in taken))
+                         for w in words):
+            return ""
+        # Word by word: the reading may have kept the label, run together with the next one.
+        found = [re.sub(r"[^a-z0-9]", "", t[4].lower()) in read for t in taken if len(letters(t[4])) >= 2]
+        if not found or sum(found) > len(found) / 2:
+            return ""
+        return " ".join(t[4] for t in sorted(taken, key=lambda t: t[0]))
+
+    if not words:
+        return "", ""
+    before = label(sorted(words, key=lambda w: w[0]), lambda w, taken: w[3] <= min(t[1] for t in taken))
+    after = label(sorted(words, key=lambda w: -w[2]), lambda w, taken: w[1] >= max(t[3] for t in taken))
+    return before, after if after != before else ""
+
+
+def lost_prose(words, text, body):
+    """Words of a sentence, in the body's size, that a reading lacks: more than two, a sentence is lost.
+
+    Counted: "the" printed twice and read once is one lost.
+    """
+    read = letters(without_commands(text))
+    printed = collections.Counter(letters(w[4]) for w in words
+                                  if re.fullmatch(r"[a-z]{3,}[,.;:]?", w[4]) and w[3] - w[1] >= 0.85 * body)
+    return [word for word, count in printed.items() for _ in range(count - read.count(word))]
+
+
+def faithful_formula(latex, words, body):
+    """A formula's reading made to keep what the PDF prints around it in its zone. None if unusable.
+
+    The sentence written as a run of letters comes back in the PDF's words, the labels beside it
+    as text. A reading of nothing but text is text. A reading that still lacks a sentence is
+    unusable: the whole page is then read, and checked word by word.
+    """
+    latex = restore_prose(latex, [w[4] for w in words])
+    inner = latex[2:-2] if latex.startswith("$$") else latex
+    if not re.search(r"[\\$]", inner) and len(SENTENCE_WORD_RE.findall(inner)) >= 2:
+        return inner.strip()
+    before, after = edge_labels(words, latex, body)
+    text = "\n\n".join(part for part in (before, latex, after) if part)
+    return None if len(lost_prose(words, text, body)) > 2 else text
+
+
 def read_formulas(page, pngs, model, ocr, pdf_page=None):
     """Has the formulas of a page read one by one. Returns its text, or None, and the number of calls.
 
@@ -1154,6 +1302,7 @@ def read_formulas(page, pngs, model, ocr, pdf_page=None):
     words or digits the PDF prints in its zone is noted for review.
     """
     formulas, calls, images, notes = {}, 0, iter(pngs), []
+    body = body_height(pdf_page) if pdf_page is not None else 0
     for index, parts in formula_pieces(page).items():
         read = []
         for kind, part in parts:
@@ -1163,9 +1312,13 @@ def read_formulas(page, pngs, model, ocr, pdf_page=None):
             calls += 1
             text, truncated = ocr(model, next(images), True)
             latex = "" if truncated else block_formula(text)
+            if latex and pdf_page is not None:
+                latex = faithful_formula(latex, zone_words(pdf_page, part), body)
             if not latex:
                 return None, calls
             if pdf_page is not None:
+                if RUN_TOGETHER_RE.search(latex):
+                    notes.append(f"formula read by {model} holds words run together, as a model wrote them")
                 words, digits = formula_losses(pdf_page, part, latex)
                 if words or digits:
                     notes.append(losses_note(model, words, digits))
@@ -1327,7 +1480,8 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
                     log(f"  {model}: reading p. {page.number} ({done}/{len(todo)})…")
                 calls += 1
                 text, truncated = ask(model, png)
-                text = clean_model_output(text)
+                # A sentence the model wrote as a run of letters comes back in the words of the page.
+                text = restore_prose(clean_model_output(text), [repair_math(w[4]) for w in pdf_page.get_text("words")])
         except ModelError as failure:
             error = failure.__cause__
             page.failed = True

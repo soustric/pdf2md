@@ -114,7 +114,11 @@ guide/
 - **Les formules** sont découpées et lues une à une. Si l'une d'elles reste illisible, c'est
   la page entière qui est confiée au modèle. Une lecture à laquelle manquent des mots ou des
   chiffres que le PDF imprime dans la zone de la formule (un numéro d'équation perdu, un
-  tableau pris pour une formule) est signalée pour relecture.
+  tableau pris pour une formule) est signalée pour relecture. Ce que le PDF imprime à côté
+  d'une formule, dans la même zone, reste celui du PDF : une étiquette (« where »,
+  « EQ.0.0: ») omise par le modèle est remise, et une phrase qu'il a écrite dans la formule
+  en lettres collées est rendue avec les mots du PDF. Une lecture qui perd encore une phrase
+  fait lire la page entière.
 - **Les tableaux à symboles** sont relus par le modèle des formules. Sa lecture ne remplace
   le tableau du PDF que si elle en garde la forme, tous les nombres, et au moins 90 % des
   mots.

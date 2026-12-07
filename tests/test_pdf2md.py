@@ -1347,6 +1347,59 @@ def test_a_formula_reading_that_lacks_what_the_pdf_prints_is_noted():
     assert pdf2md.formula_losses(page, (60, 120, 400, 160), r"2 \; 1 - D_1 \; 0 \\ 3 \; 0 \; 1 - D_2")[1] == {"0": 2}
 
 
+def test_a_sentence_read_as_a_run_of_letters_comes_back_in_the_words_of_the_pdf():
+    # Seen on 2026-12-07 in an LS-DYNA manual: printed "whereithasbeenassumedthat", misspelt by the model.
+    words = ["2H", "=", "where", "it", "has", "been", "assumed", "that", "is", "the", "uniaxial", "yield", "stress,"]
+    latex = r"2 H \\ \mathrm {w h e r e i t h a s b e e n a s s u m e d t h a t}\ \sigma \mathrm {i s t h e u n i a x i l y i e l d s t r e s s ,}"
+    assert pdf2md.restore_prose(latex, words) == (
+        r"2 H \\ \text{where it has been assumed that}\ \sigma \text{is the uniaxial yield stress,}")
+    # A word alone, a symbol, a subscript stay as read: they print right.
+    kept = r"\mathrm {w h e r e} \ \varepsilon^{\mathrm {e f f}} \mathrm {T M A X U B C}"
+    assert pdf2md.restore_prose(kept, ["where", "eff", "TMAXUBC"]) == kept
+    # A misspelt word of a sentence is corrected; a symbol whose subscript the PDF glues to it is not.
+    assert pdf2md.restore_prose(r"\mathrm {s t r a n i n}", ["strain"]) == r"\text{strain}"
+    assert pdf2md.restore_prose(r"\mathrm {F A D E X P} _ {i}", ["FADEXPi"]) == r"\mathrm {F A D E X P} _ {i}"
+    # Nothing near enough in the PDF: the letters stay, and are noted.
+    lone = r"\mathrm {s o m e t h i n g e l s e e n t i r e l y}"
+    assert pdf2md.restore_prose(lone, ["where", "it", "has"]) == lone
+    assert pdf2md.RUN_TOGETHER_RE.search(lone)
+    # A word glued to a symbol is no plain word: the run stops before it.
+    assert pdf2md.restore_prose(r"\mathrm {r a t e i n p e r c e n t}", ["rate", "in", "%percent"]) == r"\mathrm {r a t e i n p e r c e n t}"
+
+
+def test_a_label_beside_a_formula_that_its_reading_lacks_is_given_back():
+    # Seen on 2026-12-07: "EQ.0.0:" and "GT.0.02:" lost before the cases of a definition.
+    eq = (198, 230, 236, 242, "EQ.0.0:")
+    formula = [(249, 228, 262, 244, "ε0"), (263, 230, 272, 242, "="), (275, 226, 330, 246, "(E/k)")]
+    assert pdf2md.edge_labels([eq, *formula], r"$$\varepsilon_{0} = (E / k)$$", 12) == ("EQ.0.0:", "")
+    # Kept by the reading, even run together: nothing to add.
+    assert pdf2md.edge_labels([eq, *formula], r"$$\mathrm{E Q}. 0. 0: \varepsilon_{0} = (E / k)$$", 12) == ("", "")
+    # A word that overlaps the formula on its line is part of it, not a label.
+    assert pdf2md.edge_labels([(198, 230, 255, 242, "where"), *formula], r"$$\varepsilon_{0} = (E / k)$$", 12) == ("", "")
+    # On the right as well, after a gap.
+    assert pdf2md.edge_labels([*formula, (340, 230, 380, 242, "default")], r"$$\varepsilon_{0} = (E / k)$$", 12) == ("", "default")
+
+
+def test_a_formula_reading_is_made_to_keep_the_text_of_its_zone():
+    formula = [(249, 228, 262, 240, "ε0"), (263, 228, 272, 240, "="), (275, 226, 290, 242, "k")]
+    where = (144, 228, 172, 240, "where")
+    assert pdf2md.faithful_formula(r"$$\varepsilon_{0} = k$$", [where, *formula], 12) == "where\n\n$$\\varepsilon_{0} = k$$"
+    # A line of text read as a formula is text.
+    sentence = [(126, 228, 140, 240, "b)"), (144, 228, 160, 240, "For"), (165, 228, 190, 240, "BCC"), (192, 228, 228, 240, "metals")]
+    assert pdf2md.faithful_formula("$$b) For BCC metals (n > 0),$$", sentence, 12) == "b) For BCC metals (n > 0),"
+    # A sentence still lost, word after word: the reading is unusable, the whole page will be read.
+    # Seen on 2026-12-07: "and G is the elastic shear modulus G = E / 2(1 + v) for the fully compacted
+    # honeycomb material", a fraction set in the middle of its line. Both ends come back as labels,
+    # "for the fully" between the fraction's terms does not.
+    line = ["and", "G", "is", "the", "elastic", "shear", "modulus", "G=", "for", "2(1", "the", "E", "+", "fully",
+            "v).", "compacted", "honeycomb", "material"]
+    lost = [(100 + 20 * i, 245, 118 + 20 * i, 257, word) for i, word in enumerate(line)]
+    assert pdf2md.faithful_formula("$$G = \\frac{E}{2 (1 + v)}$$", lost, 12) is None
+    # Subscripts are not a sentence: smaller than the body.
+    small = [(300 + 30 * i, 260, 325 + 30 * i, 266, word) for i, word in enumerate(["eff", "air", "skt"])]
+    assert pdf2md.faithful_formula("$$\\sigma = 1$$", [*formula, *small], 12) == "$$\\sigma = 1$$"
+
+
 def test_formulas_are_displayed_as_the_pdf_prints_them():
     # In an array, MathJax would set the limits of a sum beside it: each cell gets the display style.
     array = r"\begin{array}{c c} a & b \\ \hline \sum_{i} x_i & \frac{1}{2} \\ \end{array}"

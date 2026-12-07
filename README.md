@@ -114,7 +114,10 @@ guide/
 - **Formulas** are cropped and read one by one. A formula that cannot be read sends the
   whole page to the model instead. A reading that lacks words or digits the PDF prints in
   the formula's zone (a lost equation number, a table taken for a formula) is flagged for
-  review.
+  review. What the PDF prints beside a formula, in the same zone, stays the PDF's: a label
+  ("where", "EQ.0.0:") the model dropped is put back, and a sentence it wrote in the formula
+  as run-together letters comes back in the PDF's words. A reading that still loses a
+  sentence sends the whole page to the model.
 - **Tables** that carry symbols are reread by the formula model. The reading replaces the
   PDF's table only if it has the same shape, every number of the PDF, and loses at most
   10 % of its words.
