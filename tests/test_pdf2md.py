@@ -80,11 +80,113 @@ def test_mark_headings_prefers_the_heading_over_an_identical_text_line():
     assert lines == ["Loads", "", 0, "", "suite"]
 
 
+def test_mark_headings_finds_a_keyword_by_one_of_its_names():
+    # LS-DYNA names a bookmark "*MAT_006/*MAT_VISCOELASTIC" and its heading "*MAT_VISCOELASTIC";
+    # the heading of a keyword adds its options: "*MAT_ADD_FATIGUE_{OPTION}".
+    text = "**\\*MAT**\n\n**\\*MAT_VISCOELASTIC**\n\ntexte\n\n## *MAT_ADD_FATIGUE_{OPTION}\n\nsuite"
+    lines, missing = pdf2md.mark_headings(text, [(3, "*MAT_006/*MAT_VISCOELASTIC"), (4, "*MAT_ADD_FATIGUE")])
+    assert lines == ["**\\*MAT**", "", 3, "", "texte", "", 4, "", "suite"] and missing == []
+    text = "## *MAT_CONSTRAINED_OPTION\n\n**\\*MAT_SIMPLIFIED_RUBBER/FOAM_{OPTION}**"
+    lines, missing = pdf2md.mark_headings(text, [(1, "*MAT_265/*MAT_CONSTRAINED"),
+                                                 (2, "*MAT_181/*MAT_SIMPLIFIED_RUBBER/FOAM")])
+    assert lines == [1, "", 2] and missing == []
+    # The whole title wins over one of its names, wherever it is on the page.
+    lines, _ = pdf2md.mark_headings("## Input\n\n## Input/Output", [(0, "Input/Output")])
+    assert lines == ["**Input**", "", 0]
+    # Its two names, one per line, are the whole title.
+    lines, missing = pdf2md.mark_headings("# *MAT_003\n\n## *MAT_PLASTIC_KINEMATIC\n\ntexte",
+                                          [(0, "*MAT_003/*MAT_PLASTIC_KINEMATIC")])
+    assert lines == [0, "", "texte"] and missing == []
+    # Options only make a heading: a line of running text must say the name itself.
+    assert pdf2md.mark_headings("*MAT_ADD_FATIGUE_{OPTION} is read.", [(0, "*MAT_ADD_FATIGUE")])[1] == [0]
+
+
+def test_mark_headings_leaves_code_blocks_alone():
+    text = "```\n# comment in code\n## Loads\n```\n\n## Loads\n\n### Note:"
+    lines, missing = pdf2md.mark_headings(text, [(0, "Loads")])
+    assert lines == ["```", "# comment in code", "## Loads", "```", "", 0, "", "**Note:**"] and missing == []
+
+
 def test_render_uses_levels_relative_to_the_section():
     toc = [[2, "2.1. Loads", 5], [3, "2.1.1. Heat  flow", 6]]
     section = pdf2md.Section(0, 5, [(5, 0), (5, "texte"), (6, 1), (6, "suite")])
     assert pdf2md.render(section, toc) == (
         "# 2.1. Loads\n\n<!-- p. 5 -->\n\ntexte\n\n## 2.1.1. Heat flow\n\n<!-- p. 6 -->\n\nsuite\n")
+
+
+def test_a_table_of_the_direct_reading_is_mended_against_the_words_of_the_pdf():
+    words = ("D0 Material constant; see Material Formulation. Card 2. This card is required. "
+             "MID Material identification. A unique number must be speci- fied (see *PART). "
+             "Card 5. RHOCPR TEMPRF into in to").split()
+    known = pdf2md.Glossary(words, pdf2md.all_words(" ".join(words).replace("speci- fied", "specified")))
+    table = "\n".join([
+        "|D0|Material constant; seeMaterial Formulation.|",
+        "|---|---|",
+        "|Card 2.T|his card is r|equired.|",
+        "|MID|Material identification.  A unique number must be speci-<br>fied (see *PART).|",
+        "|Card 5.T<br>RHOCPR|his card is r<br>TEMPRF|",
+        "|into|in to|",
+    ])
+    assert pdf2md.mend_table(table, known).split("\n") == [
+        "|D0|Material constant; see Material Formulation.|",
+        "|---|---|",
+        # A line of text the columns cut mid-word goes whole into the first cell.
+        "|Card 2. This card is required.|||",
+        "|MID|Material identification.  A unique number must be specified (see *PART).|",
+        # Which line of a cell goes with which line of the next is not in the text.
+        "|Card 5.T<br>RHOCPR|his card is r<br>TEMPRF|",
+        # A word the PDF gives is never cut.
+        "|into|in to|",
+    ]
+
+
+def test_a_table_row_of_several_lines_cut_mid_word_is_rebuilt_from_the_lines_of_the_pdf():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "Card 5. This card is required.", fontsize=10)
+    for x, word in ((72, "RHOCPR"), (150, "TEMPRF"), (230, "ALPHA"), (310, "EPS0")):
+        page.insert_text((x, 114), word, fontsize=10)
+    page.insert_text((72, 140), "Card 10. This card is read if IFLAG = 2 and if Card 9 is", fontsize=10)
+    page.insert_text((72, 154), "included.", fontsize=10)
+    page.insert_text((72, 210), "Card 6 for SHELL Keyword Option.", fontsize=10)
+    for x, word in ((72, "Card"), (96, "5a.2"), (150, "1"), (230, "2"), (310, "6")):
+        page.insert_text((x, 224), word, fontsize=10)
+    page.insert_text((72, 250), "SOFT", fontsize=10)
+    page.insert_text((150, 250), "Softening factor in crashfront ele-", fontsize=10)
+    page.insert_text((150, 264), "ments.", fontsize=10)
+    page.insert_text((72, 290), "It can be read, and must fail be-", fontsize=10)
+    page.insert_text((72, 304), "fore the end.", fontsize=10)
+    page.insert_text((72, 180), "HEAT", fontsize=10)
+    page.insert_text((150, 180), "Switch to activate the heating", fontsize=10)
+    page.insert_text((150, 194), "algorithms.", fontsize=10)
+    words = page.get_text("words")
+    known = pdf2md.Glossary([w[4] for w in words], pdf2md.box_words(page, page.rect), pdf2md.text_lines(words))
+    table = "\n".join([
+        "|Card 5.T<br>RHOCPR|his card is r<br>TEMPRF|equired.<br>ALPHA|EPS0|",
+        "|Card 10. <br>included.|This card is|read if IF|LAG = 2 and if Card 9 is|",
+        "|HEAT|Switch t<br>algorithms.|o activate the heating||",
+        # Two words run together at a boundary ("ZSURF", "Globalz") are no word cut in two.
+        "|HEAT|Switchto activate the heating algorithms.|||",
+        "|Card 6 for S<br>Card 5a.2|HELL<br>1|Keyword O<br>2|ption.<br>6|",
+        "|SOFT||Softening<br>ments.|fac|tor in crashfront ele-|",
+        "|before|be fore|",
+    ])
+    assert pdf2md.mend_table(table, known).split("\n") == [
+        "|Card 5. This card is required.||||",
+        "|RHOCPR|TEMPRF|ALPHA|EPS0|",
+        # A word alone on its line ends the sentence the line above left unfinished.
+        "|Card 10. This card is read if IFLAG = 2 and if Card 9 is included.||||",
+        # A name set apart keeps its cell.
+        "|HEAT|Switch to activate the heating algorithms.|||",
+        "|HEAT|Switch to activate the heating algorithms.|||",
+        # A value goes in its own cell, left to right, though an earlier cell holds it too.
+        "|Card 6 for SHELL Keyword Option.||||",
+        "|Card 5a.2|1|2|6|",
+        # The text of a name goes where the direct reading started it.
+        "|SOFT||Softening factor in crashfront elements.|||",
+        # A word the PDF hyphenates at the end of a line is not cut back at the hyphen.
+        "|before|be fore|",
+    ]
 
 
 def test_lost_words_ignores_markup_and_picture_text():
@@ -360,6 +462,19 @@ def test_an_extract_without_bookmarks_does_not_say_the_pdf_has_none(tmp_path):
     assert "the PDF has no bookmarks" not in " ".join(report.lines())
     assert "none of the PDF's 2 bookmarks" in " ".join(report.lines())
     assert "0 - Start of the extract.md" in read(tmp_path / "sortie")
+
+
+def test_an_extract_without_bookmarks_keeps_the_headings_of_the_layout(tmp_path):
+    pdf = tmp_path / "signets.pdf"
+    doc = pymupdf.open()
+    for title in ("First part", "Second part"):
+        page = doc.new_page()
+        page.insert_text((72, 90), title, fontsize=20)
+        page.insert_text((72, 130), BODY, fontsize=11)
+    doc.set_toc([[1, "First part", 1]])
+    doc.save(pdf)
+    pdf2md.convert(pdf, tmp_path / "sortie", pages="2", log=lambda message: None)
+    assert re.search(r"^#+ .*Second part", text_of(tmp_path / "sortie"), re.M)
 
 
 def test_main_return_codes(tmp_path, capsys):
@@ -1172,6 +1287,28 @@ def test_a_table_reading_that_changes_shape_or_loses_words_is_refused():
     assert pdf2md.table_refusal(NATIVE_TABLE, READ_TABLE) == ""
 
 
+def test_the_rows_with_formulas_of_a_refused_table_reading_are_taken_one_by_one():
+    native = "\n".join(["|VARIABLE|DESCRIPTION|", "|---|---|", "|EA|Young’s Modulus Ea|",
+                         "|BETA|β, decay constant|", "|TR|Constraint code:|", "||EQ.0: Free|",
+                         "|PR|Poisson’s ratio, ν|", "|K|Bulk modulus|"])
+    # The reading runs "EQ.0: Free" into the row above, loses a word of the row PR, and writes a
+    # full-width comma, which comes back as a Latin one.
+    read = "\n".join(["| VARIABLE | DESCRIPTION |", "|---|---|", r"| EA | Young’s Modulus $E_a$ |",
+                       r"| BETA | $\beta$，decay constant |", "| TR | Constraint code: EQ.0: Free |",
+                       r"| PR | ratio, $\nu$ |", "| K | Bulk modulus |"])
+    doc, page = table_page()
+    page.text = f"Avant.\n\n{native}\n\nAprès."
+    page.table_boxes = {7: ((50.0, 100.0, 400.0, 200.0), native, None)}
+    pdf2md.read_with_models(doc, [page], pdf2md.MODELS, lambda model, png, kind=False: (read, False),
+                            150, lambda message: None)
+    assert page.text.split("\n")[2:10] == [
+        "|VARIABLE|DESCRIPTION|", "|---|---|", r"| EA | Young’s Modulus $E_a$ |",
+        r"| BETA | $\beta$, decay constant |", "|TR|Constraint code:|", "||EQ.0: Free|",
+        "|PR|Poisson’s ratio, ν|", "|K|Bulk modulus|"]
+    assert page.reader == "glm-ocr" and len(page.notes) == 1 and "2 row(s) with formulas" in page.notes[0]
+    assert "of a different shape" in page.notes[0]
+
+
 def test_tables_follow_the_formulas_of_their_page_and_can_be_left_alone():
     doc, page = table_page("formulas", {3: (10.0, 10.0, 60.0, 30.0)})
     page.text = "![](images/g-p0001-03.png)\n\n" + page.text
@@ -1388,6 +1525,11 @@ def test_a_formula_reading_that_lacks_a_symbol_the_pdf_prints_is_noted():
             return [(72, 90, 100, 102, "a", 0, 0, 0), (110, 90, 140, 102, "=", 0, 0, 1), (150, 90, 170, 102, "b′", 0, 0, 2)]
     assert pdf2md.formula_losses(Prime(), (60, 85, 400, 110), "a = b")[3] == {"′": 1}
     assert pdf2md.formula_losses(Prime(), (60, 85, 400, 110), "a = b'")[3] == {}
+    # An umlaut in a word is an accent; a double dot on a lone letter, a second derivative.
+    assert pdf2md.formula_symbols("naïve Möller") == {} and pdf2md.formula_symbols("ü = ẍ + üi") == {"˙": 6, "+": 1}
+    # A lost sign is a lost term (seen on 2026-12-08: "(1 − 1/M)" read "(1 1/M)"); LaTeX writes a minus "-".
+    assert pdf2md.formula_symbols("D(1−1/M) + x") - pdf2md.read_symbols(r"D^{(1 \frac{1}{M})} + x") == {"−": 1}
+    assert not pdf2md.formula_symbols("D(1−1/M) + x") - pdf2md.read_symbols(r"D^{(1 - \frac{1}{M})} + x")
     assert pdf2md.losses_note("glm-ocr", [], {}, 0, {"′": 1, "˙": 2}) == (
         "formula read by glm-ocr may have lost terms or a line: it lacks the symbols ′ ˙×2")
 
@@ -1437,14 +1579,68 @@ def test_a_line_of_text_taken_for_a_formula_is_the_pdfs():
     assert calls == [] and count == 0 and "\nEQ.2.0: Linear hardening\n" in text
 
 
+def test_a_line_the_page_gives_between_two_formulas_goes_between_them():
+    # Seen on 2026-12-08 in an LS-DYNA manual: two equations boxed as one formula, the line
+    # between them given after both, and garbled: "From the differential of W, we have , we have".
+    doc = pymupdf.open()
+    pdf_page = doc.new_page()
+    pdf_page.insert_text((150, 100), "a = b + c", fontsize=11)
+    pdf_page.insert_text((72, 130), "From the differential of W, we have", fontsize=11)
+    pdf_page.insert_text((150, 160), "d = e", fontsize=11)
+    line_box = (70, 119, 300, 134)
+    parts = pdf2md.given_parts(pdf_page, (140, 88, 300, 166), (130, 80, 310, 175), [line_box])
+    assert [kind for kind, _ in parts] == ["formula", "given", "formula"]
+    assert parts[1][1] == "From the differential of W, we have"
+    (_, upper), (_, lower) = parts[0], parts[2]
+    assert upper[1] == 80 and 102 < upper[3] <= 120 and 132 <= lower[1] < 150 and lower[3] == 175
+    # A text box above or below the formulas does not split them.
+    assert pdf2md.given_parts(pdf_page, (140, 88, 300, 120), (130, 80, 310, 120), [line_box]) == []
+
+    garbled = "Text.\n\n![](images/f.png)\n\nFrom the differential of W, we have , we have \n\nand thus"
+    without, moved = pdf2md.without_given_line(garbled, parts[1][1])
+    assert (without, moved) == ("Text.\n\n![](images/f.png)\n\n\nand thus", parts[1][1])
+    # A paragraph whole keeps its markup; one with other words, or two that match, stay.
+    assert pdf2md.without_given_line("x\nwhere K<sup>max</sup> is the maximum\ny",
+                                     "where Kmax is the maximum") == ("x\ny", "where K<sup>max</sup> is the maximum")
+    assert pdf2md.without_given_line("where Kmax is the maximum stiffness", "where Kmax is the maximum") is None
+    assert pdf2md.without_given_line("Here,\nx\nHere,", "Here,") is None
+    assert pdf2md.without_given_line("Here,\nx", "Here,") == ("x", "Here,")
+    # Read: the line goes between the two formulas, and leaves its place.
+    page = pdf2md.Page(1, garbled.replace("f.png", "g-p0001-03.png"), formula_boxes={3: (130, 80, 310, 175)})
+    page.formula_parts[3] = parts
+    answers = iter(["$$a = b + c$$", "$$d = e$$"])
+    text, count = pdf2md.read_formulas(page, [b"1", b"2"], "glm-ocr", lambda *args: (next(answers), False))
+    assert count == 2
+    assert text == "Text.\n\n$$a = b + c$$\n\nFrom the differential of W, we have\n\n$$d = e$$\n\n\nand thus"
+
+
+def test_a_formula_reading_that_only_repeats_a_line_the_page_gives_is_empty():
+    # Audit of 2026-12-08: the reading's only row went, and "$$$$" was kept as a formula.
+    doc = pymupdf.open()
+    pdf_page = doc.new_page()
+    pdf_page.insert_text((72, 130), "From the differential of W, we have", fontsize=11)
+    pdf_page.insert_text((150, 155), "x = 1", fontsize=11)
+    zone = (60, 115, 320, 165)
+    page = pdf2md.Page(1, "Text.\n\n![](images/g-p0001-03.png)\n\nFrom the differential of W, we have",
+                       formula_boxes={3: zone})
+    page.text_boxes = [(70, 119, 300, 134)]
+    answer = r"$$\mathrm {F r o m t h e d i f f e r e n t i a l o f W , w e h a v e}$$"
+    text, calls = pdf2md.read_formulas(page, [pdf2md.formula_png(pdf_page, zone)], "glm-ocr",
+                                       lambda *args: (answer, False), pdf_page)
+    # No formula is written, and the one the reading lost is flagged, after a reread at each resolution.
+    assert "$$" not in text and calls == 3
+    assert len(page.notes) == 1 and "lacks 1 of the 1 digits" in page.notes[0] and "<!-- pdf2md:" in text
+
+
 def test_a_formula_reading_that_lacks_something_is_read_again_at_other_resolutions():
     # Seen on 2026-12-07: at 300 dpi, glm-ocr read 7 of 9 terms; at 150 dpi, all 9.
     zone = (100.0, 100.0, 300.0, 140.0)
     widths = {dpi: pymupdf.Pixmap(pdf2md.formula_png(pymupdf.open().new_page(), zone, dpi)).width
               for dpi in (pdf2md.ZONE_DPI, *pdf2md.REREAD_DPIS)}
 
-    def read(answers):
+    def read(answers, text=None):
         doc, page = formula_page()
+        page.text = text or page.text
         doc[0].insert_text((110, 125), "phi = 1 + 2 + 3", fontsize=11)
         page.formula_parts = {3: [("formula", zone)]}
         asked = []
@@ -1487,6 +1683,9 @@ def test_a_formula_reading_that_lacks_something_is_read_again_at_other_resolutio
     text, notes, asked = read({300: one, 150: two, 400: one})
     assert asked == [300, 150, 400] and r"$$\phi = 1 + 2$$" in text
     assert len(notes) == 1 and notes[0].startswith("formula read by glm-ocr at 150 dpi may have lost terms")
+    # A formula that finds no place sends the page to the model whole: the notes of its readings go too.
+    text, notes, asked = read({300: one, 150: one, 400: one}, text="No image of the formula here.")
+    assert text is None and notes == []
 
 
 def test_a_sentence_read_as_a_run_of_letters_comes_back_in_the_words_of_the_pdf():

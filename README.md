@@ -109,25 +109,31 @@ guide/
 - Repeated headers and footers are dropped.
 - Code listings (text in a monospaced font) stay in code blocks, line by line, even where
   the layout took some of their lines for list items.
+- In a table, the words the direct reading runs together ("seeRemark"), cuts at a column
+  ("|Card 2.T|his card is r|equired.|") or leaves hyphenated across the lines of a cell are
+  mended against the words the PDF gives there. A row whose cells hold several lines is rebuilt
+  from the lines of the PDF it is made of: a sentence in one cell, a row of values in its columns.
 - **Nothing is ever deleted** in the output folder, even with `--overwrite`.
 
 ## How models are used
 
 - **Formulas** are cropped and read one by one. A formula that cannot be read sends the
   whole page to the model instead. A reading that lacks words, digits or symbols (Greek
-  letters, primes, dots, bars, partials) the PDF prints in the formula's zone (a lost term or
+  letters, primes, dots, bars, partials, signs) the PDF prints in the formula's zone (a lost term or
   line, a misread letter, a table taken for a formula) is read again at 150 dpi, then at 400 dpi, and the reading that lacks least is kept; one that
   still lacks something is flagged for review, in the report and by a `<!-- pdf2md: … -->`
   comment just before the formula, which says how many of the printed digits are lacking.
   What the PDF prints beside a formula, in the same zone, stays the PDF's: a label
   ("where", "EQ.0.0:") the model dropped is put back, and a sentence it wrote in the formula
   as run-together letters comes back in the PDF's words. A line of text the page already
-  gives is neither looked for in the reading nor repeated in it, and a line of text the
-  layout took for a formula ("EQ.2.0: Linear hardening") is the PDF's, without a model. A
+  gives is neither looked for in the reading nor repeated in it; between two formulas the
+  layout boxed together, it goes back between them. A line of text the layout took for a
+  formula ("EQ.2.0: Linear hardening") is the PDF's, without a model. A
   reading that still loses a sentence sends the whole page to the model.
 - **Tables** that carry symbols are reread by the formula model. The reading replaces the
   PDF's table only if it has the same shape, every number of the PDF, and loses at most
-  10 % of its words.
+  10 % of its words. Failing that, its rows with formulas replace the PDF's one by one, each
+  only if it has as many cells and keeps the words of its row.
 - **Tables merged by the layout** are split along the ruling lines of the page, without a
   model.
 - **Scanned pages** are read whole by the scan model.
@@ -206,6 +212,19 @@ Each measurement adds a row to [`bench/results.md`](bench/results.md), or to
 `bench/local/results.md` for a reference kept local; `--no-record` leaves the table alone.
 `--prompt` tries a model's own prompt (`""` for the image alone) before it is written into pdf2md;
 `--think` lets an Ollama model reason before answering.
+
+`bench/replay.py` replays a conversion from the cache of the models' readings, without a
+model: a change to pdf2md is checked on hundreds of real pages in a few minutes, against a
+snapshot taken before it.
+
+```
+bench/replay.py guide.pdf --pages 700-1000 --save bench/local/before.json
+bench/replay.py guide.pdf --pages 700-1000 --against bench/local/before.json --show 812
+```
+
+It prints the counts of the report before and after (pages read by a model, notes by kind,
+bookmarks not found), the pages whose text changed, and the notes that came or went. A
+reading missing from the cache leaves its page as read in the PDF, and is counted.
 
 ## Development
 

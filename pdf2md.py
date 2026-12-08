@@ -28,6 +28,7 @@ import difflib
 import hashlib
 import html
 import html.parser
+import itertools
 import json
 import os
 import pathlib
@@ -43,7 +44,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.14"
+__version__ = "0.9.22"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -488,6 +489,170 @@ def split_table(page, box):
     return parts
 
 
+class Glossary:
+    """The words the PDF gives in a box, to mend the direct reading of a table against them."""
+
+    def __init__(self, words, expected, lines=()):
+        self.raw = set(words)
+        self.normal = set(expected)  # words hyphenated at the end of a line joined back
+        self.lines = list(lines)  # the box's lines, as `text_lines` gives them
+
+    def __contains__(self, token):
+        return token in self.raw or bool(all_words(token)) and all(w in self.normal for w in all_words(token))
+
+
+def unglue(token, known):
+    """A token of the direct reading cut back into the PDF words it runs together, or itself.
+
+    Where the font changes inside a table cell, the direct reading drops the space:
+    "seeMaterial", "SeeRemark".
+    """
+    # A word the PDF hyphenates at the end of a line ("be-", "fore") is a word: "before".
+    if len(token) < 2 or token in known.raw or token.lower() in known.normal:
+        return token
+    cuts = {0: []}  # end → the fewest PDF words that make up the token up to there
+    for end in range(1, len(token) + 1):
+        options = [cuts[start] + [token[start:end]] for start in range(end)
+                   if start in cuts and token[start:end] in known.raw]
+        if options:
+            cuts[end] = min(options, key=len)
+    return " ".join(cuts[len(token)]) if len(token) in cuts else token
+
+
+def rejoin(cell, known):
+    """A cell where a word hyphenated at the end of one of its lines is whole again: "speci-<br>fied"."""
+    pieces = cell.split("<br>")
+    out = [pieces[0]]
+    for piece in pieces[1:]:
+        left, right = out[-1].split(" ")[-1], piece.split(" ")[0]
+        if len(left) > 1 and left.endswith("-") and right[:1].isalpha() and left[:-1] + right in known:
+            out[-1] = out[-1][:-1] + piece
+        else:
+            out.append(piece)
+    return "<br>".join(out)
+
+
+def mend_row(cells, known):
+    """The cells of a table row, where a line of text the columns cut mid-word is one cell again.
+
+    A full-width line of a keyword card comes out cut at the columns of the card:
+    "|Card 2.T|his card is r|equired.|". A boundary that cuts a word shows that the row
+    is a single line of text: it goes whole into the first cell, and the row keeps its
+    number of cells.
+    """
+    text, cut = cells[0], False
+    for cell in cells[1:]:
+        left, right = text.split(" ")[-1], cell.split(" ")[0]
+        parts = unglue(left + right, known).split(" ")
+        # A boundary between two words run together ("ZSURF", "Globalz-coordinate") cuts nothing.
+        ends = set(itertools.accumulate(len(part) for part in parts))
+        if (left and right and not (left in known and right in known) and len(left) not in ends
+                and all(part in known for part in parts)):
+            text, cut = text + cell, True
+        else:
+            text = " ".join(part for part in (text, cell) if part)
+    return [text] + [""] * (len(cells) - 1) if cut else cells
+
+
+def characters(text):
+    """The letters and digits of a text, markup aside: what two cuttings of the same text share."""
+    return collections.Counter(char for char in unicodedata.normalize("NFKC", re.sub(r"<[^>]+>", "", text))
+                               if char.isalnum())
+
+
+def row_lines(cells, lines):
+    """The lines of the PDF a table row is made of: the one run of consecutive lines of its box
+    whose letters and digits are the row's. None if no run, or several, are."""
+    target, runs = characters("".join(cells)), []
+    for start in range(len(lines)):
+        found = collections.Counter()
+        for end in range(start, len(lines)):
+            found += characters(" ".join(w[4] for w in lines[end][1]))
+            if found == target:
+                runs.append(lines[start:end + 1])
+            if found == target or any(found[char] > target[char] for char in found):
+                break
+    return runs[0] if len(runs) == 1 else None
+
+
+def rebuild_row(cells, lines, known):
+    """The rows a table row of several lines is made of, rebuilt from the lines of the PDF; None
+    if a word of the PDF has no cell.
+
+    A line whose words follow each other closely is a line of text: it goes in the first cell,
+    and the lines of text that follow it join it; a name set apart before it ("HEAT   Switch to
+    activate…") keeps the first cell, and the text goes in the cell where the direct reading
+    started it. A line of words set apart is a row of values: each word goes in the cell where
+    the direct reading put it, left to right.
+    """
+    tokens = [set(cell.replace("<br>", " ").split()) for cell in cells]
+    rows, name, text, column = [], "", "", 0
+
+    def flush():
+        nonlocal name, text, column
+        if name or text:
+            row = [""] * len(cells)
+            row[0], row[column] = name, text
+            rows.append(row)
+        name, text, column = "", "", 0
+
+    for _, words in lines:
+        gaps = [b[0] - a[2] for a, b in zip(words, words[1:])]
+        # A word alone on its line goes on a sentence the line above left unfinished ("…if Card 9 is",
+        # "included."), not after one that ended ("…option is used.", "GMOD3").
+        if (sorted(gaps)[len(gaps) // 2] < COLUMN_GAP) if gaps else (words[0][4] in tokens[column]
+                                                                     and text and not text.endswith((".", ":", ";"))):
+            if not text and gaps and gaps[0] >= COLUMN_GAP and words[0][4] in tokens[0]:
+                start = next((k for k in range(1, len(cells)) if words[1][4] in tokens[k]), None)
+                if start is not None:
+                    name, column, words = words[0][4], start, words[1:]
+            line = " ".join(w[4] for w in words)
+            last = text.split(" ")[-1]
+            if last.endswith("-") and line[:1].isalpha() and last[:-1] + line.split(" ")[0] in known:
+                text = text[:-1] + line
+            else:
+                text = f"{text} {line}".strip()
+            continue
+        flush()
+        row, at = [""] * len(cells), 0
+        for word in words:
+            at = next((k for k in range(at, len(cells)) if word[4] in tokens[k]), None)
+            if at is None:
+                return None
+            row[at] = f"{row[at]} {word[4]}".strip()
+        rows.append(row)
+    flush()
+    return rows
+
+
+def mend_table(markdown, known):
+    """A table of the direct reading, its cells mended against the words the PDF gives in its box.
+
+    A row whose cells hold several lines ("|Card 5.T<br>RHOCPR|his card is r<br>TEMPRF|") and
+    where a boundary cuts a word is rebuilt from the lines of the PDF it is made of: which line
+    of a cell goes with which line of the next is not in the text.
+    """
+    out = []
+    for line in markdown.split("\n"):
+        if not (line.startswith("|") and line.endswith("|")) or set(line) <= set("|-: "):
+            out.append(line)
+            continue
+        cells = [rejoin(cell, known) for cell in line[1:-1].split("|")]
+        rows = [cells]
+        if not any("<br>" in cell for cell in cells):
+            rows = [mend_row(cells, known)]
+        else:
+            pieces = [cell.split("<br>") for cell in cells]
+            levels = [[piece[k] if k < len(piece) else "" for piece in pieces] for k in range(max(map(len, pieces)))]
+            if any(mend_row(level, known) != level for level in levels):
+                lines = row_lines(cells, known.lines)
+                rows = (lines and rebuild_row(cells, lines, known)) or rows
+        for row in rows:
+            out.append("|" + "|".join("<br>".join(" ".join(unglue(token, known) for token in piece.split(" "))
+                                                   for piece in cell.split("<br>")) for cell in row) + "|")
+    return "\n".join(out)
+
+
 def monospaced_lines(page, bbox):
     """The lines of a zone, spaces kept, if all its text is in a monospaced font; else None."""
     rect, lines = pymupdf.Rect(bbox), []
@@ -578,6 +743,15 @@ def separate_tables(page, chunk):
             text = text[:start] + "\n\n".join(markdown for _, markdown in parts) + "\n\n" + text[end:]
             tables += [(tuple(rect & page.rect), markdown, tuple(rect)) for rect, markdown in parts]
         else:
+            expected = box_words(page, box["bbox"])
+            words = [w for w in page.get_text("words") if in_boxes(w, [box["bbox"]])]
+            known = Glossary([w[4] for w in words], expected, text_lines(words))
+            mended = mend_table(raw, known)
+            if mended != raw:
+                lost = [sum((expected - collections.Counter(all_words(repair_math(candidate)))).values())
+                        for candidate in (raw, mended)]
+                if lost[1] < lost[0]:
+                    text, raw = text[:start] + mended + text[end:], mended
             tables.append((formula_zone(box, chunk["page_boxes"], page.rect), raw, box["bbox"]))
     return text, tables
 
@@ -664,10 +838,13 @@ def read_native(doc, numbers, image_dir, slug, dpi, log):
                                and any(pymupdf.Rect(box["bbox"]).intersects(zone) for zone in page.formula_boxes.values())]
             for box in chunk["page_boxes"]:
                 if box["class"] == "formula":
-                    parts = formula_parts(doc[number - 1], box["bbox"], page.formula_boxes[box["index"]])
+                    zone = page.formula_boxes[box["index"]]
+                    parts = (formula_parts(doc[number - 1], box["bbox"], zone)
+                             or given_parts(doc[number - 1], box["bbox"], zone, page.text_boxes))
                     if parts:
                         page.formula_parts[box["index"]] = parts
                         # The word check skips formula boxes: the lines of text they hold must come back.
+                        # A given line is already in the page's text, and among the expected words.
                         page.expected += collections.Counter(all_words(
                             " ".join(part for kind, part in parts if kind == "text")))
             for key, (zone, raw, bbox) in enumerate(tables):
@@ -741,13 +918,10 @@ def formula_parts(pdf_page, bbox, zone):
     Returns [] for a box of formulas alone. Otherwise its parts top to bottom: ("text", line)
     for a line of sentence, given by the PDF, and ("formula", zone) for what lies between.
     """
-    a, b, c, d = bbox
-    page_words = pdf_page.get_text("words")
-    words = [w for w in page_words if a <= (w[0] + w[2]) / 2 < c and b <= (w[1] + w[3]) / 2 < d]
+    words = [w for w in pdf_page.get_text("words") if in_boxes(w, [bbox])]
     if not words:
         return []
-    # The height of the body's words: the most frequent on the page.
-    body = collections.Counter(round(w[3] - w[1], 1) for w in page_words).most_common(1)[0][0]
+    body = body_height(pdf_page)
     bands = word_bands(words)
     prose = [is_prose(members, body) for _, _, members in bands]
     if not any(prose):
@@ -765,6 +939,79 @@ def formula_parts(pdf_page, bbox, zone):
         parts.append(("formula", (zone[0], top, zone[2], zone[3])))
     # Text alone: the layout was right to see a formula there, or wrong in a way better left alone.
     return parts if any(kind == "formula" for kind, _ in parts) else []
+
+
+def given_parts(pdf_page, bbox, zone, text_boxes):
+    """Splits a formula box at the text boxes of the page that lie between its rows.
+
+    Seen on 2026-12-08 in an LS-DYNA manual: "From the differential of W, we have", a text box
+    of its own between two equations that the layout boxed as one formula. The page's text
+    gives that line after the formula, and `formula_parts` cannot see it: the subscript of the
+    equation above reaches into its band. Returns [] when no text box lies between rows of
+    formula. Otherwise its parts top to bottom: ("given", the line as the PDF prints it) for
+    a text box, ("formula", zone) for what lies between; the line then leaves its place in the
+    page's text (`without_given_line`).
+    """
+    a, b, c, d = bbox
+    page_words = pdf_page.get_text("words")
+    formula = [w for w in page_words if in_boxes(w, [bbox]) and not in_boxes(w, text_boxes)]
+    parts, top, last = [], zone[1], b
+    for box in sorted(text_boxes, key=lambda box: box[1]):
+        x0, y0, x1, y1 = box
+        if x1 <= a or x0 >= c or not b < (y0 + y1) / 2 < d:
+            continue
+        above = [w for w in formula if last <= (w[1] + w[3]) / 2 < y0]
+        if not above or not any((w[1] + w[3]) / 2 > y1 for w in formula):
+            continue
+        # A subscript of the row above may reach into the line's top, a letter of the line into the row.
+        bottom = max(w[3] for w in above)
+        parts.append(("formula", (zone[0], top, zone[2], (y0 + min(bottom, (y0 + y1) / 2)) / 2 if bottom > y0 else y0)))
+        # In the PDF's order: the lines of a paragraph overlap too much for bands.
+        line = sorted((w for w in page_words if in_boxes(w, [box])), key=lambda w: w[5:8])
+        parts.append(("given", repair_math(" ".join(w[4] for w in line))))
+        below = min((w[1] for w in formula if (w[1] + w[3]) / 2 > y1), default=y1)
+        top = (y1 + max(below, (y0 + y1) / 2)) / 2 if below < y1 else y1
+        last = y1
+    if not parts:
+        return []
+    parts.append(("formula", (zone[0], top, zone[2], zone[3])))
+    return parts
+
+
+def without_given_line(text, line):
+    """The page's text without the paragraph that gives `line`, and that paragraph; None if no
+    single one gives it.
+
+    pymupdf4llm may garble such a line, repeating the part of it that lies in the formula's
+    box: "From the differential of W, we have , we have". A paragraph gives the line when it
+    holds nearly all its letters, in order, and no word the line does not: removing it loses
+    nothing. A paragraph that holds the line's letters exactly, and its markup (an index in
+    <sup>), stays as it is; a garbled one gives way to the PDF's line.
+    """
+    def plain(text):
+        return unicodedata.normalize("NFKC", re.sub(r"<[^>]+>", "", text))
+
+    target, vocabulary = letters(plain(line)), {w.lower() for w in re.findall(r"[A-Za-z]+", plain(line))}
+    if not target:
+        return None
+
+    def gives(paragraph):
+        if paragraph.startswith(("<!--", "$$")) or "<br>" in paragraph:
+            return False
+        read = letters(plain(paragraph))
+        if len(target) < 6:  # a short line, "Here,", only as it is
+            return read == target
+        if not {w.lower() for w in re.findall(r"[A-Za-z]+", plain(paragraph))} <= vocabulary:
+            return False
+        blocks = difflib.SequenceMatcher(None, read, target, autojunk=False).get_matching_blocks()
+        return sum(block.size for block in blocks) >= 0.9 * len(target)
+
+    lines = text.split("\n")
+    found = [i for i, paragraph in enumerate(lines) if gives(paragraph)]
+    if len(found) != 1:
+        return None
+    paragraph = lines.pop(found[0])
+    return "\n".join(lines), paragraph.strip() if letters(plain(paragraph)) == target else line
 
 
 def formula_png(pdf_page, zone, dpi=ZONE_DPI):
@@ -1218,9 +1465,10 @@ def formula_pieces(page):
 
 
 def in_boxes(word, boxes):
-    """Whether the middle of a word lies in one of `boxes`."""
+    """Whether the middle of a word lies in one of `boxes`, its right and bottom edges excluded, as
+    pymupdf reads a rectangle: every zone of pdf2md counts its words this way."""
     x, y = (word[0] + word[2]) / 2, (word[1] + word[3]) / 2
-    return any(x0 <= x <= x1 and y0 <= y <= y1 for x0, y0, x1, y1 in boxes)
+    return any(x0 <= x < x1 and y0 <= y < y1 for x0, y0, x1, y1 in boxes)
 
 
 def text_line(words, body):
@@ -1298,15 +1546,21 @@ GREEK_COMMANDS |= {"var" + name: GREEK_COMMANDS[name.lower() if name.islower() e
 # Bars too: on 2026-12-08 a reading at 400 dpi found the dot of a strain rate the 300 dpi one
 # had lost, but dropped the bar of an effective strain, and nothing told the two apart.
 SYMBOL_COMMANDS = {"prime": "′", "dot": "˙", "ddot": "˙˙", "partial": "∂", "bar": "¯", "overline": "¯"}
-COUNTED_SYMBOLS = set(GREEK_COMMANDS.values()) | {"′", "˙", "∂", "¯"}
+# Signs too: on 2026-12-08, of 505 readings of an LS-DYNA manual, three lost a term whose digits
+# and letters were all elsewhere in the formula, and only a "−" or a "+" told it.
+COUNTED_SYMBOLS = set(GREEK_COMMANDS.values()) | {"′", "˙", "∂", "¯", "−", "+"}
 
 
 def formula_symbols(text):
     """The symbols a text counts for, as the PDF prints them: Greek letters, primes, dots, bars,
-    partials."""
+    partials, signs."""
     # A dotted "i" may print as a dotless one and a dot. "Ḋ" is a "D" and a dot: decomposed.
     text = unicodedata.normalize("NFKC", text).replace("\u0131\u0307", "i").replace("\u0237\u0307", "j")
-    text = unicodedata.normalize("NFD", text).replace("\u0307", "˙").replace("\u0308", "˙˙")
+    text = unicodedata.normalize("NFD", text)
+    # An umlaut in a word is no second derivative ("naïve", "Möller"); "ü" alone, or "üi", is one.
+    text = re.sub(r"[A-Za-z\u0308]+", lambda word: word.group(0) if len(word.group(0).replace("\u0308", "")) < 3
+                  else re.sub(r"(?<=[aeiouyAEIOUY])\u0308", "", word.group(0)), text)
+    text = text.replace("\u0307", "˙").replace("\u0308", "˙˙")
     # A wide bar prints as overlines stacked on one letter, one per width step ("σ̅̅̅̅̅"): one bar.
     text = re.sub("[\u0304\u0305]+", "¯", text)
     text = text.replace("\u2206", "Δ").replace("ς", "σ")
@@ -1318,7 +1572,9 @@ def read_symbols(latex):
     names = re.findall(r"\\([A-Za-z]+)", latex)
     written = "".join(GREEK_COMMANDS.get(name) or SYMBOL_COMMANDS.get(name, "") for name in names)
     # A prime is also an apostrophe: "J_2'".
-    return formula_symbols(written + "′" * latex.count("'")) + formula_symbols(re.sub(r"\\[A-Za-z]+", " ", latex))
+    # A minus is a hyphen in LaTeX: "a - b".
+    bare = re.sub(r"\\[A-Za-z]+", " ", latex).replace("-", "−")
+    return formula_symbols(written + "′" * latex.count("'")) + formula_symbols(bare)
 
 
 def formula_losses(pdf_page, zone, latex, given=()):
@@ -1334,10 +1590,8 @@ def formula_losses(pdf_page, zone, latex, given=()):
     counts, how many digits the PDF prints, and the symbols lacking with their counts. The words
     of the `given` boxes, which the page's text gives, are not looked for.
     """
-    x0, y0, x1, y1 = zone
     printed = " ".join(word[4] for word in pdf_page.get_text("words")
-                       if x0 <= (word[0] + word[2]) / 2 <= x1 and y0 <= (word[1] + word[3]) / 2 <= y1
-                       and not in_boxes(word, given))
+                       if in_boxes(word, [zone]) and not in_boxes(word, given))
     symbols = formula_symbols(repair_math(printed)) - read_symbols(latex)
     printed = unicodedata.normalize("NFKC", printed)  # "diﬀerential" is not "di" and "erential"
     read = re.sub(r"[^A-Za-z0-9]", "", latex).lower()
@@ -1383,9 +1637,7 @@ def losses_note(model, words, digits, total, symbols, context=""):
 
 def zone_words(pdf_page, zone):
     """The PDF's words in a zone, in the PDF's order, mathematical letters repaired: (x0, y0, x1, y1, word)."""
-    x0, y0, x1, y1 = zone
-    return [(wx0, wy0, wx1, wy1, repair_math(word)) for wx0, wy0, wx1, wy1, word, *_ in pdf_page.get_text("words")
-            if x0 <= (wx0 + wx1) / 2 <= x1 and y0 <= (wy0 + wy1) / 2 <= y1]
+    return [(*word[:4], repair_math(word[4])) for word in pdf_page.get_text("words") if in_boxes(word, [zone])]
 
 
 def body_height(pdf_page):
@@ -1519,6 +1771,47 @@ def faithful_formula(latex, words, body):
     return None if len(lost_prose(words, text, body)) > 2 else text
 
 
+def lacking(losses):
+    """What a reading lacks, as (terms, symbols): the order in which two readings compare.
+
+    A lost word or digit is a lost term; a lost symbol, a damaged one: it only decides between
+    readings that lose as many terms (seen on 2026-12-08: equations lost at 300 dpi, all there
+    at 400 dpi but with their dots).
+    """
+    words, digits, _, symbols = losses
+    return len(words) + sum(digits.values()), sum(symbols.values())
+
+
+def best_reading(pdf_page, zone, latex, reading, given):
+    """The reading of a formula that lacks least of what the PDF prints in its zone.
+
+    A reading that lacks something is read again at the resolutions of `REREAD_DPIS`, by
+    `reading(png, zone)`. Returns (LaTeX, its losses as `formula_losses` gives them, its resolution).
+    """
+    losses, kept_dpi = formula_losses(pdf_page, zone, latex, given), ZONE_DPI
+    for dpi in REREAD_DPIS:
+        if not any(lacking(losses)):
+            break
+        # Unusable at another resolution: the first reading stands.
+        other = reading(formula_png(pdf_page, zone, dpi), zone)
+        other_losses = formula_losses(pdf_page, zone, other, given) if other is not None else losses
+        # Only a reading that lacks strictly less: on a tie, the measured resolution wins.
+        if lacking(other_losses) < lacking(losses):
+            latex, losses, kept_dpi = other, other_losses, dpi
+    return latex, losses, kept_dpi
+
+
+def move_given_lines(page):
+    """The page's text without the paragraphs that give a line between two formulas, and those
+    paragraphs by line. Where a line is not found once in the text, it stays where it is."""
+    text, moved = page.text, {}
+    for parts in formula_pieces(page).values():
+        for kind, part in parts:
+            if kind == "given" and (without := without_given_line(text, part)) is not None:
+                text, moved[part] = without
+    return text, moved
+
+
 def read_formulas(page, pngs, model, ocr, pdf_page=None):
     """Has the formulas of a page read one by one. Returns its text, or None, and the number of calls.
 
@@ -1533,27 +1826,29 @@ def read_formulas(page, pngs, model, ocr, pdf_page=None):
     given = page.text_boxes
 
     def reading(png, zone):
+        # None if unusable; empty if the reading only repeats lines the page's text gives.
         nonlocal calls
         calls += 1
         text, truncated = ocr(model, png, True)
-        latex = "" if truncated else block_formula(text)
+        latex = None if truncated else block_formula(text) or None
         if latex and pdf_page is not None:
             words = zone_words(pdf_page, zone)
             latex = drop_given_lines(latex, [w for w in words if in_boxes(w, given)])
+            if not FRAME_RE.sub("", latex).strip():
+                return ""
             latex = faithful_formula(latex, [w for w in words if not in_boxes(w, given)], body)
         return latex
 
-    def lacking(losses):
-        # A lost word or digit is a lost term; a lost symbol, a damaged one: it only decides
-        # between readings that lose as many terms (seen on 2026-12-08: equations lost at
-        # 300 dpi, all there at 400 dpi but with their dots).
-        return len(losses[0]) + sum(losses[1].values()), sum(losses[3].values())
-
+    text, moved = move_given_lines(page)
     for index, parts in formula_pieces(page).items():
         read = []
         for kind, part in parts:
             if kind == "text":
                 read.append(part)
+                continue
+            if kind == "given":
+                if part in moved:
+                    read.append(moved[part])
                 continue
             png = next(images)
             line = text_line(zone_words(pdf_page, part), body) if pdf_page is not None else ""
@@ -1562,22 +1857,12 @@ def read_formulas(page, pngs, model, ocr, pdf_page=None):
                 read.append(line)
                 continue
             latex = reading(png, part)
-            if not latex:
+            if latex is None:
                 return None, calls
             if pdf_page is not None:
-                losses, kept_dpi = formula_losses(pdf_page, part, latex, given), ZONE_DPI
-                for dpi in REREAD_DPIS:
-                    if not any(lacking(losses)):
-                        break
-                    # Unusable at another resolution: the first reading stands.
-                    other = reading(formula_png(pdf_page, part, dpi), part)
-                    other_losses = formula_losses(pdf_page, part, other, given) if other else losses
-                    # Only a reading that lacks strictly less: on a tie, the measured resolution wins.
-                    if lacking(other_losses) < lacking(losses):
-                        latex, losses, kept_dpi = other, other_losses, dpi
+                latex, (words, digits, total, symbols), kept_dpi = best_reading(pdf_page, part, latex, reading, given)
                 if RUN_TOGETHER_RE.search(latex):
                     notes.append(f"formula read by {model} holds words run together, as a model wrote them")
-                words, digits, total, symbols = losses
                 if kept_dpi != ZONE_DPI and not (words or digits or symbols):
                     notes.append(f"formula read by {model} again at {kept_dpi} dpi, where it lacks less of "
                                  f"what the PDF prints than at {ZONE_DPI} dpi")
@@ -1588,10 +1873,14 @@ def read_formulas(page, pngs, model, ocr, pdf_page=None):
                     notes.append(note)
                     # Also beside the formula, where the reader of the note will be.
                     read.append(f"<!-- pdf2md: {note.replace('--', '–')}; check it against the PDF -->")
-            read.append(latex)
+            if latex:
+                read.append(latex)
         formulas[index] = "\n\n".join(read)
-    page.notes.extend(notes)
-    return place_formulas(page.text, formulas), calls
+    placed = place_formulas(text, formulas)
+    if placed is not None:
+        # A page whose formulas find no place is read whole: the notes of these readings would not hold.
+        page.notes.extend(notes)
+    return placed, calls
 
 
 class TableReader(html.parser.HTMLParser):
@@ -1613,7 +1902,7 @@ class TableReader(html.parser.HTMLParser):
 
     def handle_endtag(self, tag):
         if tag in ("td", "th") and self.cell is not None:
-            self.rows[-1].append(" ".join("".join(self.cell).split()).replace("|", r"\|"))
+            self.rows[-1].append(" ".join("".join(self.cell).split()))
             self.cell = None
 
     def handle_data(self, data):
@@ -1641,8 +1930,7 @@ def table_markdown(text):
         rows = [row for row in reader.rows if row]
         if reader.merged or len(rows) < 2 or len({len(row) for row in rows}) != 1:
             return ""
-        lines = ["|" + "|".join(row) + "|" for row in rows]
-        return "\n".join([lines[0], "|" + "---|" * len(rows[0]), *lines[1:]])
+        return markdown_table(rows)
     lines = [line.strip() for line in text.splitlines() if line.strip().startswith("|")]
     return "\n".join(lines) if len(lines) >= 3 else ""
 
@@ -1664,6 +1952,48 @@ def table_refusal(native, table, expected=None):
     return f"{kind}, {reason}" if kind else ""
 
 
+def halfwidth(text):
+    """Text where the full-width punctuation a model writes ("$\\beta$，material") is the Latin one."""
+    text = re.sub(r"[ \t]*([，：；）])[ \t]*(?=(\|)?)",
+                  lambda match: unicodedata.normalize("NFKC", match.group(1)) + ("" if match.group(2) else " "), text)
+    return re.sub(r"[ \t]*（[ \t]*", " (", text)
+
+
+def rows_with_formulas(native, table):
+    """The PDF's table, where each row a model reread with its formulas takes that reading.
+
+    A model that reads a table whole often reshapes it: it runs a row whose first cell is
+    empty ("EQ.0: Free") into the row above (27 tables of 105 in an LS-DYNA manual, 2026-12-08),
+    or loses a sentence in one cell. Its rows with formulas can still be right. A row is taken
+    when its first cell names it once in each table, it has as many cells, and it holds LaTeX;
+    outside its LaTeX, it holds no word the PDF row does not, and each word of the PDF row it
+    does not hold there is spelt by its LaTeX ("Ea", "$E_a$"). Returns the table, the number
+    of rows taken, and the PDF words their LaTeX spells, which the word check cannot see.
+    """
+    def key(line):
+        return norm(table_cells(line)[0]) if line.strip().startswith("|") else ""
+
+    read = collections.defaultdict(list)
+    for line in table.splitlines():
+        read[key(line)].append(line)
+    names = collections.Counter(key(line) for line in native.split("\n"))
+    out, taken, spelt = [], 0, collections.Counter()
+    for line in native.split("\n"):
+        name, other = key(line), read.get(key(line), [""])[-1]
+        if (name and names[name] == 1 and len(read[name]) == 1 and "$" in other
+                and len(table_cells(other)) == len(table_cells(line))):
+            prose = collections.Counter(all_words(re.sub(r"\$[^$]*\$", " ", other)))
+            math = "".join(all_words(" ".join(re.findall(r"\$[^$]*\$", other))))
+            lacking = collections.Counter(all_words(line)) - prose
+            if not prose - collections.Counter(all_words(line)) and all(word in math for word in lacking):
+                out.append(other.strip())
+                taken += 1
+                spelt += lacking
+                continue
+        out.append(line)
+    return "\n".join(out), taken, spelt
+
+
 def read_tables(pdf_page, page, text, model, ocr):
     """Has the tables with formulas of a page reread. Returns the text, the number of calls and of tables replaced.
 
@@ -1680,9 +2010,16 @@ def read_tables(pdf_page, page, text, model, ocr):
         table = "" if truncated else table_markdown(answer)
         refusal = table_refusal(native, table, expected)
         if refusal:
-            page.notes.append(f"table with formulas left as read in the PDF: reading by {model} {refusal}")
-            continue
-        text = text.replace(native, table)
+            table, taken, spelt = rows_with_formulas(native, table) if table else (native, 0, None)
+            if taken and page.expected is not None:
+                page.expected -= spelt
+            if not taken:
+                page.notes.append(f"table with formulas left as read in the PDF: reading by {model} {refusal}")
+                continue
+            page.notes.append(f"table with formulas partly reread: {taken} row(s) with formulas taken from "
+                              f"the reading by {model}, the others left as read in the PDF; the whole reading "
+                              f"was {refusal}")
+        text = text.replace(native, halfwidth(table))
         replaced += 1
     return text, calls, replaced
 
@@ -1793,13 +2130,27 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
 # --- structure ---------------------------------------------------------------------
 
 
+def code_lines(lines):
+    """The indices of the lines of a code block, its fences included."""
+    inside, in_code = set(), False
+    for i, line in enumerate(lines):
+        fence = isinstance(line, str) and line.lstrip().startswith("```")
+        if in_code or fence:
+            inside.add(i)
+        if fence:
+            in_code = not in_code
+    return inside
+
+
 def find_title(lines, title, start):
     """Looks for a bookmark's title from line `start` on. Returns (start, end) or None."""
     key = norm(title)
     if not key:
         return None
+    code = code_lines(lines)
     texts = [(i, norm(line)) for i, line in enumerate(lines)
-             if i >= start and isinstance(line, str) and line.strip() and not NOT_A_TITLE_RE.match(line)]
+             if i >= start and i not in code and isinstance(line, str) and line.strip()
+             and not NOT_A_TITLE_RE.match(line)]
     # A line set as a heading wins over an identical line of running text.
     for headings_only in (True, False):
         for n, (i, text) in enumerate(texts):
@@ -1807,9 +2158,19 @@ def find_title(lines, title, start):
                 continue
             if text == key:
                 return i, i + 1
-            # A long title is cut over two lines by the layout.
+            # A long title is cut over two lines by the layout: "*MAT_003", then "*MAT_PLASTIC_KINEMATIC".
             if n + 1 < len(texts) and key.startswith(text) and text + texts[n + 1][1] == key:
                 return i, texts[n + 1][0] + 1
+    # A bookmark "*MAT_006/*MAT_VISCOELASTIC" names its heading by one of its names, and the
+    # heading of a keyword adds its options: "*MAT_ADD_FATIGUE_{OPTION}", "*MAT_CONSTRAINED_OPTION".
+    # A name may hold a slash itself: "*MAT_181/*MAT_SIMPLIFIED_RUBBER/FOAM".
+    parts = [norm(part) for part in title.split("/")]
+    names = {"".join(parts[a:b]) for a in range(len(parts)) for b in range(a + 1, len(parts) + 1)} - {""}
+    for i, _ in texts:
+        if HEADING_RE.match(lines[i]):
+            bare = norm(re.sub(r"\{[^}]*\}", "", lines[i]))
+            if any(bare == name or bare.startswith(name + "option") for name in names):
+                return i, i + 1
     near = [(similarity(key, text), i) for i, text in texts if 0.7 < len(text) / len(key) < 1.4]
     if near and max(near)[0] >= 0.85:
         return max(near)[1], max(near)[1] + 1
@@ -1843,7 +2204,8 @@ def mark_headings(text, bookmarks):
             lines.insert(position, index)
             missing.append(index)
             position += 1
-    return [line if isinstance(line, int) else demote(line) for line in lines], missing
+    code = code_lines(lines)
+    return [line if isinstance(line, int) or i in code else demote(line) for i, line in enumerate(lines)], missing
 
 
 def split_sections(stream, toc, level, first_page):
@@ -2075,8 +2437,10 @@ def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, l
         for index, (_, title, number, *_) in enumerate(toc):
             on_page[number].append((index, title))
         stream, marked = [], set()
+        # Without a bookmark on the converted pages, the headings of the layout are kept.
+        bookmarked = any(page.number in on_page for page in ordered)
         for page in ordered:
-            if toc:
+            if bookmarked:
                 lines, missing = mark_headings(page.text, on_page[page.number])
                 marked.update(index for index, _ in on_page[page.number])
                 report.misplaced += [(" ".join(toc[i][1].split()), page.number) for i in missing]

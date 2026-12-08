@@ -110,13 +110,18 @@ guide/
 - Les listings de code (le texte en police à chasse fixe) restent dans des blocs de code,
   ligne à ligne, même là où la mise en page a pris certaines de leurs lignes pour des
   éléments de liste.
+- Dans un tableau, les mots que la lecture directe colle (« seeRemark »), coupe à une colonne
+  (« |Card 2.T|his card is r|equired.| ») ou laisse coupés en fin de ligne d'une cellule sont
+  réparés d'après les mots que le PDF y donne. Une ligne dont les cellules tiennent sur
+  plusieurs lignes est refaite d'après les lignes du PDF qui la composent : une phrase dans une
+  cellule, une ligne de valeurs dans ses colonnes.
 - **Rien n'est jamais effacé** dans le dossier de sortie, même avec `--overwrite`.
 
 ## Le recours aux modèles
 
 - **Les formules** sont découpées et lues une à une. Si l'une d'elles reste illisible, c'est
   la page entière qui est confiée au modèle. Une lecture à laquelle manquent des mots, des
-  chiffres ou des symboles (lettres grecques, primes, points, barres, dérivées partielles) que le PDF
+  chiffres ou des symboles (lettres grecques, primes, points, barres, dérivées partielles, signes) que le PDF
   imprime dans la zone de la formule (un terme ou une ligne perdus, une lettre mal lue, un
   tableau pris pour une formule) est refaite à 150 dpi, puis à 400 dpi, et la lecture à
   laquelle il manque le moins est gardée ; si quelque chose manque encore, elle est signalée
@@ -125,12 +130,13 @@ guide/
   d'une formule, dans la même zone, reste celui du PDF : une étiquette (« where »,
   « EQ.0.0: ») omise par le modèle est remise, et une phrase qu'il a écrite dans la formule
   en lettres collées est rendue avec les mots du PDF. Une ligne de texte que la page donne
-  déjà n'est ni cherchée dans la lecture, ni répétée dedans, et une ligne de texte que la mise
-  en page a prise pour une formule (« EQ.2.0: Linear hardening ») reste celle du PDF, sans
-  modèle. Une lecture qui perd encore une phrase fait lire la page entière.
+  déjà n'est ni cherchée dans la lecture, ni répétée dedans ; entre deux formules que la mise
+  en page a réunies, elle revient entre elles. Une ligne de texte que la mise en page a prise
+  pour une formule (« EQ.2.0: Linear hardening ») reste celle du PDF, sans modèle. Une lecture qui perd encore une phrase fait lire la page entière.
 - **Les tableaux à symboles** sont relus par le modèle des formules. Sa lecture ne remplace
   le tableau du PDF que si elle en garde la forme, tous les nombres, et au moins 90 % des
-  mots.
+  mots. À défaut, ses lignes à formules remplacent celles du PDF une à une, chacune seulement
+  si elle a autant de cellules et garde les mots de sa ligne.
 - **Les tableaux que la mise en page a réunis** sont séparés d'après les filets de la page,
   sans modèle.
 - **Les pages scannées** sont lues entières par le modèle des scans.
@@ -213,6 +219,20 @@ Chaque mesure ajoute une ligne à [`bench/results.md`](bench/results.md), ou à
 intact. `--prompt` essaie la consigne propre à un modèle (`""` pour envoyer l'image seule)
 avant qu'on l'inscrive dans pdf2md ; `--think` laisse un modèle d'Ollama réfléchir avant de
 répondre.
+
+`bench/replay.py` rejoue une conversion à partir du cache des lectures des modèles, sans
+modèle : une modification de pdf2md se vérifie en quelques minutes sur des centaines de vraies
+pages, par comparaison avec un instantané pris avant elle.
+
+```
+bench/replay.py guide.pdf --pages 700-1000 --save bench/local/avant.json
+bench/replay.py guide.pdf --pages 700-1000 --against bench/local/avant.json --show 812
+```
+
+Il affiche les comptes du compte rendu avant et après (pages lues par un modèle, notes par
+type, signets introuvables), les pages dont le texte a changé, et les notes apparues ou
+disparues. Une lecture absente du cache laisse sa page telle que le PDF la donne, et elle est
+comptée.
 
 ## Développement
 
