@@ -1343,28 +1343,98 @@ def test_a_formula_reading_that_lacks_what_the_pdf_prints_is_noted():
     page.insert_text((72, 150), "3    0   1 - D2   0", fontsize=11)
     page.insert_text((72, 300), "Text outside the zone 9", fontsize=11)
     zone = (60, 85, 400, 160)
-    words, digits, total = pdf2md.formula_losses(page, zone, r"\begin{array}{ccc} 1 - D_{1} & 0 & 0 \\ 0 & 1 - D_{2} & 0 \end{array}")
+    words, digits, total, symbols = pdf2md.formula_losses(page, zone, r"\begin{array}{ccc} 1 - D_{1} & 0 & 0 \\ 0 & 1 - D_{2} & 0 \end{array}")
     assert words == ["PDDT", "Damage", "Tensor"]
-    assert digits == {"2": 1, "3": 1} and total == 10
+    assert digits == {"2": 1, "3": 1} and total == 10 and symbols == {}
     page.insert_text((72, 70), "The damage tensor is written as", fontsize=11)
     assert pdf2md.line_above(page, zone, 3) == "is written as"
-    assert pdf2md.losses_note("glm-ocr", words, digits, total, "is written as") == (
+    assert pdf2md.losses_note("glm-ocr", words, digits, total, symbols, "is written as") == (
         "formula read by glm-ocr may have lost terms or a line, after “is written as”: it lacks "
         "2 of the 10 digits the PDF prints in it (2 3) and the words PDDT, Damage, Tensor")
     # A reading that keeps it all says nothing, whatever its LaTeX: spaced letters, commands, styles.
     page.insert_text((72, 200), "max ext 12", fontsize=11)
-    assert pdf2md.formula_losses(page, (60, 185, 400, 210), r"\max f^{\mathrm {e x t}} = 1 2") == ([], {}, 2)
+    assert pdf2md.formula_losses(page, (60, 185, 400, 210), r"\max f^{\mathrm {e x t}} = 1 2") == ([], {}, 2, {})
     # A name split by a style command is read all the same (seen on 2026-12-07: "TMAX_UBC").
     page.insert_text((72, 230), "TMAXUBC", fontsize=11)
-    assert pdf2md.formula_losses(page, (60, 215, 400, 240), r"\mathrm {T M A X} _ {\mathrm {U B C}}") == ([], {}, 0)
+    assert pdf2md.formula_losses(page, (60, 215, 400, 240), r"\mathrm {T M A X} _ {\mathrm {U B C}}") == ([], {}, 0, {})
     # A ligature does not cut a word in two (seen on 2026-12-07: "diﬀerential").
     class Ligature:  # the test fonts have no "ﬀ" glyph: the PDF's word is given as is
         def get_text(self, kind):
             return [(72, 250, 140, 262, "di\ufb00erential", 0, 0, 0)]
-    assert pdf2md.formula_losses(Ligature(), (60, 245, 400, 270), r"\text{differential}") == ([], {}, 0)
+    assert pdf2md.formula_losses(Ligature(), (60, 245, 400, 270), r"\text{differential}") == ([], {}, 0, {})
     assert pdf2md.formula_losses(Ligature(), (60, 245, 400, 270), r"\mathrm {e n t i a l}")[0] == ["differential"]
     # Each digit lost counts: a 6x6 matrix read 5x5 loses zeros (four printed here, two read).
     assert pdf2md.formula_losses(page, (60, 120, 400, 160), r"2 \; 1 - D_1 \; 0 \\ 3 \; 0 \; 1 - D_2")[1] == {"0": 2}
+
+
+def test_a_formula_reading_that_lacks_a_symbol_the_pdf_prints_is_noted():
+    # Seen on 2026-12-08 in an LS-DYNA manual, the PDF's text as PyMuPDF gives it (planes cut).
+    def lacking(printed, latex):
+        return dict(pdf2md.formula_symbols(pdf2md.repair_math(printed)) - pdf2md.read_symbols(latex))
+
+    assert lacking("G∗= 휉G", r"G ^ {*} = \zeta G") == {"ξ": 1}
+    assert lacking("휂̇ = g0 휈푝", r"\dot {\eta} = g _ {0} v ^ {p}") == {"ν": 1}
+    assert lacking("I2휀̅̇′", r"I _ {2 \bar {\varepsilon} ^ {\prime}}") == {"˙": 1}
+    assert lacking("φ(S̃′, S̃′′)", r"\phi \left(\tilde {S} ^ {\prime}, \tilde {S}'\right)") == {"′": 1}
+    assert lacking("휎푦(휀̅푝, 휀̅̇푝, 푇)", r"\sigma_{y}(\bar{\varepsilon}^{p}, \dot{\varepsilon}^{p}, T)") == {"¯": 1}
+    # A wide bar prints as overlines stacked on one letter.
+    assert lacking("(휎̅̅̅̅̅ − 휎Y)", r"(\overline {{\sigma}} - \sigma_ {\mathrm {Y}})") == {}
+    # Read as printed: variants, apostrophes, a dot on a letter that has its own character.
+    assert lacking("ϵ ϕ ϑ Ḋf ∂ ∆σ J′2", r"\epsilon \varphi \vartheta \dot{D}_f \partial \Delta \sigma J'_2") == {}
+    # Not counted: a dotless i and its dot, capitals that print as Latin ones, upsilon for a "v".
+    assert lacking("HIS횤̇ = Κ Τk υ0", r"\mathrm{HIS}_i = \mathrm{K} T_k v_0") == {}
+    class Prime:  # the test fonts have no "′" glyph: the PDF's words are given as is
+        def get_text(self, kind):
+            return [(72, 90, 100, 102, "a", 0, 0, 0), (110, 90, 140, 102, "=", 0, 0, 1), (150, 90, 170, 102, "b′", 0, 0, 2)]
+    assert pdf2md.formula_losses(Prime(), (60, 85, 400, 110), "a = b")[3] == {"′": 1}
+    assert pdf2md.formula_losses(Prime(), (60, 85, 400, 110), "a = b'")[3] == {}
+    assert pdf2md.losses_note("glm-ocr", [], {}, 0, {"′": 1, "˙": 2}) == (
+        "formula read by glm-ocr may have lost terms or a line: it lacks the symbols ′ ˙×2")
+
+
+def test_the_words_the_page_text_gives_are_not_looked_for_in_a_formula():
+    # Seen on 2026-12-07: "Here," between two rows of a formula, a text box of its own, flagged as lacking.
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "Here,", fontsize=11)
+    page.insert_text((150, 100), "x = 12", fontsize=11)
+    zone = (60, 85, 400, 110)
+    assert pdf2md.formula_losses(page, zone, "x = 1 2") == (["Here"], {}, 2, {})
+    assert pdf2md.formula_losses(page, zone, "x = 1 2", [(70, 88, 105, 104)]) == ([], {}, 2, {})
+
+
+def test_a_row_that_repeats_a_line_the_page_gives_leaves_the_formula():
+    def line(y, text):
+        return [(72 + 40 * i, y, 100 + 40 * i, y + 12, word) for i, word in enumerate(text.split())]
+
+    given = line(100, "For solids the following yield criteria is used") + line(130, "From the differential of W, we have")
+    misspelt = (r"$$\begin{array}{l} a = b \\ \mathrm {o r}\ \ \mathrm {s o l i d s}\ \ \mathrm {t h e f o l l o w i n g}"
+                r"\ \ \mathrm {y i e l d}\ \ \mathrm {c r i t e r i a i s}\ \ \mathrm {u s e d} \\ F = G \\ \end{array}$$")
+    assert pdf2md.drop_given_lines(misspelt, given) == r"$$\begin{array}{l} a = b \\ F = G \\ \end{array}$$"
+    cut = r"$$\begin{array}{l} \displaystyle \mathrm {e n t i a l}\  W, \ \mathrm {w e h a v e} \\ \dot {W} = 0 \end{array}$$"
+    assert pdf2md.drop_given_lines(cut, given) == r"$$\begin{array}{l} \dot {W} = 0 \end{array}$$"
+    # A row with symbols, or of other words, stays.
+    kept = r"$$\begin{array}{l} \mathrm {i f}\ x > 0 \\ \mathrm {d e n s i t y\ o f\ w a t e r} \end{array}$$"
+    assert pdf2md.drop_given_lines(kept, given) == kept
+
+
+def test_a_line_of_text_taken_for_a_formula_is_the_pdfs():
+    # Seen on 2026-12-07: "EQ.2.0: Linear hardening", boxed as a formula, read "L i n e a r h a d d e n i n g".
+    def words(text, height=12):
+        return [(72 + 50 * i, 100, 120 + 50 * i, 100 + height, word) for i, word in enumerate(text.split())]
+
+    assert pdf2md.text_line(words("EQ.2.0: Linear hardening"), 12) == "EQ.2.0: Linear hardening"
+    # A formula, a name, a single word, a subscript: still a formula.
+    for text in ("x = a + b", "TMAX UBC", "hardening"):
+        assert pdf2md.text_line(words(text), 12) == ""
+    assert pdf2md.text_line(words("Linear hardening", 7), 12) == ""
+    assert pdf2md.text_line(words("EQ.2.0:") + [(200, 115, 260, 127, "hardening")], 12) == ""
+    # In a page, the model is not asked.
+    doc, page = formula_page()
+    doc[0].insert_text((110, 125), "EQ.2.0: Linear hardening", fontsize=11)
+    calls = []
+    text, count = pdf2md.read_formulas(page, [b"png"], "glm-ocr", lambda *args: calls.append(args), doc[0])
+    assert calls == [] and count == 0 and "\nEQ.2.0: Linear hardening\n" in text
 
 
 def test_a_formula_reading_that_lacks_something_is_read_again_at_other_resolutions():
@@ -1403,6 +1473,16 @@ def test_a_formula_reading_that_lacks_something_is_read_again_at_other_resolutio
     text, notes, asked = read({300: two, 150: ("", False), 400: ("$$ \\phi = 1 + 3 $$", False)})
     assert asked == [300, 150, 400] and r"$$\phi = 1 + 2$$" in text
     assert len(notes) == 1 and "lacks 1 of the 3 digits" in notes[0] and "<!-- pdf2md:" in text
+    # A lost term counts before a lost symbol: all the terms without their dot win over a lost term.
+    losses = pdf2md.formula_losses
+    try:
+        pdf2md.formula_losses = lambda page, zone, latex, given=(): (
+            ([], {}, 3, {"˙": 1}) if "3" in latex else ([], {"3": 1}, 3, {}))
+        text, notes, asked = read({300: two, 150: two, 400: whole})
+    finally:
+        pdf2md.formula_losses = losses
+    assert asked == [300, 150, 400] and r"$$\phi = 1 + 2 + 3$$" in text
+    assert notes[0].startswith("formula read by glm-ocr at 400 dpi") and notes[0].endswith("the symbols ˙")
     # Better elsewhere but still lacking: one note, which says the resolution kept.
     text, notes, asked = read({300: one, 150: two, 400: one})
     assert asked == [300, 150, 400] and r"$$\phi = 1 + 2$$" in text

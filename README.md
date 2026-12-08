@@ -114,15 +114,17 @@ guide/
 ## How models are used
 
 - **Formulas** are cropped and read one by one. A formula that cannot be read sends the
-  whole page to the model instead. A reading that lacks words or digits the PDF prints in
-  the formula's zone (a lost term or line, a table taken for a formula) is
-  read again at 150 dpi, then at 400 dpi, and the reading that lacks least is kept; one that
+  whole page to the model instead. A reading that lacks words, digits or symbols (Greek
+  letters, primes, dots, bars, partials) the PDF prints in the formula's zone (a lost term or
+  line, a misread letter, a table taken for a formula) is read again at 150 dpi, then at 400 dpi, and the reading that lacks least is kept; one that
   still lacks something is flagged for review, in the report and by a `<!-- pdf2md: … -->`
   comment just before the formula, which says how many of the printed digits are lacking.
   What the PDF prints beside a formula, in the same zone, stays the PDF's: a label
   ("where", "EQ.0.0:") the model dropped is put back, and a sentence it wrote in the formula
-  as run-together letters comes back in the PDF's words. A reading that still loses a
-  sentence sends the whole page to the model.
+  as run-together letters comes back in the PDF's words. A line of text the page already
+  gives is neither looked for in the reading nor repeated in it, and a line of text the
+  layout took for a formula ("EQ.2.0: Linear hardening") is the PDF's, without a model. A
+  reading that still loses a sentence sends the whole page to the model.
 - **Tables** that carry symbols are reread by the formula model. The reading replaces the
   PDF's table only if it has the same shape, every number of the PDF, and loses at most
   10 % of its words.

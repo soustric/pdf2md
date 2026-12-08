@@ -43,7 +43,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.13"
+__version__ = "0.9.14"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -102,6 +102,8 @@ ZONE_PAD = 12  # in points
 # two of nine terms), in a few seconds; at 400 dpi, two more (boxes reduced to fractions), in up
 # to five minutes. 200 dpi found nothing 150 did not, 600 nothing 400 did not.
 REREAD_DPIS = (150, 400)
+# The layout's classes whose text the page's text gives.
+TEXT_CLASSES = ("text", "list-item", "section-header", "caption", "footnote", "title")
 # A lowercase word in a formula, letters spaced or not ("\mathrm {i f}"), and what is not
 # one: a function name sticks to its argument.
 WORD_RE = re.compile(r"\\mathrm\s*\{((?:[a-z] ?){2,})\}")
@@ -167,6 +169,9 @@ class Page:
     # A formula box that also holds lines of text: box index → its parts, top to bottom,
     # ("formula", zone to cut out) or ("text", the line as the PDF gives it).
     formula_parts: dict = dataclasses.field(default_factory=dict)
+    # The layout's boxes of text that reach into a formula's zone: the page's text already gives
+    # their words, so a formula's reading need not hold them.
+    text_boxes: list = dataclasses.field(default_factory=list)
     # Tables that carry formulas: box index → (zone, table as read in the PDF,
     # words the PDF carries there).
     table_boxes: dict = dataclasses.field(default_factory=dict)
@@ -655,6 +660,8 @@ def read_native(doc, numbers, image_dir, slug, dpi, log):
             page.expected = source_words(doc[number - 1], chunk["page_boxes"])
             page.formula_boxes = {box["index"]: formula_zone(box, chunk["page_boxes"], doc[number - 1].rect)
                                   for box in chunk["page_boxes"] if box["class"] == "formula"}
+            page.text_boxes = [tuple(box["bbox"]) for box in chunk["page_boxes"] if box["class"] in TEXT_CLASSES
+                               and any(pymupdf.Rect(box["bbox"]).intersects(zone) for zone in page.formula_boxes.values())]
             for box in chunk["page_boxes"]:
                 if box["class"] == "formula":
                     parts = formula_parts(doc[number - 1], box["bbox"], page.formula_boxes[box["index"]])
@@ -1210,19 +1217,128 @@ def formula_pieces(page):
     return {index: page.formula_parts.get(index, [("formula", zone)]) for index, zone in page.formula_boxes.items()}
 
 
-def formula_losses(pdf_page, zone, latex):
-    """What the PDF prints in a formula's zone and its reading lacks: words of three letters or more, digits.
+def in_boxes(word, boxes):
+    """Whether the middle of a word lies in one of `boxes`."""
+    x, y = (word[0] + word[2]) / 2, (word[1] + word[3]) / 2
+    return any(x0 <= x <= x1 and y0 <= y <= y1 for x0, y0, x1, y1 in boxes)
+
+
+def text_line(words, body):
+    """The words of a zone if they are a line of text the layout took for a formula, else "".
+
+    Seen on 2026-12-07 in an LS-DYNA manual: "EQ.2.0: Linear hardening", the label of a case,
+    boxed as a formula and read "L i n e a r h a d d e n i n g". One line, in the body's size,
+    of plain words with at least one of a sentence: no symbol, no subscript.
+    """
+    if len(words) < 2 or not any(PROSE_WORD_RE.fullmatch(w[4]) for w in words):
+        return ""
+    if not all(LABEL_RE.fullmatch(w[4]) and abs((w[3] - w[1]) - body) <= 0.15 * body for w in words):
+        return ""
+    if max(w[3] for w in words) - min(w[3] for w in words) > 2:
+        return ""
+    return " ".join(w[4] for w in sorted(words, key=lambda w: w[0]))
+
+
+# What frames the rows of a formula, and stays when a row goes.
+FRAME_RE = re.compile(r"\$\$|\\begin\{array\}\{[^}]*\}|\\end\{array\}")
+# A row of words: once the commands are gone, letters and punctuation only.
+WORDS_ROW_RE = re.compile(r"[A-Za-z\s{},.;:()'~\\-]*")
+
+
+def drop_given_lines(latex, words):
+    """A reading without the rows that repeat a line of text the page's text already gives.
+
+    Seen on 2026-12-07 in an LS-DYNA manual: a line of text between two rows of a formula,
+    given by the page, came back inside the formula as well, misspelt ("\\mathrm {o r}\\
+    \\mathrm {s o l i d s} …" for "For solids …"), or cut ("\\mathrm {e n t i a l}\\ W, \\mathrm
+    {w e h a v e}" for "From the differential of W, we have"). A row of words only, most of
+    whose letters come in order in one of those lines (`words`, the PDF's), goes.
+    """
+    lines = [letters(" ".join(w[4] for w in line)) for _, _, line in word_bands(words)]
+    lines = [line for line in lines if len(line) >= 6]
+    if not lines:
+        return latex
+
+    def given(row):
+        bare = without_commands(FRAME_RE.sub(" ", row))
+        read = letters(bare)
+        if len(read) < 6 or not WORDS_ROW_RE.fullmatch(bare):
+            return False
+        for line in lines:
+            blocks = difflib.SequenceMatcher(None, read, line, autojunk=False).get_matching_blocks()
+            if sum(block.size for block in blocks) >= 0.8 * len(read) and len(read) >= 0.3 * len(line):
+                return True
+        return False
+
+    parts = re.split(r"(\\\\)", latex)  # rows, and the "\\" between them
+    for i in range(0, len(parts), 2):
+        if given(parts[i]):
+            parts[i] = "".join(FRAME_RE.findall(parts[i]))
+            # The row's own "\\" goes with it: the one after it, or before it for the last row.
+            if i + 1 < len(parts):
+                parts[i + 1] = ""
+            elif i > 0:
+                parts[i - 1] = ""
+    return "".join(parts)
+
+
+# The symbols counted in a formula, beside its words and digits: a lost dot or prime changes a
+# quantity, a misread letter another (seen on 2026-12-08 in an LS-DYNA manual: J2' read J2 at
+# 150 dpi, the dot of a strain rate lost, xi read zeta, nu read v). Greek letters, primes, dots
+# of time derivatives, bars, partials. Left out: the capitals that print as Latin ones ("K" for
+# Kappa), and upsilon, which the LS-DYNA manuals print for a "v" (relative volume).
+GREEK_COMMANDS = {name: unicodedata.lookup(f"GREEK {case} LETTER {name.upper().replace('LAMBDA', 'LAMDA')}")
+                  for case, names in (("SMALL", "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu "
+                                                "xi pi rho sigma tau phi chi psi omega"),
+                                      ("CAPITAL", "Gamma Delta Theta Lambda Xi Pi Sigma Phi Psi Omega"))
+                  for name in names.split()}
+GREEK_COMMANDS |= {"var" + name: GREEK_COMMANDS[name.lower() if name.islower() else name]
+                   for name in ("epsilon theta phi rho pi sigma kappa Gamma Delta Theta Lambda Xi Pi Sigma Phi "
+                                "Psi Omega").split()}
+# Bars too: on 2026-12-08 a reading at 400 dpi found the dot of a strain rate the 300 dpi one
+# had lost, but dropped the bar of an effective strain, and nothing told the two apart.
+SYMBOL_COMMANDS = {"prime": "′", "dot": "˙", "ddot": "˙˙", "partial": "∂", "bar": "¯", "overline": "¯"}
+COUNTED_SYMBOLS = set(GREEK_COMMANDS.values()) | {"′", "˙", "∂", "¯"}
+
+
+def formula_symbols(text):
+    """The symbols a text counts for, as the PDF prints them: Greek letters, primes, dots, bars,
+    partials."""
+    # A dotted "i" may print as a dotless one and a dot. "Ḋ" is a "D" and a dot: decomposed.
+    text = unicodedata.normalize("NFKC", text).replace("\u0131\u0307", "i").replace("\u0237\u0307", "j")
+    text = unicodedata.normalize("NFD", text).replace("\u0307", "˙").replace("\u0308", "˙˙")
+    # A wide bar prints as overlines stacked on one letter, one per width step ("σ̅̅̅̅̅"): one bar.
+    text = re.sub("[\u0304\u0305]+", "¯", text)
+    text = text.replace("\u2206", "Δ").replace("ς", "σ")
+    return collections.Counter(char for char in text if char in COUNTED_SYMBOLS)
+
+
+def read_symbols(latex):
+    """The symbols a reading counts for, its commands written as the PDF prints them."""
+    names = re.findall(r"\\([A-Za-z]+)", latex)
+    written = "".join(GREEK_COMMANDS.get(name) or SYMBOL_COMMANDS.get(name, "") for name in names)
+    # A prime is also an apostrophe: "J_2'".
+    return formula_symbols(written + "′" * latex.count("'")) + formula_symbols(re.sub(r"\\[A-Za-z]+", " ", latex))
+
+
+def formula_losses(pdf_page, zone, latex, given=()):
+    """What the PDF prints in a formula's zone and its reading lacks: words of three letters or more,
+    digits, symbols.
 
     The word check skips formula zones, whose PDF text is unreadable as such. But the layout
     sometimes takes a whole table for a formula: on 2026-12-05, the "PDDT | Damage Tensor"
     table of an LS-DYNA manual lost its header and its row numbers, and one of its 6x6
-    matrices came back 5x5, without a word in the report. Letters and digits survive the PDF's
-    broken math text, so they are compared; a command name counts as read (\\max reads "max").
-    Returns the words lacking, the digits lacking with their counts, and how many digits the PDF prints.
+    matrices came back 5x5, without a word in the report. Letters, digits and the symbols of
+    `formula_symbols` survive the PDF's broken math text, so they are compared; a command name
+    counts as read (\\max reads "max"). Returns the words lacking, the digits lacking with their
+    counts, how many digits the PDF prints, and the symbols lacking with their counts. The words
+    of the `given` boxes, which the page's text gives, are not looked for.
     """
     x0, y0, x1, y1 = zone
-    printed = " ".join(word for wx0, wy0, wx1, wy1, word, *_ in pdf_page.get_text("words")
-                       if x0 <= (wx0 + wx1) / 2 <= x1 and y0 <= (wy0 + wy1) / 2 <= y1)
+    printed = " ".join(word[4] for word in pdf_page.get_text("words")
+                       if x0 <= (word[0] + word[2]) / 2 <= x1 and y0 <= (word[1] + word[3]) / 2 <= y1
+                       and not in_boxes(word, given))
+    symbols = formula_symbols(repair_math(printed)) - read_symbols(latex)
     printed = unicodedata.normalize("NFKC", printed)  # "diﬀerential" is not "di" and "erential"
     read = re.sub(r"[^A-Za-z0-9]", "", latex).lower()
     # Read with and without its commands: \mathrm {T M A X} _ {\mathrm {U B C}} reads "TMAXUBC" too.
@@ -1231,7 +1347,7 @@ def formula_losses(pdf_page, zone, latex):
     digits = collections.Counter(char for char in printed if char.isdigit())
     total = sum(digits.values())
     digits.subtract(char for char in read if char.isdigit())
-    return words, {digit: count for digit, count in sorted(digits.items()) if count > 0}, total
+    return words, {digit: count for digit, count in sorted(digits.items()) if count > 0}, total, dict(symbols)
 
 
 def line_above(pdf_page, zone, count=6):
@@ -1246,7 +1362,7 @@ def line_above(pdf_page, zone, count=6):
     return " ".join(repair_math(word[4]) for word in line[-count:])
 
 
-def losses_note(model, words, digits, total, context=""):
+def losses_note(model, words, digits, total, symbols, context=""):
     """The note that sends a formula whose reading lacks what the PDF prints to the review.
 
     It says what share is lacking, and where the formula is: "the digits 1 2 3x2" alone
@@ -1259,6 +1375,8 @@ def losses_note(model, words, digits, total, context=""):
         lacks.append(f"{lost} of the {total} digits the PDF prints in it ({detail})")
     if words:
         lacks.append("the words " + ", ".join(words[:8]) + (" …" if len(words) > 8 else ""))
+    if symbols:
+        lacks.append("the symbols " + " ".join(sym if count == 1 else f"{sym}×{count}" for sym, count in symbols.items()))
     where = f", after “{context}”" if context else ""
     return f"formula read by {model} may have lost terms or a line{where}: it lacks " + " and ".join(lacks)
 
@@ -1412,6 +1530,7 @@ def read_formulas(page, pngs, model, ocr, pdf_page=None):
     """
     formulas, calls, images, notes = {}, 0, iter(pngs), []
     body = body_height(pdf_page) if pdf_page is not None else 0
+    given = page.text_boxes
 
     def reading(png, zone):
         nonlocal calls
@@ -1419,11 +1538,16 @@ def read_formulas(page, pngs, model, ocr, pdf_page=None):
         text, truncated = ocr(model, png, True)
         latex = "" if truncated else block_formula(text)
         if latex and pdf_page is not None:
-            latex = faithful_formula(latex, zone_words(pdf_page, zone), body)
+            words = zone_words(pdf_page, zone)
+            latex = drop_given_lines(latex, [w for w in words if in_boxes(w, given)])
+            latex = faithful_formula(latex, [w for w in words if not in_boxes(w, given)], body)
         return latex
 
     def lacking(losses):
-        return len(losses[0]) + sum(losses[1].values())
+        # A lost word or digit is a lost term; a lost symbol, a damaged one: it only decides
+        # between readings that lose as many terms (seen on 2026-12-08: equations lost at
+        # 300 dpi, all there at 400 dpi but with their dots).
+        return len(losses[0]) + sum(losses[1].values()), sum(losses[3].values())
 
     for index, parts in formula_pieces(page).items():
         read = []
@@ -1431,30 +1555,36 @@ def read_formulas(page, pngs, model, ocr, pdf_page=None):
             if kind == "text":
                 read.append(part)
                 continue
-            latex = reading(next(images), part)
+            png = next(images)
+            line = text_line(zone_words(pdf_page, part), body) if pdf_page is not None else ""
+            if line:
+                # The PDF's text wins: no model to read it.
+                read.append(line)
+                continue
+            latex = reading(png, part)
             if not latex:
                 return None, calls
             if pdf_page is not None:
-                losses, kept_dpi = formula_losses(pdf_page, part, latex), ZONE_DPI
+                losses, kept_dpi = formula_losses(pdf_page, part, latex, given), ZONE_DPI
                 for dpi in REREAD_DPIS:
-                    if not lacking(losses):
+                    if not any(lacking(losses)):
                         break
                     # Unusable at another resolution: the first reading stands.
                     other = reading(formula_png(pdf_page, part, dpi), part)
-                    other_losses = formula_losses(pdf_page, part, other) if other else losses
+                    other_losses = formula_losses(pdf_page, part, other, given) if other else losses
                     # Only a reading that lacks strictly less: on a tie, the measured resolution wins.
                     if lacking(other_losses) < lacking(losses):
                         latex, losses, kept_dpi = other, other_losses, dpi
                 if RUN_TOGETHER_RE.search(latex):
                     notes.append(f"formula read by {model} holds words run together, as a model wrote them")
-                words, digits, total = losses
-                if kept_dpi != ZONE_DPI and not (words or digits):
+                words, digits, total, symbols = losses
+                if kept_dpi != ZONE_DPI and not (words or digits or symbols):
                     notes.append(f"formula read by {model} again at {kept_dpi} dpi, where it lacks less of "
                                  f"what the PDF prints than at {ZONE_DPI} dpi")
-                if words or digits:
+                if words or digits or symbols:
                     # One note per formula: the resolution kept goes into the one that flags it.
                     reader = model if kept_dpi == ZONE_DPI else f"{model} at {kept_dpi} dpi"
-                    note = losses_note(reader, words, digits, total, line_above(pdf_page, part))
+                    note = losses_note(reader, words, digits, total, symbols, line_above(pdf_page, part))
                     notes.append(note)
                     # Also beside the formula, where the reader of the note will be.
                     read.append(f"<!-- pdf2md: {note.replace('--', '–')}; check it against the PDF -->")
