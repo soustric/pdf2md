@@ -53,6 +53,22 @@ def test_safe_name_removes_what_windows_and_obsidian_refuse():
     assert pdf2md.safe_name(" ... ") == "Untitled"
 
 
+def test_safe_name_stays_under_the_name_limit_in_bytes():
+    # Linux refuses a name over 255 bytes: 120 accented or CJK characters went past it.
+    for letter in ("e", "é", "漢", "😀"):
+        name = pdf2md.safe_name(letter * 300)
+        assert len(f"0001 - {name} (section).md".encode()) <= 255
+        assert name and set(name) == {letter}  # no character cut in two
+    assert pdf2md.safe_name("e" * 300) == "e" * 120
+
+
+def test_a_long_bookmark_in_cjk_gives_a_file_the_system_accepts(tmp_path):
+    pdf = tmp_path / "guide.pdf"
+    make_simple_pdf(pdf, [["First page of text, long enough to be read."]], toc=[[1, "漢" * 150, 1]])
+    pdf2md.convert(pdf, tmp_path / "out", log=lambda message: None)
+    assert any(name.startswith("1 - 漢") for name in read(tmp_path / "out"))
+
+
 def test_parse_pages():
     assert pdf2md.parse_pages("3,1-2,9-12", 10) == [1, 2, 3, 9, 10]
     assert pdf2md.parse_pages("9-12", 3) == [] and pdf2md.parse_pages("3-1", 3) == []
@@ -484,6 +500,17 @@ def test_main_return_codes(tmp_path, capsys):
     assert pdf2md.main([str(pdf), "-o", str(tmp_path / "b"), "--ocr", "no"]) == 2
     assert pdf2md.main([str(pdf), "-o", str(tmp_path / "c"), "--pages", "9"]) == 1
     assert "Error: no page" in capsys.readouterr().err
+
+
+def test_failed_readings_exit_three_unless_pages_are_unread(tmp_path, monkeypatch):
+    assert pdf2md.Report(tmp_path).code == 0
+    assert pdf2md.Report(tmp_path, failed=[1]).code == 3
+    # A scan the model failed to read is also unread: the missing page is the graver news.
+    assert pdf2md.Report(tmp_path, unread=[1], failed=[1]).code == 2
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    monkeypatch.setattr(pdf2md, "convert", lambda *args, **kwargs: pdf2md.Report(tmp_path, failed=[2]))
+    assert pdf2md.main([str(pdf), "-o", str(tmp_path / "a"), "--ocr", "no"]) == 3
 
 
 def test_french_options_of_earlier_versions_are_still_accepted(tmp_path, capsys):
@@ -1034,6 +1061,16 @@ def test_command_line_keeps_readings_unless_told_not_to(tmp_path, monkeypatch):
     assert len(calls) == 1
     assert pdf2md.main([str(pdf), "-o", str(tmp_path / "c"), "--no-cache"]) == 0
     assert len(calls) == 2
+
+
+def test_the_cache_keeps_no_password_of_the_address(tmp_path):
+    assert pdf2md.without_credentials("https://user:secret@host:8080/v1") == "https://host:8080/v1"
+    assert pdf2md.without_credentials("http://localhost:11434") == "http://localhost:11434"
+    assert pdf2md.without_credentials("openrouter") == "openrouter"
+    cached = pdf2md.Cached(lambda model, png: ("Lu.", False), tmp_path, "https://user:secret@host/v1")
+    cached("m", b"png")
+    [saved] = tmp_path.glob("*/*.json")
+    assert "secret" not in saved.read_text(encoding="utf-8")
 
 
 FORMULA_PAGE = "\n".join([

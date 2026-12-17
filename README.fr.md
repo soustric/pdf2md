@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="Licence MIT" src="https://img.shields.io/badge/licence-MIT-blue"></a>
-  <img alt="Essayé sous Linux avec Python 3.12" src="https://img.shields.io/badge/essay%C3%A9%20sous-Linux%20%C2%B7%20Python%203.12-informational">
+  <img alt="Essayé sous Linux avec Python 3.14" src="https://img.shields.io/badge/essay%C3%A9%20sous-Linux%20%C2%B7%20Python%203.14-informational">
   <img alt="Un seul fichier" src="https://img.shields.io/badge/un%20seul%20fichier-pdf2md.py-success">
 </p>
 
@@ -91,7 +91,9 @@ pdf2md.py guide.pdf --api openrouter --formula-model thinkingmachines/inkling-2-
 | `--review DIR` | y écrire `report.json` et `review.html` |
 | `--cache DIR`, `--no-cache` | où garder les lectures des modèles, ou ne pas les garder |
 
-Codes de retour : `0` converti, `1` erreur, `2` converti avec des pages non lues, `130` interrompu.
+Codes de retour : `0` converti, `1` erreur, `2` converti avec des pages non lues, `3` converti
+mais des lectures par un modèle ont échoué (ces pages gardent le texte du PDF, `report.json` dit
+lesquelles), `130` interrompu.
 
 </details>
 
@@ -159,6 +161,7 @@ essayés en local, à raison de quelques secondes par formule.
 </picture>
 
 Toutes les mesures, locales ou distantes, figurent dans [`bench/results.md`](bench/results.md).
+Elles ont été prises avec pdf2md 0.9.6 à 0.9.9 ; la lecture des formules a changé depuis.
 
 ### Services distants
 

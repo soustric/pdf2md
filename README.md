@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <img alt="Tested on Linux with Python 3.12" src="https://img.shields.io/badge/tested-Linux%20%C2%B7%20Python%203.12-informational">
+  <img alt="Tested on Linux with Python 3.14" src="https://img.shields.io/badge/tested-Linux%20%C2%B7%20Python%203.14-informational">
   <img alt="A single file" src="https://img.shields.io/badge/a%20single%20file-pdf2md.py-success">
 </p>
 
@@ -91,7 +91,8 @@ pdf2md.py guide.pdf --api openrouter --formula-model thinkingmachines/inkling-2-
 | `--review DIR` | write `report.json` and `review.html` there |
 | `--cache DIR`, `--no-cache` | where model readings are kept, or not at all |
 
-Exit code: `0` converted, `1` error, `2` converted with unread pages, `130` interrupted.
+Exit code: `0` converted, `1` error, `2` converted with unread pages, `3` converted but readings
+by a model failed (those pages keep the PDF text, `report.json` says which), `130` interrupted.
 
 </details>
 
@@ -155,7 +156,8 @@ seconds each.
        alt="Bar chart of formulas read exactly out of 29 by local models; the numbers are in bench/results.md.">
 </picture>
 
-Every measurement, local or remote, is in [`bench/results.md`](bench/results.md).
+Every measurement, local or remote, is in [`bench/results.md`](bench/results.md). They were
+made with pdf2md 0.9.6 to 0.9.9; formula reading has changed since.
 
 ### Remote services
 

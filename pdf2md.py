@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["pymupdf4llm>=2.1,<3"]
+# dependencies = ["pymupdf4llm>=2.1,<3", "pymupdf>=2.1,<3"]
 # ///
 """pdf2md — converts a PDF into a folder of Markdown notes.
 
@@ -44,7 +44,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.22"
+__version__ = "0.9.23"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -204,6 +204,11 @@ class Report:
     failed: list = dataclasses.field(default_factory=list)  # pages whose reading by a model failed
     notes: list = dataclasses.field(default_factory=list)  # (page, message)
 
+    @property
+    def code(self):
+        """2: pages left unread; 3: readings by a model failed, those pages keep the PDF text."""
+        return 2 if self.unread else 3 if self.failed else 0
+
     def lines(self):
         out = [f"{self.pages} pages, {self.files} files, {self.images} images"]
         if self.bookmarks:
@@ -217,7 +222,7 @@ class Report:
         else:
             out.append("Structure: the PDF has no bookmarks, headings are those the layout suggests")
         if self.failed:
-            # Up front: with a model down, every page keeps the PDF text and the conversion still exits 0.
+            # Up front: with a model down, every page keeps the PDF text; the conversion exits 3.
             out.append(f"Readings by a model that failed: p. {spans(self.failed)}. The notes say why; "
                        "the same command reads them again, the others come from the cache")
         if self.by_model:
@@ -252,10 +257,13 @@ def similarity(a, b):
     return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
 
 
-def safe_name(text, limit=120):
+def safe_name(text, limit=120, max_bytes=200):
     """File name valid on Windows as on Linux, and in an Obsidian link."""
     text = re.sub(r'[\\/:*?"<>|#^\[\]\x00-\x1f]', " ", text)
     text = " ".join(text.split())[:limit]
+    # Linux limits a name to 255 bytes, not characters: 120 accented or CJK characters go
+    # past it once the number, " (section)" and ".md" are added. A character cut in two is dropped.
+    text = text.encode()[:max_bytes].decode(errors="ignore")
     return text.strip(" .") or "Untitled"
 
 
@@ -1163,6 +1171,14 @@ def cache_folder(environ=None):
     return pathlib.Path(base) / "pdf2md" if base else pathlib.Path.home() / ".cache" / "pdf2md"
 
 
+def without_credentials(address):
+    """"https://user:pass@host/v1" becomes "https://host/v1"; a service name is left as is."""
+    parts = urllib.parse.urlsplit(address)
+    if not parts.netloc or "@" not in parts.netloc:
+        return address
+    return urllib.parse.urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2]))
+
+
 class Cached:
     """Keeps on disk each successful reading by a model.
 
@@ -1173,7 +1189,8 @@ class Cached:
     """
 
     def __init__(self, ocr, folder, origin):
-        self.ocr, self.folder, self.origin = ocr, pathlib.Path(folder), origin
+        # Written in every reading kept: a password in the address must not end up there.
+        self.ocr, self.folder, self.origin = ocr, pathlib.Path(folder), without_credentials(origin)
         self.hits = 0
 
     def path(self, model, png, formula=False):
@@ -2315,7 +2332,7 @@ def write_review(doc, pdf, pages, sections, report, files, folder):
     data = {
         "pdf2md": __version__, "pdf": str(pdf), "output": str(report.out),
         "date": datetime.datetime.now().isoformat(timespec="seconds"),
-        "code": 2 if report.unread else 0, "pages": report.pages, "files": files, "images": report.images,
+        "code": report.code, "pages": report.pages, "files": files, "images": report.images,
         "bookmarks": report.bookmarks, "pdf_bookmarks": report.toc,
         "misplaced_bookmarks": [{"title": title, "page": number} for title, number in report.misplaced],
         "unread_pages": report.unread, "failed_readings": report.failed, "flagged_pages": [page.number for page in flagged],
@@ -2536,7 +2553,7 @@ def reader(args, environ=None):
 
 
 class Parser(argparse.ArgumentParser):
-    """An argparse that exits with 1: code 2 is reserved for unread pages."""
+    """An argparse that exits with 1: codes 2 and 3 are reserved for a conversion done with gaps."""
 
     def error(self, message):
         self.print_usage(sys.stderr)
@@ -2658,7 +2675,7 @@ def main(argv=None):
         print(f"Review of the flagged pages: {args.review / 'review.html'}; report: {args.review / 'report.json'}")
     for line in report.lines():
         print(line)
-    return 2 if report.unread else 0
+    return report.code
 
 
 if __name__ == "__main__":

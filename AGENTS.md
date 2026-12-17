@@ -38,8 +38,8 @@
   not create one.
 - **The PDF text wins over a model's**: a reading that loses words is rejected, and
   everything a model has read is flagged in the report.
-- No dependency beyond `pymupdf4llm`: calls to Ollama or to a remote service go through
-  `urllib`.
+- No dependency beyond `pymupdf4llm` and the PyMuPDF it brings (declared too, since the code
+  imports it): calls to Ollama or to a remote service go through `urllib`.
 - **An API key is read only from the environment**: never from an argument, a file in
   the repository, a message or the report.
 
