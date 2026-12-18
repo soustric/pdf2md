@@ -1960,3 +1960,143 @@ def test_code_blocks_that_only_blank_lines_separate_are_joined():
     assert pdf2md.join_code_blocks("```\na\n```\n\n```c\nb\n```") == "```\na\n```\n\n```c\nb\n```"
     assert pdf2md.join_code_blocks("```\na\n```\nx\n```\nb\n```") == "```\na\n```\nx\n```\nb\n```"
     assert pdf2md.join_code_blocks("```\na\n```\n\n") == "```\na\n```\n\n"
+
+
+# --- margins, equation numbers, report ---------------------------------------------
+
+
+def margin_page(lines):
+    """A page whose lines are set from y = 90 down, 16 points apart; returns the page and each line's box."""
+    doc = pymupdf.open()
+    page = doc.new_page()
+    boxes = []
+    for i, line in enumerate(lines):
+        page.insert_text((72, 90 + 16 * i), line, fontsize=11)
+        boxes.append((60, 78 + 16 * i, 560, 94 + 16 * i))
+    return doc, page, boxes
+
+
+def test_a_caption_the_layout_took_for_a_footer_is_kept():
+    header, number, caption = "Rotating Machinery Vibration", "6", "FIGURE 1.3 Initial growth of instability."
+    section, body = "Self-Excited Vibrations", "Body text that names Self-Excited Vibrations."
+    doc, page, boxes = margin_page([header, number, section, caption])
+    layout = [{"class": "page-header", "bbox": boxes[0]}, {"class": "page-header", "bbox": boxes[1]},
+              {"class": "page-header", "bbox": boxes[2]}, {"class": "text", "bbox": boxes[2]},
+              {"class": "page-footer", "bbox": boxes[3]}]
+    # The running title recurs on other pages; the section's name is in the page's text.
+    repeated = {pdf2md.line_key(header)}
+    assert pdf2md.margin_text(page, layout, repeated, body) == ("", caption)
+    # A running header naming a bookmark's section is let go, even when it does not recur.
+    other = "Example of a 3D Open Enclosure"
+    doc, page, boxes = margin_page([other])
+    layout = [{"class": "page-header", "bbox": boxes[0]}]
+    titles = {pdf2md.line_key("5.9. Example of a 3D Open Enclosure")}
+    assert pdf2md.margin_text(page, layout, set(), "", titles) == ("", "")
+    assert pdf2md.margin_text(page, layout, set(), "") == (other, "")
+
+
+def test_a_lone_equation_number_becomes_the_tag_of_its_formula():
+    text = "Before:\n\n$$a = b \\\\ c = d$$\n\n$$(1. 1 5)$$\n\nAfter, as Equations 1.15 say."
+    assert pdf2md.attach_lone_tags(text) == "Before:\n\n$$a = b \\\\ c = d \\tag{1.15}$$\n\nAfter, as Equations 1.15 say."
+    # A formula that already has its number keeps it; a number in a sentence stays.
+    tagged = "$$x \\tag{2}$$\n\n$$(3)$$"
+    assert pdf2md.attach_lone_tags(tagged) == tagged
+    assert pdf2md.attach_lone_tags("See (1.2).\n\n$$(1.2)$$") == "See (1.2).\n\n$$(1.2)$$"
+
+
+def test_equation_numbers_a_whole_page_reading_lost_come_back():
+    text = "Text.\n\n$$v_1 = a$$\n$$V = b$$\n\nAs in Equations 1.21:\n\n$$M x = 0$$\n\nEnd."
+    restored, lost = pdf2md.restore_tags(text, ["1.20", "1.21"])
+    assert lost == []
+    assert "$$V = b \\tag{1.20}$$" in restored and "$$M x = 0 \\tag{1.21}$$" in restored
+    assert "$$v_1 = a$$" in restored
+    # Kept as read when it holds them, in either form.
+    assert pdf2md.restore_tags("$$a \\tag{1.20}$$ and $$b$$ (1.21)", ["1.20"]) == (
+        "$$a \\tag{1.20}$$ and $$b$$ (1.21)", [])
+    # Three formulas, two numbers: nothing says which goes where, the loss is reported.
+    three = "$$a$$\n\nx\n\n$$b$$\n\ny\n\n$$c$$"
+    assert pdf2md.restore_tags(three, ["1.20", "1.21"]) == (three, ["1.20", "1.21"])
+
+
+def test_pdf_tags_are_the_numbers_printed_in_formula_zones():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "x = y + z          (1.20)", fontsize=11)
+    page.insert_text((72, 200), "As said in (1.21), the text goes on.", fontsize=11)
+    assert pdf2md.pdf_tags(page, [(60, 85, 560, 110)]) == ["1.20"]
+
+
+def test_a_struck_radical_sign_is_a_radical_sign():
+    assert pdf2md.STRUCK_ROOT_RE.sub("√", "ωn = ~~\ufffd~~ k/m and c = 2 ~~√~~ km") == "ωn = √ k/m and c = 2 √ km"
+    assert pdf2md.STRUCK_ROOT_RE.sub("√", "~~withdrawn~~") == "~~withdrawn~~"
+
+
+def test_the_report_names_the_pages_a_whole_reading_may_mend():
+    report = pdf2md.Report(pathlib.Path("x"), reread=[33, 54, 55])
+    assert report.lines()[-1] == ("Pages that lose 3 PDF words of three letters or more, for a model to read "
+                                  "whole: --ocr-pages 33,54-55")
+    assert pdf2md.parse_pages("33,54-55", 100) == [33, 54, 55]
+
+
+def test_a_production_code_is_not_the_title_of_the_entry_note():
+    assert pdf2md.document_title("K10362_C013", "Adams") == "Adams"
+    assert pdf2md.document_title("Microsoft Word - guide.docx", "guide") == "guide"
+    assert pdf2md.document_title("thesis.dvi", "thesis") == "thesis"
+    assert pdf2md.document_title("", "guide") == "guide"
+    assert pdf2md.document_title("Rotating  Machinery Vibration", "x") == "Rotating Machinery Vibration"
+    assert pdf2md.document_title("Introduction", "x") == "Introduction"
+
+
+def test_a_cache_that_cannot_be_written_is_said_once(tmp_path):
+    (tmp_path / "fichier").write_text("pas un dossier")
+    said = []
+    cached = pdf2md.Cached(lambda model, png: ("lu", False), tmp_path / "fichier", "hote", log=said.append)
+    assert cached("m", b"une") == cached("m", b"autre") == ("lu", False)
+    assert len(said) == 1 and "cannot be kept" in said[0] and "--cache" in said[0]
+
+
+def glued_line(page, y, words, gap=1.2, fontsize=10):
+    """Words set side by side without a space character, `gap` points apart, as TeX justifies a tight line."""
+    font, x = pymupdf.Font("helv"), 72
+    for word in words.split():
+        page.insert_text((x, y), word, fontsize=fontsize, fontname="helv")
+        x += font.text_length(word, fontsize) + gap
+
+
+def test_words_a_tight_justification_glued_are_cut_apart():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    glued_line(page, 100, "solvable only as a simultaneous pair.")
+    glued_line(page, 120, "C H A P T E R", gap=1.5)  # letter spacing: no tight gap
+    glued_line(page, 140, "linear damp-")
+    assert pdf2md.glued_words(page) == {"solvableonlyasasimultaneouspair.": "solvable only as a simultaneous pair.",
+                                        "lineardamp-": "linear damp-"}
+    assert [w[4] for w in pdf2md.page_words(page)][0] == "solvable only as a simultaneous pair."
+    glued = pdf2md.glued_words(page)
+    # Through the emphasis the layout adds, and across the hyphen that ends a line.
+    assert pdf2md.respace("is solvableonlyasa _simultaneous_ pair. A lineardamping", glued) == (
+        "is solvable only as a _simultaneous_ pair. A linear damping")
+    assert pdf2md.respace("insolvableonlyasasimultaneouspair.", glued) == "insolvable only as a simultaneous pair."
+
+
+def test_a_glued_paragraph_converts_to_searchable_words(tmp_path):
+    pdf = tmp_path / "tex.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    sentences = ["Coupling means that these two differential equations are not independent,",
+                 "and thus are solvable only as a simultaneous pair. The stiffness and damping",
+                 "coupling of the two motion equations clearly reflects the physical model."] * 3
+    for i, sentence in enumerate(sentences):
+        glued_line(page, 90 + 14 * i, sentence)
+    doc.save(pdf)
+    report = pdf2md.convert(pdf, tmp_path / "out", log=lambda message: None)
+    text = " ".join(text_of(tmp_path / "out").split())
+    assert "solvable only as a simultaneous pair. The stiffness and damping" in text
+    assert not any("missing" in note for _, note in report.notes)
+
+
+def test_a_number_is_cut_from_a_word_but_not_from_a_lone_letter():
+    assert pdf2md.word_boundary("Figure", "2.16is") and pdf2md.word_boundary("2.16", "isone")
+    assert pdf2md.word_boundary("pair.", "The") and pdf2md.word_boundary("(A),", "View")
+    assert not pdf2md.word_boundary("4", "m2R2") and not pdf2md.word_boundary("c", "2")
+    assert not pdf2md.word_boundary("x", "˙x")

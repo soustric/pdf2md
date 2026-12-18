@@ -107,7 +107,12 @@ guide/
 ```
 
 - `<!-- p. 78 -->` marks each page of the PDF, to find the original.
-- Repeated headers and footers are dropped.
+- Words a tight justification glued together ("asimultaneouspair": a PDF made by TeX writes
+  no space character, it only moves the next word along) are cut apart where the PDF leaves
+  a gap between them.
+- Running headers and footers are dropped: a line that recurs from page to page, a page
+  number, the name of the current section. Whatever else the layout takes for a header or a
+  footer, such as a caption at the foot of a page, is kept.
 - Code listings (text in a monospaced font) stay in code blocks, line by line, even where
   the layout took some of their lines for list items.
 - In a table, the words the direct reading runs together ("seeRemark"), cuts at a column
@@ -139,10 +144,13 @@ guide/
   model.
 - **Scanned pages** are read whole by the scan model.
 - A page that has text and is read whole (fallback, `--ocr-pages`) keeps the PDF text if
-  the reading loses more than 10 % of its words, or a single number.
+  the reading loses more than 10 % of its words, or a single number. An equation number the
+  reading lost is put back from the PDF when the page has as many numbers as formulas;
+  otherwise the report names it.
 
 Readings are cached: an interrupted conversion, run again with the same command, resumes
-without calling the model for pages already read.
+without calling the model for pages already read. A cache that cannot be written (a full
+disk) is reported once, and the conversion goes on without it.
 
 ### Which formula model
 
@@ -177,7 +185,8 @@ The model must accept images, and must be named with `--formula-model` or `--sca
 
 The "Conversion" section of the entry note lists the pages to check: those read by a
 model, those where PDF words are missing (with the words), unread pages, and bookmarks not
-found. `--review DIR` adds `review.html`, each flagged page next to its conversion, and
+found. Pages that lose several words (of three letters or more) are given as an
+`--ocr-pages` option, to have a model read them whole in a second run. `--review DIR` adds `review.html`, each flagged page next to its conversion, and
 `report.json` for a program. Keep that folder outside a synced vault.
 
 <p align="center">

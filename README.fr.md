@@ -108,7 +108,12 @@ guide/
 ```
 
 - `<!-- p. 78 -->` repère chaque page du PDF, pour retrouver l'original.
-- Les en-têtes et pieds de page répétés sont retirés.
+- Les mots qu'une justification serrée a collés (« asimultaneouspair » : un PDF produit par
+  TeX n'écrit pas d'espace, il décale seulement le mot suivant) sont séparés là où le PDF
+  laisse un écart entre eux.
+- Les en-têtes et pieds de page courants sont retirés : une ligne qui revient de page en
+  page, un numéro de page, le nom de la section en cours. Tout ce que la mise en page prend
+  d'autre pour un en-tête ou un pied de page, comme une légende en bas de page, est gardé.
 - Les listings de code (le texte en police à chasse fixe) restent dans des blocs de code,
   ligne à ligne, même là où la mise en page a pris certaines de leurs lignes pour des
   éléments de liste.
@@ -143,10 +148,13 @@ guide/
   sans modèle.
 - **Les pages scannées** sont lues entières par le modèle des scans.
 - Une page qui a du texte et qu'un modèle lit en entier (en repli, ou avec `--ocr-pages`)
-  garde le texte du PDF si la lecture en perd plus de 10 % des mots, ou un seul nombre.
+  garde le texte du PDF si la lecture en perd plus de 10 % des mots, ou un seul nombre. Un
+  numéro d'équation que la lecture a perdu est repris du PDF quand la page a autant de
+  numéros que de formules ; sinon, le compte rendu le signale.
 
 Les lectures sont mises en cache : une conversion interrompue, relancée avec la même
-commande, reprend sans rappeler le modèle pour les pages déjà lues.
+commande, reprend sans rappeler le modèle pour les pages déjà lues. Un cache impossible à
+écrire (disque plein) est signalé une fois, et la conversion continue sans lui.
 
 ### Quel modèle pour les formules ?
 
@@ -181,7 +189,10 @@ Le modèle doit accepter les images, et être désigné par `--formula-model` ou
 
 La section « Conversion » de la note d'entrée liste les pages à vérifier : celles lues par
 un modèle, celles où manquent des mots du PDF (avec ces mots), les pages non lues, et les
-signets introuvables. `--review DIR` y ajoute `review.html`, qui montre chaque page signalée
+signets introuvables. Les pages qui perdent plusieurs mots (de trois lettres ou plus) sont
+données sous la forme d'une option `--ocr-pages`, pour les faire lire en entier par un
+modèle à une seconde passe.
+`--review DIR` y ajoute `review.html`, qui montre chaque page signalée
 à côté de sa conversion, et `report.json`, destiné à un programme. Gardez ce dossier hors
 d'un coffre synchronisé.
 

@@ -44,7 +44,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.23"
+__version__ = "0.9.25"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -129,6 +129,9 @@ PICTURE_TEXT_RE = re.compile(r"<!-- Start of picture text -->.*?<!-- End of pict
 HEADING_RE = re.compile(r"^(#{1,6}\s|\*\*.*\*\*\s*$)")
 NOT_A_TITLE_RE = re.compile(r"^\s*(\||!\[|<!--)")
 LEADERS_RE = re.compile(r"\s*(?:\.\s?){5,}")  # leader dots of a table of contents
+# The bar of a radical sign crosses it: the direct reading writes it struck out, "~~√~~", and a
+# math font without a Unicode map gives "�" for the sign itself (Adams, Rotating Machinery Vibration).
+STRUCK_ROOT_RE = re.compile(r"~~\s*[\ufffd√]\s*~~")
 # The comment that flags, beside it, a formula whose reading lacks what the PDF prints.
 REVIEW_COMMENT_RE = re.compile(r"<!-- pdf2md: .*? -->\n\n")
 # A monospaced font its PDF does not flag as such.
@@ -203,6 +206,7 @@ class Report:
     unread: list = dataclasses.field(default_factory=list)
     failed: list = dataclasses.field(default_factory=list)  # pages whose reading by a model failed
     notes: list = dataclasses.field(default_factory=list)  # (page, message)
+    reread: list = dataclasses.field(default_factory=list)  # pages a reading of the whole page may mend
 
     @property
     def code(self):
@@ -234,7 +238,28 @@ class Report:
         if self.unread:
             out.append(f"Unread pages: p. {spans(self.unread)}")
         out += [f"p. {page}: {message}" for page, message in self.notes]
+        if self.reread:
+            out.append(f"Pages that lose {REREAD_WORDS} PDF words of three letters or more, for a model to read whole: "
+                       f"--ocr-pages {spans(self.reread).replace(', ', ',')}")
         return out
+
+
+# Words of three letters or more lost from a page: a line of inline mathematics has often swallowed
+# the words that follow it (Adams, Rotating Machinery Vibration, p. 33 and 54). Shorter ones are mostly
+# a subscript the direct reading set apart from its letter ("F o", "ax ay"): not worth a minute of a
+# model per page, and they made 40 of the first 120 pages of a physics textbook.
+REREAD_WORDS = 3
+
+
+def document_title(title, stem):
+    """The title of the entry note: the PDF's own, unless it is a production code or a file's name.
+
+    Adams, Rotating Machinery Vibration, calls itself "K10362_C013", a production code; others carry "Microsoft Word - guide.docx". The PDF's file name says more.
+    """
+    title = " ".join((title or "").split())
+    code = " " not in title and re.search(r"[\d_]", title)
+    named = re.search(r"\.(?:docx?|dvi|tex|indd|pdf|rtf|odt)$", title, re.I)
+    return stem if not title or code or named or title.startswith("Microsoft Word - ") else title
 
 
 def spans(numbers):
@@ -344,13 +369,107 @@ def wraps(before, after):
             and after[0] < before[0])
 
 
+# Fonts of mathematics: their letters stand apart on purpose ("MP a", "D AB").
+MATH_FONT_RE = re.compile(r"CMMI|CMSY|CMEX|Math|MTMI|MTSY|MTEX|STIX|Symbol|MSAM|MSBM", re.I)
+GLUED_GAP = 0.1  # in em: a gap this wide between two letters of a word is a space the PDF does not write
+TIGHT_GAP = 0.05  # in em: the other gaps of a glued word, letters set side by side
+
+
+def word_boundary(before, after):
+    """Whether a wide gap between `before` and `after` can be a space: "pair.|The", "Figure|2.16".
+
+    A number joins a word of two letters or more, never a lone letter: "4|m2R2" is a product.
+    """
+    if re.search(r"[A-Za-z,.;:)’”]$", before) and re.match(r"[A-Za-z(‘“]", after):
+        return True
+    return bool(re.search(r"[A-Za-z]{2}$", before) and re.match(r"\d", after)
+                or re.search(r"\d$", before) and re.match(r"[A-Za-z]{2}", after))
+
+
+def glued_words(pdf_page):
+    """The page's words that a tight justification glued together, and their spaced form.
+
+    A PDF made by TeX writes no space character between two words: it moves the next one
+    along, and in a tight justified line the move falls under what MuPDF takes for a space.
+    Adams, Rotating Machinery Vibration, gave "asimultaneouspair.Thestiffnessanddamping"
+    (1.5 pt between the words, none within them, in 9.96-point type), which no search finds.
+    A word is cut only between two letters, or a punctuation mark and a letter, in a text
+    font, and only if every other gap within a span is tight, and the tight gaps twice as
+    many as the cuts. Kept on the document: each page is measured once.
+    """
+    cache = pdf_page.parent.__dict__.setdefault("_pdf2md_glued", {})
+    if pdf_page.number in cache:
+        return cache[pdf_page.number]
+    found = {}
+    for block in pdf_page.get_text("rawdict")["blocks"]:
+        for line in block.get("lines", []):
+            chars = [(char, span) for span in line["spans"] for char in span["chars"]]
+            token = []
+            for item in chars + [None]:
+                if item is not None and not item[0]["c"].isspace():
+                    token.append(item)
+                    continue
+                gaps = [(right[0]["bbox"][0] - left[0]["bbox"][2]) / max(left[1]["size"], 1)
+                        for left, right in zip(token, token[1:])]
+                word = "".join(char["c"] for char, _ in token)
+                cuts = {i for i, gap in enumerate(gaps)
+                        if gap >= GLUED_GAP
+                        and not MATH_FONT_RE.search(token[i][1]["font"] + token[i + 1][1]["font"])
+                        and word_boundary(word[:i + 1], word[i + 1:])}
+                # Where the font changes (an italic word, a symbol), the gap is the font's business.
+                loose = [i for i, gap in enumerate(gaps) if i not in cuts and gap > TIGHT_GAP
+                         and token[i][1] is token[i + 1][1]]
+                # A heading set with wide letter spacing ("C H A P T E R") has no tight gap: it stays whole.
+                if cuts and not loose and len(gaps) - len(cuts) >= 2 * len(cuts):
+                    found[word] = "".join(c + (" " if i in cuts else "") for i, c in enumerate(word))
+                token = []
+    cache[pdf_page.number] = found
+    return found
+
+
+def respace(text, glued):
+    """Puts back in a page's text the spaces `glued_words` found, through the marks the layout added."""
+    for word, spaced in glued.items():
+        pieces = [unicodedata.normalize("NFKC", piece) for piece in spaced.split(" ")]
+        # A word cut by a hyphen at the end of its line goes on in the text: its start is enough.
+        if pieces[-1].endswith("-") and len(pieces[-1]) > 1:
+            pieces[-1] = pieces[-1][:-1]
+        chars, cuts = "".join(pieces), set(itertools.accumulate(len(piece) for piece in pieces[:-1]))
+        # Between two letters, the text may hold what the layout added where the font changes:
+        # emphasis, a space, a superscript's tags.
+        pattern = "".join(re.escape(c) + (r"((?:\s|[_*]|</?su[bp]>)*)" if i < len(chars) - 1 else "")
+                          for i, c in enumerate(chars))
+
+        def spaced_match(match):
+            out = []
+            for i, c in enumerate(chars):
+                out.append(c)
+                if i < len(chars) - 1:
+                    between = match.group(i + 1)
+                    out.append(" " if i + 1 in cuts and not between else between)
+            return "".join(out)
+
+        # Anywhere, even inside a longer word: a line that starts with the end of a hyphenated
+        # word ("ably the tasks…" after "consider-") is joined to that word in the text.
+        text = re.sub(pattern, spaced_match, text)
+    return text
+
+
+def page_words(page):
+    """The page's words as `get_text("words")` gives them, glued words cut apart."""
+    glued = glued_words(page)
+    if not glued:
+        return page.get_text("words")
+    return [(*word[:4], glued.get(word[4], word[4]), *word[5:]) for word in page.get_text("words")]
+
+
 def pdf_words(page, kept):
     """Words the page carries where `kept(x, y)` holds for their middle, as the PDF gives them.
 
     A word hyphenated at the end of a line is joined back, as the direct reading does.
     """
     text, previous, previous_box = "", None, None
-    for x0, y0, x1, y1, word, block, line, _ in page.get_text("words"):
+    for x0, y0, x1, y1, word, block, line, _ in page_words(page):
         if not kept((x0 + x1) / 2, (y0 + y1) / 2):
             continue
         if text.endswith("-") and previous != (block, line) and wraps(previous_box, (x0, y0, x1, y1)):
@@ -819,12 +938,49 @@ def rescue_text(page, pdf_page, boxes, repeated):
     page.notes.append("text taken back as is: the layout had discarded it as a header or footer")
 
 
+def margin_text(pdf_page, boxes, repeated, body, titles=frozenset()):
+    """Text of the page's header and footer boxes that is not a running header or footer.
+
+    The layout takes for a footer whatever ends a page: on 18/12/2026 the captions of two figures
+    set at the foot of their page (Adams, Rotating Machinery Vibration) were dropped, and
+    silently, since the word check skips the same boxes. A box is let go only if each of its
+    lines recurs on at least three pages, is a page number, is already in the page's text `body`,
+    or ends a bookmark's title of `titles` (keys of `line_key`): a running header names the current
+    section, and a section of one or two pages does not make it recur. Returns the text to put
+    above the page's text and the text to put below it.
+    """
+
+    def running(line):
+        key = line_key(line)
+        return (is_page_number(key) or key in repeated or norm(line) in known
+                or len(key) >= 8 and any(title.endswith(key) for title in titles))
+
+    words = page_words(pdf_page)
+    known = norm(body)
+    above, below = [], []
+    for box in boxes:
+        if box["class"] not in {"page-header", "page-footer"}:
+            continue
+        a, b, c, d = box["bbox"]
+        lines = {}
+        for x0, y0, x1, y1, word, block, line, _ in words:
+            if a <= (x0 + x1) / 2 < c and b <= (y0 + y1) / 2 < d:
+                lines.setdefault((block, line), []).append(word)
+        lines = [" ".join(line) for line in lines.values()]
+        # A long running title wraps: its lines are only known together.
+        if running(" ".join(lines)) or all(running(line) for line in lines):
+            continue
+        (above if box["class"] == "page-header" else below).append(repair_math(" ".join(lines)))
+    return "\n\n".join(above), "\n\n".join(below)
+
+
 def read_native(doc, numbers, image_dir, slug, dpi, log):
     """Reads the pages that have text. Returns the pages and the image → original file table."""
     import pymupdf4llm  # late import: it loads the layout model
 
     pages, sources = {}, {}
     repeated = None  # computed at the first page to take back, and for this document only
+    titles = {line_key(entry[1]) for entry in doc.get_toc()}
     for start in range(0, len(numbers), BATCH):
         batch = numbers[start:start + BATCH]
         chunks = pymupdf4llm.to_markdown(
@@ -837,7 +993,8 @@ def read_native(doc, numbers, image_dir, slug, dpi, log):
         for number, chunk in zip(batch, chunks):
             text, boxes = fence_code(doc[number - 1], chunk)
             text, tables = separate_tables(doc[number - 1], {**chunk, "text": text, "page_boxes": boxes})
-            text = join_code_blocks(LEADERS_RE.sub(" … ", repair_math(text)))
+            text = join_code_blocks(LEADERS_RE.sub(" … ", STRUCK_ROOT_RE.sub("√", repair_math(text))))
+            text = respace(text, glued_words(doc[number - 1]))
             page = Page(number, relink_images(text, slug, sources))
             page.expected = source_words(doc[number - 1], chunk["page_boxes"])
             page.formula_boxes = {box["index"]: formula_zone(box, chunk["page_boxes"], doc[number - 1].rect)
@@ -861,10 +1018,16 @@ def read_native(doc, numbers, image_dir, slug, dpi, log):
                 if repair_math(raw) != raw or GREEK_RE.search(raw):
                     page.table_boxes[key] = (zone, LEADERS_RE.sub(" … ", repair_math(raw)).strip(),
                                              box_words(doc[number - 1], bbox))
+            margins = any(box["class"] in {"page-header", "page-footer"} for box in chunk["page_boxes"])
+            if repeated is None and (margins or not all_words(page.text)):
+                repeated = repeated_lines(doc)
             if not all_words(page.text):
-                if repeated is None:
-                    repeated = repeated_lines(doc)
                 rescue_text(page, doc[number - 1], chunk["page_boxes"], repeated)
+            elif margins:
+                above, below = margin_text(doc[number - 1], chunk["page_boxes"], repeated, page.text, titles)
+                if above or below:
+                    page.text = "\n\n".join(part for part in (above, page.text.strip(), below) if part)
+                    page.expected += collections.Counter(all_words(f"{above} {below}"))
             pages[number] = page
         log(f"  direct reading: {min(start + BATCH, len(numbers))}/{len(numbers)} pages")
     return pages, sources
@@ -1188,10 +1351,11 @@ class Cached:
     page, the model, its address and its prompt: changing any of them rereads the page.
     """
 
-    def __init__(self, ocr, folder, origin):
+    def __init__(self, ocr, folder, origin, log=None):
         # Written in every reading kept: a password in the address must not end up there.
         self.ocr, self.folder, self.origin = ocr, pathlib.Path(folder), without_credentials(origin)
         self.hits = 0
+        self.log, self.unwritable = log, False
 
     def path(self, model, png, formula=False):
         digest = hashlib.sha256()
@@ -1215,14 +1379,24 @@ class Cached:
         text, truncated = self.ocr(model, png, formula) if formula else self.ocr(model, png)
         record = {"text": text, "truncated": truncated, "model": model, "origin": self.origin,
                   "version": __version__, "date": datetime.datetime.now().isoformat(timespec="seconds")}
+        partial = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             # Written aside then renamed: a stop in mid-write does not leave a truncated reading.
-            partial = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
             partial.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
             partial.replace(path)
-        except OSError:
-            pass  # without a cache, the conversion still goes to the end
+        except OSError as error:
+            # Without a cache the conversion still goes to the end, but it must say so: on
+            # 18/12/2026 the cache's disk was full, and a stopped conversion would have read
+            # every page again where its user counted on resuming.
+            try:
+                partial.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if not self.unwritable and self.log:
+                self.log(f"  warning: readings cannot be kept in {self.folder} ({error.strerror or error}); "
+                         "an interrupted conversion will read them again (--cache DIR to keep them elsewhere)")
+            self.unwritable = True
         return text, truncated
 
 
@@ -1406,6 +1580,70 @@ DIFFERENTIAL_RE = re.compile(r"(?<![\\A-Za-z])d\s*(?=\\vec(?![A-Za-z]))")
 # Several models write the equation number beside the block, "$$...$$ (2.25)" or "(2.25) $$...$$".
 NUMBERED_RE = re.compile(r"\s*(?:\((?P<before>\d+(?:\.\d+)*[a-z]?)\)\s*)?\$\$(?P<latex>.+?)\$\$"
                          r"\s*(?:\((?P<after>\d+(?:\.\d+)*[a-z]?)\))?\s*", re.S)
+
+
+# A formula line followed by an equation number read apart, as its own formula: "$$(1. 1 5)$$".
+LONE_TAG_RE = re.compile(r"(?m)^(\$\$(?:(?!\$\$|\n[ \t]*\n).)+?)\$\$[ \t]*\n\s*^\$\$\s*\(\s*(\d[\d \t.]*?[a-z]?)\s*\)\s*\$\$[ \t]*$", re.S)
+TAG_WORD_RE = re.compile(r"\((\d+(?:\.\d+)*[a-z]?)\)")
+DISPLAY_RE = re.compile(r"\$\$.+?\$\$", re.S)
+
+
+def attach_lone_tags(text):
+    """An equation number the layout boxed apart becomes the tag of the formula above it."""
+
+    def attach(match):
+        if "\\tag" in match.group(1):
+            return match.group(0)
+        return f"{match.group(1)} \\tag{{{re.sub(r'\s+', '', match.group(2))}}}$$"
+
+    return LONE_TAG_RE.sub(attach, text)
+
+
+def pdf_tags(pdf_page, zones):
+    """The equation numbers the PDF prints in the formulas' zones, top to bottom: "1.20"."""
+    tags = []
+    for x0, y0, x1, y1, word, *_ in sorted(pdf_page.get_text("words"), key=lambda w: (w[1], w[0])):
+        match = TAG_WORD_RE.fullmatch(word)
+        if match and any(a <= (x0 + x1) / 2 < c and b <= (y0 + y1) / 2 < d for a, b, c, d in zones):
+            tags.append(match.group(1))
+    return tags
+
+
+def restore_tags(text, tags):
+    """Puts back the equation numbers a reading of the whole page lost.
+
+    On 18/12/2026 glm-ocr read a page of Adams without its "(1.20)" and "(1.21)", which the
+    text goes on to cite; the word check could not see it, as it leaves formulas out. The
+    displayed formulas are grouped as the model wrote them, one group per run of "$$" blocks
+    with nothing between them. A number is put back only when the groups are as many as the
+    numbers the PDF prints: otherwise nothing says which formula it belongs to. Returns the
+    text and the numbers still lost.
+    """
+
+    def holds(part, tag):
+        number = r"\s*\.\s*".join(map(re.escape, tag.split(".")))
+        return re.search(r"(?:\\tag\s*\{|\()\s*" + number + r"\s*[)}]", part) is not None
+
+    displays = " ".join(match.group() for match in DISPLAY_RE.finditer(text))
+    lost = [tag for tag in tags if not holds(displays, tag)]
+    if not lost:
+        return text, []
+    groups, end = [], None
+    for match in DISPLAY_RE.finditer(text):
+        if end is not None and not text[end:match.start()].strip():
+            groups[-1].append(match)
+        else:
+            groups.append([match])
+        end = match.end()
+    if len(groups) != len(tags):
+        return text, lost
+    for group, tag in reversed(list(zip(groups, tags))):
+        if tag not in lost or any("\\tag" in match.group() for match in group):
+            continue
+        last = group[-1]
+        text = f"{text[:last.end() - 2]} \\tag{{{tag}}}$${text[last.end():]}"
+        lost.remove(tag)
+    return text, lost
 
 
 def displayed(latex):
@@ -2122,7 +2360,7 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
         if zoned is not None:
             # The text stays the PDF's: only the formulas come from the model, nothing to compare.
             if page.formula_boxes:
-                page.text, page.reader, page.reason = zoned, model, "formulas, read one by one"
+                page.text, page.reader, page.reason = attach_lone_tags(zoned), model, "formulas, read one by one"
             elif replaced:
                 page.text, page.reader, page.reason = zoned, model, "tables with formulas, read one by one"
             continue  # otherwise the page stays as read in the PDF, and its notes say why
@@ -2136,6 +2374,10 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
         if kind:
             page.notes.append(f"reading by {model} rejected, {reason}: PDF text kept")
             continue
+        text, lost = restore_tags(attach_lone_tags(text), pdf_tags(pdf_page, page.formula_boxes.values()))
+        if lost:
+            page.notes.append(f"equation number(s) the reading by {model} lost: "
+                              + ", ".join(f"({tag})" for tag in lost))
         page.text, orphans = anchor_images(text, page.text, page.formula_boxes)
         page.reader = model
         if orphans:
@@ -2336,6 +2578,7 @@ def write_review(doc, pdf, pages, sections, report, files, folder):
         "bookmarks": report.bookmarks, "pdf_bookmarks": report.toc,
         "misplaced_bookmarks": [{"title": title, "page": number} for title, number in report.misplaced],
         "unread_pages": report.unread, "failed_readings": report.failed, "flagged_pages": [page.number for page in flagged],
+        "to_read_whole": report.reread,
         "details": [{"page": page.number, "reader": page.reader, "reason": page.reason, "notes": page.notes,
                      "missing_words": page.missing, "files": by_page[page.number]} for page in pages],
     }
@@ -2449,6 +2692,10 @@ def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, l
             if missing:
                 page.notes.append(f"{len(missing)} PDF word(s) missing from the converted text: "
                                   + " ".join(missing[:12]) + (" …" if len(missing) > 12 else ""))
+            # A page already read whole by a model would only be read the same way again.
+            words = [word for word in missing if len(re.sub(r"[\W\d_]", "", word)) >= 3]
+            if len(words) >= REREAD_WORDS and (page.reader == "pdf" or page.reason.endswith("read one by one")):
+                report.reread.append(page.number)
 
         on_page = collections.defaultdict(list)
         for index, (_, title, number, *_) in enumerate(toc):
@@ -2490,7 +2737,7 @@ def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, l
             if section.filename.casefold() == index_name.casefold():
                 section.filename = f"{order:0{width}d} - {safe_name(name)} (section).md"
 
-        title = " ".join((doc.metadata.get("title") or "").split()) or pdf.stem
+        title = document_title(doc.metadata.get("title"), pdf.stem)
         texts = {section.filename: render(section, toc) for section in sections}
         cited = sorted({name for text in texts.values() for name in IMAGE_RE.findall(text) if name in sources})
         report.files, report.images = len(texts) + 1, len(cited)
@@ -2653,7 +2900,8 @@ def main(argv=None):
     if notice:
         print(notice, flush=True)
     if ocr is not None and not args.no_cache:
-        ocr = Cached(ocr, args.cache or cache_folder(), args.api.lower() if args.api else args.ollama)
+        ocr = Cached(ocr, args.cache or cache_folder(), args.api.lower() if args.api else args.ollama,
+                     log=lambda message: print(message, file=sys.stderr, flush=True))
     try:
         report = convert(
             args.pdf, args.output, level=args.level, pages=args.pages, ocr_pages=args.ocr_pages, ocr=ocr,
