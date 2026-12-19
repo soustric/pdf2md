@@ -2217,3 +2217,177 @@ def test_a_running_head_the_reading_leaves_out_does_not_count_as_lost():
     assert pdf2md.running_lines(page, missing) == collections.Counter(pdf2md.all_words("42 ONE DEGREE OF FREEDOM"))
     # A line the reading keeps in part is not a running head it left out.
     assert pdf2md.running_lines(page, ["degree", "freedom"]) == collections.Counter()
+
+
+def test_a_number_written_beside_its_formula_is_not_added_again():
+    text = "$$a = b$$ (1.20)\n\n$$c = d$$ (1.21)"
+    assert pdf2md.restore_tags(text, ["1.20", "1.21"]) == (text, [])
+    # Alone on the next line, it is beside its formula too; the other one is still put back.
+    restored, lost = pdf2md.restore_tags("$$a = b$$\n\n(1.20)\n\nText.\n\n$$c = d$$", ["1.20", "1.21"])
+    assert restored == "$$a = b$$\n\n(1.20)\n\nText.\n\n$$c = d \\tag{1.21}$$" and lost == []
+
+
+def test_a_space_put_back_goes_beside_the_marks_of_the_layout():
+    glued = {"pair.The": "pair. The", "2The": "2 The"}
+    assert pdf2md.respace("pair._The_ next", glued) == "pair. _The_ next"
+    assert pdf2md.respace("_a pair._The next", glued) == "_a pair._ The next"
+    assert pdf2md.respace("pair.**The** next", glued) == "pair. **The** next"
+    assert pdf2md.respace("pair.<sub>The</sub> next", glued) == "pair. <sub>The</sub> next"
+    assert pdf2md.respace("x<sup>2</sup>The next", glued) == "x<sup>2</sup> The next"
+
+
+# --- whole conversions of synthetic pages: the paths between the functions ----------
+
+GREEK_FONT = pymupdf.Font("cjk")  # PyMuPDF's own font with Greek letters
+RUN = ("the rotor of a turbine carries its blades on a disc whose stiffness sets the first critical speed "
+       "of the whole machine and the margin the designer keeps above the running speed").split()
+
+
+def put(page, point, text, size=10, mode=0):
+    if "F0" not in [font[4] for font in page.get_fonts()]:
+        page.insert_font(fontname="F0", fontbuffer=GREEK_FONT.buffer)
+    page.insert_text(point, text, fontsize=size, fontname="F0", render_mode=mode)
+
+
+def raised_run(page, top, mode=0):
+    """A paragraph whose words go up three at a time, with no space character between them.
+
+    The direct reading glues each raised run into one superscript, "<sup>thewholemachine</sup>",
+    as it does with the OCR layer of Den Hartog, Mechanical Vibrations.
+    """
+    x, y = 72, top
+    for i, word in enumerate(RUN):
+        raised = i % 6 in (1, 2, 3)
+        size = 8 if raised else 11
+        put(page, (x, y - (3 if raised else 0)), word, size, mode)
+        x += GREEK_FONT.text_length(word, fontsize=size) + 3.5
+        if x > 480:
+            x, y = 72, y + 16
+
+
+def scan_page(doc):
+    page = doc.new_page()
+    page.insert_image(page.rect, pixmap=pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 60, 80), False))
+    raised_run(page, 100, mode=3)  # invisible: an OCR layer
+
+
+def test_a_conversion_reads_a_garbled_ocr_layer_whole(tmp_path):
+    doc = pymupdf.open()
+    scan_page(doc)  # 1: read whole, for its OCR layer
+    scan_page(doc)  # 2: asked for: the request comes first
+    raised_run(doc.new_page(), 100)  # 3: the PDF's own text, garbled: suggested for --ocr-pages
+    scan_page(doc)  # 4: its reading loses words: rejected, and not suggested again
+    pdf = tmp_path / "scan.pdf"
+    doc.save(pdf)
+    answers = iter([" ".join(RUN), " ".join(RUN), " ".join(RUN[:8])])
+    report = pdf2md.convert(pdf, tmp_path / "out", ocr_pages="2", ocr=lambda model, png: (next(answers), False),
+                            log=lambda message: None)
+    assert report.by_model == [(1, "glm-ocr", pdf2md.OCR_LAYER), (2, "glm-ocr", "reading requested")]
+    assert report.reread == [3]
+    assert any(page == 4 and note.startswith("reading by glm-ocr rejected") for page, note in report.notes)
+    assert "the rotor of a turbine carries its blades" in read(tmp_path / "out")["0 - scan.md"]
+
+
+def test_a_conversion_keeps_a_caption_the_layout_took_for_a_footer(tmp_path):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_textbox(pymupdf.Rect(72, 80, 520, 300), " ".join(RUN), fontsize=11)
+    page.insert_image(pymupdf.Rect(150, 580, 450, 775),
+                      pixmap=pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 60, 80), False))
+    # So low on the page, the layout takes the caption for a footer and leaves it out of the text.
+    page.insert_text((150, 800), "Figure 3. Campbell diagram of the disc", fontsize=8)
+    page.insert_text((290, 820), "12", fontsize=9)  # the folio
+    pdf = tmp_path / "disc.pdf"
+    doc.save(pdf)
+    pdf2md.convert(pdf, tmp_path / "out", ocr=None, log=lambda message: None)
+    note = read(tmp_path / "out")["0 - disc.md"]
+    assert "Figure 3. Campbell diagram of the disc" in note
+    assert "\n12\n" not in note
+
+
+def test_a_conversion_sends_a_table_to_a_model_only_for_its_formulas(tmp_path):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    put(page, (72, 80), "Table 1. Properties of the alloy", 11)
+    for r, row in enumerate([["Property", "Value"], ["Ftu, ksi", "39"], ["ω, lb/in.3", "0.0639"]]):
+        for c, cell in enumerate(row):
+            put(page, (76 + 150 * c, 103 + 18 * r), cell)
+    for r in range(4):
+        page.draw_line((72, 90 + 18 * r), (372, 90 + 18 * r))
+    for x in (72, 222, 372):
+        page.draw_line((x, 90), (x, 144))
+    put(page, (72, 260), "Table 2. Law of the material", 11)
+    for r, row in enumerate([["Name", "Law"], ["elastic", "σ = E ε"], ["plastic", "σ = K εⁿ"]]):
+        for c, cell in enumerate(row):
+            put(page, (76 + 150 * c, 283 + 18 * r), cell)
+    for r in range(4):
+        page.draw_line((72, 270 + 18 * r), (372, 270 + 18 * r))
+    for x in (72, 222, 372):
+        page.draw_line((x, 270), (x, 324))
+    raised_run(page, 400)  # words the direct reading loses
+    pdf = tmp_path / "alloy.pdf"
+    doc.save(pdf)
+    tables = []
+
+    def ocr(model, png, kind=False):
+        tables.append(kind)
+        return "", False
+
+    pdf2md.convert(pdf, tmp_path / "out", ocr=ocr, log=lambda message: None)
+    # "ω" names a density: one table only, the law's, goes to the model.
+    assert tables == [pdf2md.TABLE]
+
+    def unreachable(model, png, kind=False):
+        raise OSError("server unreachable")
+
+    report = pdf2md.convert(pdf, tmp_path / "out2", ocr=unreachable, log=lambda message: None)
+    # The model did not answer: the report says so, and does not suggest reading the page again.
+    assert report.failed == [1] and report.reread == []
+
+
+def formula_pdf(path):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_textbox(pymupdf.Rect(72, 80, 520, 160), "The stress follows the strain through the modulus "
+                        "of the material, as long as the load stays below the yield point.", fontsize=11)
+    for y, formula, number in ((200, "σ = E ε", "(1.20)"), (260, "τ = G γ", "(1.21)")):
+        put(page, (250, y), formula, 13)
+        page.insert_text((480, y), number, fontsize=11)
+    page.insert_textbox(pymupdf.Rect(72, 300, 520, 400), "Both laws hold for small strains only.", fontsize=11)
+    doc.save(path)
+
+
+def test_a_conversion_reports_the_equation_numbers_a_whole_reading_lost(tmp_path):
+    pdf = tmp_path / "laws.pdf"
+    formula_pdf(pdf)
+    prose = ("The stress follows the strain through the modulus of the material, as long as the load stays "
+             "below the yield point.")
+    end = "Both laws hold for small strains only."
+    for formulas, numbered, lost in (
+            ("$$\\sigma = E \\varepsilon$$\n$$\\tau = G \\gamma$$", False, True),  # one group, two numbers
+            ("$$\\sigma = E \\varepsilon$$ (1.20)\n\n$$\\tau = G \\gamma$$ (1.21)", True, False)):
+        reading = f"{prose}\n\n{formulas}\n\n{end}"
+        report = pdf2md.convert(pdf, tmp_path / "out", ocr_pages="1", overwrite=True,
+                                ocr=lambda model, png, kind=False: (reading, False), log=lambda message: None)
+        assert report.by_model == [(1, "glm-ocr", "reading requested")], report.notes
+        notes = [note for _, note in report.notes if note.startswith("equation number(s)")]
+        assert notes == (["equation number(s) the reading by glm-ocr lost: (1.20), (1.21)"] if lost else [])
+        text = read(tmp_path / "out")["0 - laws.md"]
+        assert "\\tag" not in text
+        assert text.count("(1.20)") == (1 if numbered else 0)
+
+
+def test_images_laid_one_over_the_other_cover_the_page_once():
+    rect = pymupdf.Rect
+    assert pdf2md.union_area([rect(0, 0, 10, 10), rect(0, 0, 10, 10)]) == 100
+    assert pdf2md.union_area([rect(0, 0, 10, 10), rect(5, 5, 15, 15)]) == 175
+    assert pdf2md.union_area([rect(0, 0, 10, 10), rect(20, 0, 30, 10), rect()]) == 200
+    # Three copies of a picture over a third of the page do not make a scan of it.
+    doc = pymupdf.open()
+    page = doc.new_page()
+    picture = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 40), False)
+    for _ in range(3):
+        page.insert_image(pymupdf.Rect(0, 0, page.rect.width, page.rect.height / 3), pixmap=picture)
+    assert pdf2md.classify(page) == "scan"  # a figure without text: only a model can read it
+    page.insert_text((72, 700), "A", fontsize=11)
+    assert pdf2md.classify(page) == "text"

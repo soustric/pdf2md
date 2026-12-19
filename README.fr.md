@@ -52,7 +52,8 @@ Avec [uv](https://docs.astral.sh/uv/), rien à installer :
 uv run pdf2md.py guide.pdf
 ```
 
-Sinon : `pip install -r requirements.txt`, puis `python pdf2md.py guide.pdf`.
+Sinon : `pip install -r requirements.txt`, puis `python pdf2md.py guide.pdf`. Python 3.11 ou
+plus récent : pymupdf4llm l'exige.
 
 Les modèles ne servent qu'aux formules et aux pages scannées :
 

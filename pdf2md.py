@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.11"
 # dependencies = ["pymupdf4llm>=2.1,<3", "pymupdf>=2.1,<3"]
 # ///
 """pdf2md — converts a PDF into a folder of Markdown notes.
@@ -44,7 +44,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.28"
+__version__ = "0.9.29"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -406,7 +406,13 @@ def glued_words(pdf_page):
     font, and only if every other gap within a span is tight, and the tight gaps twice as
     many as the cuts. Kept on the document: each page is measured once.
     """
-    cache = pdf_page.parent.__dict__.setdefault("_pdf2md_glued", {})
+    # PyMuPDF's Document takes no weak reference, and passing a cache down to every caller of
+    # `pdf_words` would thread it through eight functions. Should a version refuse attributes,
+    # each page is measured again rather than failing.
+    try:
+        cache = pdf_page.parent.__dict__.setdefault("_pdf2md_glued", {})
+    except (AttributeError, TypeError):
+        cache = {}
     if pdf_page.number in cache:
         return cache[pdf_page.number]
     found = {}
@@ -436,6 +442,26 @@ def glued_words(pdf_page):
     return found
 
 
+def with_space(marks, before):
+    """The marks the layout put where two words were glued, with the space they lack.
+
+    The space goes after what closes ("_pair._ The", "</sup> ") and before what opens
+    ("pair. _The_", " <sub>"). An emphasis mark opens when the line before it holds an even
+    number of the same mark.
+    """
+    if not marks:
+        return " "
+    closing, opening = "", ""
+    line = before[before.rfind("\n") + 1:]
+    for token in re.findall(r"</?su[bp]>|\*+|_+", marks):
+        closes = token.startswith("</") or (token[0] in "*_" and (line + closing).count(token[0]) % 2 == 1)
+        if closes and not opening:
+            closing += token
+        else:
+            opening += token
+    return f"{closing} {opening}"
+
+
 def respace(text, glued):
     """Puts back in a page's text the spaces `glued_words` found, through the marks the layout added."""
     for word, spaced in glued.items():
@@ -455,7 +481,8 @@ def respace(text, glued):
                 out.append(c)
                 if i < len(chars) - 1:
                     between = match.group(i + 1)
-                    out.append(" " if i + 1 in cuts and not between else between)
+                    cut = i + 1 in cuts and not re.search(r"\s", between)
+                    out.append(with_space(between, match.string[:match.start(i + 1)]) if cut else between)
             return "".join(out)
 
         # Anywhere, even inside a longer word: a line that starts with the end of a hyphenated
@@ -1517,15 +1544,15 @@ def clean_model_output(text):
     return INLINE_MATH_RE.sub(lambda match: f"${match.group(1).strip()}$", text)
 
 
-def unfaithful(missing, total, numbers=True):
+def unfaithful(missing, total, check_numbers=True):
     """Why a reading that lacks the PDF words `missing`, out of `total`, cannot replace the PDF's text.
 
     Returns (kind, reason), or ("", "") if it can. A number cannot be lost: a wrong value costs
     only one word in two hundred, ".42788" read as "4.2788", and would pass under the threshold.
-    Against an OCR layer (`numbers` false), a lost number does not count: the layer's numbers
+    Against an OCR layer (`check_numbers` false), a lost number does not count: the layer's numbers
     are its misreadings ("7" for "I") as often as the page's.
     """
-    numbers = [word for word in missing if word.isdigit()] if numbers else []
+    numbers = [word for word in missing if word.isdigit()] if check_numbers else []
     if numbers:
         return "unfaithful", "it lacks " + ("the numbers " if len(numbers) > 1 else "the number ") + " ".join(numbers[:6])
     if total and len(missing) / total > MAX_LOSS:
@@ -1709,6 +1736,9 @@ NUMBERED_RE = re.compile(r"\s*(?:\((?P<before>\d+(?:\.\d+)*[a-z]?)\)\s*)?\$\$(?P
 LONE_TAG_RE = re.compile(r"(?m)^(\$\$(?:(?!\$\$|\n[ \t]*\n).)+?)\$\$[ \t]*\n\s*^\$\$\s*\(\s*(\d[\d \t.]*?[a-z]?)\s*\)\s*\$\$[ \t]*$", re.S)
 TAG_WORD_RE = re.compile(r"\((\d+(?:\.\d+)*[a-z]?)\)")
 DISPLAY_RE = re.compile(r"\$\$.+?\$\$", re.S)
+# An equation number a model writes as text just after its formula: on the same line, or alone on the next.
+TEXT_TAG_RE = re.compile(r"(\$\$(?:(?!\$\$).)+?)\$\$[ \t]*(?:\n[ \t]*){0,2}"
+                         r"\(\s*(\d+(?:\s*\.\s*\d+)*[a-z]?)\s*\)[ \t]*(?=\n|$)", re.S)
 
 
 def attach_lone_tags(text):
@@ -1717,7 +1747,9 @@ def attach_lone_tags(text):
     def attach(match):
         if "\\tag" in match.group(1):
             return match.group(0)
-        return f"{match.group(1)} \\tag{{{re.sub(r'\s+', '', match.group(2))}}}$$"
+        # Out of the f-string: a backslash inside its braces is only allowed from Python 3.12 on.
+        tag = re.sub(r"\s+", "", match.group(2))
+        return f"{match.group(1)} \\tag{{{tag}}}$$"
 
     return LONE_TAG_RE.sub(attach, text)
 
@@ -1747,7 +1779,8 @@ def restore_tags(text, tags):
         number = r"\s*\.\s*".join(map(re.escape, tag.split(".")))
         return re.search(r"(?:\\tag\s*\{|\()\s*" + number + r"\s*[)}]", part) is not None
 
-    displays = " ".join(match.group() for match in DISPLAY_RE.finditer(text))
+    # A number the model wrote beside its formula, "$$a = b$$ (1.20)", is held: adding it would double it.
+    displays = " ".join(match.group() for regex in (DISPLAY_RE, TEXT_TAG_RE) for match in regex.finditer(text))
     lost = [tag for tag in tags if not holds(displays, tag)]
     if not lost:
         return text, []
@@ -2503,7 +2536,7 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
             running = running_lines(pdf_page, list(lacking.elements()))
             missing = long_words((lacking - running).elements())
             total = len(long_words((page.expected - running).elements()))
-        kind, reason = unfaithful(missing, total, numbers=not page.ocr_layer)
+        kind, reason = unfaithful(missing, total, check_numbers=not page.ocr_layer)
         if kind:
             page.notes.append(f"reading by {model} rejected, {reason}: PDF text kept")
             continue
@@ -2794,12 +2827,28 @@ def ocr_layer(pdf_page):
     return bool(chars) and hidden >= OCR_HIDDEN * chars and covered >= SCAN_COVER * abs(pdf_page.rect)
 
 
+def union_area(rects):
+    """The area the rectangles cover together: two images laid one over the other count once."""
+    rects = [rect for rect in rects if not rect.is_empty]
+    xs, area = sorted({x for rect in rects for x in (rect.x0, rect.x1)}), 0.0
+    for left, right in zip(xs, xs[1:]):
+        top = bottom = None
+        for y0, y1 in sorted((rect.y0, rect.y1) for rect in rects if rect.x0 <= left and rect.x1 >= right):
+            if bottom is None or y0 > bottom:
+                area += (bottom - top) * (right - left) if bottom is not None else 0
+                top, bottom = y0, y1
+            else:
+                bottom = max(bottom, y1)
+        area += (bottom - top) * (right - left) if bottom is not None else 0
+    return area
+
+
 def classify(pdf_page):
     """"text", "scan" (a large image, barely any text) or "blank"."""
     if len(pdf_page.get_text().strip()) >= MIN_CHARS:
         return "text"
     area = abs(pdf_page.rect)
-    covered = sum(abs(pymupdf.Rect(info["bbox"]) & pdf_page.rect) for info in pdf_page.get_image_info())
+    covered = union_area([pymupdf.Rect(info["bbox"]) & pdf_page.rect for info in pdf_page.get_image_info()])
     if area and covered / area >= SCAN_COVER:
         return "scan"
     if pdf_page.get_text().strip():
@@ -2874,8 +2923,9 @@ def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, l
                                   + " ".join(missing[:12]) + (" …" if len(missing) > 12 else ""))
             # A page already read whole by a model, or whose whole reading was rejected, would
             # only be read the same way again.
+            # Nor would a page whose model did not answer: the report says so on its own.
             if len(long_words(missing)) >= REREAD_WORDS and page.reason not in ("reading requested", OCR_LAYER) and (
-                    page.reader == "pdf" or page.reason.endswith("read one by one")):
+                    not page.failed and (page.reader == "pdf" or page.reason.endswith("read one by one"))):
                 report.reread.append(page.number)
 
         on_page = collections.defaultdict(list)
