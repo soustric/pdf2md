@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import bisect
 import collections
 import dataclasses
 import datetime
@@ -44,7 +45,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.33"
+__version__ = "0.9.34"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -368,7 +369,14 @@ def all_words(text):
     text = GREEK_RE.sub(lambda match: f" {match.group()} ", text).replace("υ", "v")
     text = BOUNDARY_RE.sub(" ", TAG_RE.sub(" ", text))
     # "ς" is only the final form of "σ".
-    return re.findall(r"[^\W_]+", text.lower().replace("ς", "σ"))
+    words = re.findall(r"[^\W_]+", text.lower().replace("ς", "σ"))
+    # A letter alone with an accent is a variable, "ṫ" (LS-DYNA): LaTeX sets the accent apart,
+    # "\dot{t}". It counts without it, whoever reads it.
+    return [unaccented(word) if len(word) == 1 else word for word in words]
+
+
+def unaccented(word):
+    return "".join(c for c in unicodedata.normalize("NFD", word) if not unicodedata.combining(c))
 
 
 def wraps(before, after):
@@ -382,7 +390,7 @@ def wraps(before, after):
 
 
 # Fonts of mathematics: their letters stand apart on purpose ("MP a", "D AB").
-MATH_FONT_RE = re.compile(r"CMMI|CMSY|CMEX|Math|MTMI|MTSY|MTEX|STIX|Symbol|MSAM|MSBM", re.I)
+MATH_FONT_RE = re.compile(r"CMMI|CMSY|CMEX|Math|MTMI|MTSY|MTEX|MTGU|STIX|Symbol|MSAM|MSBM|Euclid", re.I)
 GLUED_GAP = 0.1  # in em: a gap this wide between two letters of a word is a space the PDF does not write
 TIGHT_GAP = 0.05  # in em: the other gaps of a glued word, letters set side by side
 
@@ -398,8 +406,14 @@ def word_boundary(before, after):
                 or re.search(r"\d$", before) and re.match(r"[A-Za-z]{2}", after))
 
 
-def glued_words(pdf_page):
-    """The page's words that a tight justification glued together, and their spaced form.
+def char_key(char):
+    """Where a character stands, the same in every extraction of the page: its text and origin."""
+    return char["c"], round(char["origin"][0], 2), round(char["origin"][1], 2)
+
+
+def glued_tokens(pdf_page):
+    """The page's words that a tight justification glued together: [(word, cuts, keys)], `cuts`
+    the indices of the characters a space follows, `keys` the `char_key` of each character.
 
     A PDF made by TeX writes no space character between two words: it moves the next one
     along, and in a tight justified line the move falls under what MuPDF takes for a space.
@@ -418,7 +432,7 @@ def glued_words(pdf_page):
         cache = {}
     if pdf_page.number in cache:
         return cache[pdf_page.number]
-    found = {}
+    found = []
     for block in pdf_page.get_text("rawdict")["blocks"]:
         for line in block.get("lines", []):
             chars = [(char, span) for span in line["spans"] for char in span["chars"]]
@@ -439,10 +453,36 @@ def glued_words(pdf_page):
                          and token[i][1] is token[i + 1][1]]
                 # A heading set with wide letter spacing ("C H A P T E R") has no tight gap: it stays whole.
                 if cuts and not loose and len(gaps) - len(cuts) >= 2 * len(cuts):
-                    found[word] = "".join(c + (" " if i in cuts else "") for i, c in enumerate(word))
+                    found.append((word, frozenset(cuts), tuple(char_key(char) for char, _ in token)))
                 token = []
     cache[pdf_page.number] = found
     return found
+
+
+def glued_words(pdf_page, taken=frozenset()):
+    """{word: spaced form} of `glued_tokens`.
+
+    A formula written in LaTeX by `inline_formulas` takes its characters (`taken`, `char_key`)
+    out of such a word: what is left of the word on either side of it is spaced too.
+    "roots(eigenvalues)forω2.Theseeigenvaluesarereal" left "Theseeigenvaluesarereal" when
+    "ω2." became "$\\omega^{2}$." (Adams, p. 49).
+    """
+    found = {}
+    for word, cuts, keys in glued_tokens(pdf_page):
+        found[word] = spaced_piece(word, cuts, 0, len(word))
+    for word, cuts, keys in glued_tokens(pdf_page) if taken else ():
+        start = 0
+        for end in range(len(word) + 1):
+            if end < len(word) and keys[end] not in taken:
+                continue
+            if 0 < end - start < len(word) and any(start <= i < end - 1 for i in cuts):
+                found.setdefault(word[start:end], spaced_piece(word, cuts, start, end))
+            start = end + 1
+    return found
+
+
+def spaced_piece(word, cuts, start, end):
+    return "".join(word[i] + (" " if i in cuts and i < end - 1 else "") for i in range(start, end))
 
 
 def with_space(marks, before):
@@ -638,15 +678,98 @@ def page_words(page):
     return [(*word[:4], glued.get(word[4], word[4]), *word[5:]) for word in page.get_text("words")]
 
 
-def pdf_words(page, kept):
+def marked_words(page, taken=frozenset()):
+    """`page_words`, each script inside a word marked as a reading marks it: "D<sub>AB</sub>", "10<sup>12</sup>".
+
+    The PDF writes an index against its base, "DAB" for D with the index AB, and the readings
+    set it apart: the direct one as a span of its own ("D AB"), LaTeX as "D_{AB}". Counted as
+    the PDF writes them, these words were missing wherever there was one: on OpenStax pp. 53-166
+    (2026-12-19), 24 of the 89 words of three letters or more found missing ("dab", "xtotal"),
+    and 4 of the 12 pages proposed for `--ocr-pages`. A script is set smaller than the character
+    before it and off its baseline, and only one the readings set apart is marked: one a formula
+    took (`taken`, `char_key`), which LaTeX writes apart, "q_{i}" for q with the index i in the
+    italic of the text (Adams), or one `set_apart` finds. A power stays one word in `all_words`
+    ("10<sup>12</sup>" is 1012), as it did. Kept on the document, as `glued_tokens`, when no
+    formula took anything.
+    """
+    try:
+        cache = page.parent.__dict__.setdefault("_pdf2md_marked", {}) if not taken else {}
+    except (AttributeError, TypeError):
+        cache = {}
+    if page.number in cache:
+        return cache[page.number]
+    blocks = page.get_text("rawdict", flags=pymupdf.TEXTFLAGS_WORDS)["blocks"]
+    out = []
+    for word in page_words(page):
+        text, block, line, number = word[4], word[5], word[6], word[7]
+        try:
+            chars = [(char, span) for span in blocks[block]["lines"][line]["spans"] for char in span["chars"]]
+        except (IndexError, KeyError):
+            out.append(word)
+            continue
+        words, current = [], []
+        for char, span in chars + [({"c": " "}, None)]:
+            if char["c"].isspace():
+                if current:
+                    words.append(current)
+                current = []
+            else:
+                current.append((char, span))
+        if number >= len(words) or "".join(char["c"] for char, _ in words[number]) != text:
+            out.append(word)  # cut apart by `glued_words`, or not the same characters: as it is
+            continue
+        marked, state, base, previous, kinds = [], None, words[number][0], None, {}
+        for char, span in words[number]:
+            if id(span) not in kinds:  # a span is all base or all script: decided at its first character
+                y, kind = char["origin"][1], None
+                shift = abs(y - base[0]["origin"][1])
+                if (char is not base[0] and span["size"] < SCRIPT_SIZE * base[1]["size"]
+                        and shift > SCRIPT_SHIFT * base[1]["size"]
+                        and (char_key(char) in taken or set_apart(previous, (char, span)))):
+                    kind = "sup" if y < base[0]["origin"][1] else "sub"
+                kinds[id(span)] = kind
+            kind = kinds[id(span)]
+            previous = (char, span)
+            if kind != state:
+                marked.append((f"</{state}>" if state else "") + (f"<{kind}>" if kind else ""))
+                state = kind
+            if kind is None:
+                base = (char, span)
+            marked.append(char["c"])
+        marked.append(f"</{state}>" if state else "")
+        out.append((*word[:4], "".join(marked), *word[5:]))
+    cache[page.number] = out
+    return out
+
+
+def set_apart(before, after):
+    """Whether the readings write apart two characters of a word, each (char, span), the second
+    starting a span: a formula's LaTeX does, if it is set in a math font; pymupdf4llm does unless
+    the two spans touch and have the same flags (`sanitize_spans` of its `get_text_lines`). The
+    indices of the ANSYS manuals, in the font of the text, stay glued: "cx" for c with the index x."""
+    (char0, span0), (char1, span1) = before, after
+    if MATH_FONT_RE.search(span1["font"]):
+        return True
+    return ((span0["flags"], span0["char_flags"] & ~2) != (span1["flags"], span1["char_flags"] & ~2)
+            or char0["bbox"][2] + 0.1 * span1["size"] < char1["bbox"][0])
+
+
+def pdf_words(page, kept, glued_in=(), taken=frozenset()):
     """Words the page carries where `kept(x, y)` holds for their middle, as the PDF gives them.
 
-    A word hyphenated at the end of a line is joined back, as the direct reading does.
+    A word hyphenated at the end of a line is joined back, as the direct reading does. A script
+    inside a word is set apart (`marked_words`), except in the boxes `glued_in`: the direct
+    reading of a table glues it to its base, as the PDF does ("stressmax", ANSYS Verification
+    Manual). `taken`: see `source_words`.
     """
     text, previous, previous_box = "", None, None
-    for x0, y0, x1, y1, word, block, line, _ in page_words(page):
-        if not kept((x0 + x1) / 2, (y0 + y1) / 2):
+    plain = page_words(page) if glued_in else None
+    for k, (x0, y0, x1, y1, word, block, line, _) in enumerate(marked_words(page, taken)):
+        x, y = (x0 + x1) / 2, (y0 + y1) / 2
+        if not kept(x, y):
             continue
+        if plain and any(a <= x < c and b <= y < d for a, b, c, d in glued_in):
+            word = plain[k][4]
         if text.endswith("-") and previous != (block, line) and wraps(previous_box, (x0, y0, x1, y1)):
             text = text[:-1] + word
         else:
@@ -662,7 +785,7 @@ def box_words(page, bbox):
     hyphenation ("com- plete"): measuring it against itself would refuse a model that reads right.
     """
     a, b, c, d = bbox
-    return pdf_words(page, lambda x, y: a <= x < c and b <= y < d)
+    return pdf_words(page, lambda x, y: a <= x < c and b <= y < d, [(a, b, c, d)])
 
 
 def text_lines(words):
@@ -1156,8 +1279,9 @@ def separate_tables(page, chunk):
     return text, tables
 
 
-def source_words(page, boxes):
-    """Words the page carries outside header, footer and figures.
+def source_words(page, boxes, taken=frozenset()):
+    """Words the page carries outside header, footer and figures, the characters `taken` by
+    the formulas of `inline_formulas` counted as their LaTeX writes them (`marked_words`).
 
     That is what the conversion must give back: the final comparison is measured against
     it, to flag lost or cut content that no consistency check would see.
@@ -1165,7 +1289,9 @@ def source_words(page, boxes):
     # Plain numbers rather than Rect.contains: it was a quarter of pdf2md's own time. Same
     # rule as pymupdf, which treats a rectangle as half-open.
     skipped = [tuple(box["bbox"]) for box in boxes if box["class"] in SKIPPED_BOXES]
-    return pdf_words(page, lambda x, y: not any(a <= x < c and b <= y < d for a, b, c, d in skipped))
+    tables = [tuple(box["bbox"]) for box in boxes if box["class"] == "table"]
+    return pdf_words(page, lambda x, y: not any(a <= x < c and b <= y < d for a, b, c, d in skipped), tables,
+                     taken)
 
 
 def line_key(line):
@@ -1304,16 +1430,1069 @@ def margin_text(pdf_page, boxes, repeated, body, titles=frozenset()):
     return "\n\n".join(above), "\n\n".join(below)
 
 
+# --- inline formulas ---------------------------------------------------------------
+
+# A formula set inside a paragraph has no box of its own: the layout sees text, and pymupdf4llm
+# writes its glyphs as they come, a fraction as two lines ("<u>Δx</u> ~~Δt~~"), an index as a
+# word of its own ("D AB"), a vector's arrow out of its place. The glyphs say what the formula
+# is: a script is smaller and off its line, a fraction has a rule between two rows, a radical a
+# stroke that climbs to its bar, an accent sits above its letter. From that geometry alone,
+# without a model, the formula is written again in LaTeX, and the paragraph rendered again by
+# pymupdf4llm's own functions around it (OpenStax, University Physics: 967 formulas on 114
+# pages, 2026-12-19).
+MATH_ACCENTS = {"→": r"\vec", "⃗": r"\vec", "^": r"\hat", "ˆ": r"\hat", "–": r"\bar", "‾": r"\bar", "¯": r"\bar",
+                "−": r"\bar", "-": r"\bar", "˙": r"\dot", "·": r"\dot", "¨": r"\ddot", "~": r"\tilde",
+                "˜": r"\tilde"}
+# Accents set as combining characters after their letter, at its origin (Word's equations).
+MATH_COMBINING = {"̅": r"\bar", "̄": r"\bar", "̇": r"\dot", "̈": r"\ddot", "̂": r"\hat",
+                  "̃": r"\tilde", "⃗": r"\vec", "̆": r"\breve", "̌": r"\check",
+                  "́": r"\acute", "̀": r"\grave"}
+TEX_GREEK = {"α": "alpha", "β": "beta", "γ": "gamma", "δ": "delta", "ε": "varepsilon", "ϵ": "epsilon",
+             "ζ": "zeta", "η": "eta", "θ": "theta", "ϑ": "vartheta", "ι": "iota", "κ": "kappa",
+             "λ": "lambda", "μ": "mu", "ν": "nu", "ξ": "xi", "π": "pi", "ρ": "rho", "σ": "sigma",
+             "ς": "varsigma", "τ": "tau", "υ": "upsilon", "φ": "varphi", "ϕ": "phi", "χ": "chi", "ψ": "psi",
+             "ω": "omega", "Γ": "Gamma", "Δ": "Delta", "Θ": "Theta", "Λ": "Lambda", "Ξ": "Xi", "Π": "Pi",
+             "Σ": "Sigma", "Υ": "Upsilon", "Φ": "Phi", "Ψ": "Psi", "Ω": "Omega"}
+# Operators and relations: TeX spaces them itself.
+MATH_RELATIONS = {"=": "=", "<": "<", ">": ">", "+": "+", "−": "-", "-": "-", "×": r"\times", "·": r"\cdot",
+                  "⋅": r"\cdot", "→": r"\to", "←": r"\leftarrow", "±": r"\pm", "∓": r"\mp", "≈": r"\approx",
+                  "≠": r"\neq", "≤": r"\le", "≥": r"\ge", "∝": r"\propto", "∈": r"\in", "≡": r"\equiv",
+                  "∼": r"\sim", "⊥": r"\perp", "÷": r"\div", "∘": r"\circ", "∗": "*", "*": "*",
+                  "⊂": r"\subset", "⊃": r"\supset", "⊆": r"\subseteq", "⊇": r"\supseteq", "∪": r"\cup",
+                  "∩": r"\cap", "⊗": r"\otimes", "⊕": r"\oplus", "∧": r"\wedge", "∨": r"\vee",
+                  "⇒": r"\Rightarrow", "⇔": r"\Leftrightarrow", "↔": r"\leftrightarrow", "≪": r"\ll",
+                  "≫": r"\gg", "∖": r"\setminus", "≅": r"\cong", "≃": r"\simeq", "⟂": r"\perp", "∉": r"\notin",
+                  "↦": r"\mapsto"}
+# "∥" is TeX's norm bar far more often than "parallel to": \| reads right in both.
+MATH_SYMBOLS = {"∞": r"\infty", "°": r"^{\circ}", "′": "'", "″": "''", "∑": r"\sum", "∫": r"\int",
+                "∂": r"\partial", "∇": r"\nabla", "∠": r"\angle", "‖": r"\|", "∥": r"\|", "{": r"\{", "}": r"\}",
+                "%": r"\%", "#": r"\#", "&": r"\&", "ℓ": r"\ell", "ħ": r"\hbar", "⟨": r"\langle", "⟩": r"\rangle",
+                "…": r"\ldots", "⋯": r"\cdots", "∣": "|", "|": "|", "/": "/", "∕": "/", "⁄": "/", "(": "(",
+                ")": ")", "[": "[", "]": "]", ",": ",", ";": ";", ":": ":", ".": ".", "!": "!", "'": "'", "?": "?",
+                "∀": r"\forall", "∃": r"\exists", "∅": r"\emptyset", "∏": r"\prod", "∮": r"\oint",
+                "†": r"\dagger", "⋆": r"\star", "∙": r"\bullet", "∴": r"\therefore", "∵": r"\because",
+                "⊤": r"\top", "ℵ": r"\aleph"}
+TEX_OPERATORS = frozenset("lim sin cos tan cot sec csc log ln exp max min det sinh cosh tanh arcsin arccos arctan "
+                          "sup inf".split())
+# Pieces of a delimiter too tall for one glyph: one delimiter stands for a stack of them.
+MATH_PIECES = {"⌠": r"\int", "⌡": r"\int", "⎮": r"\int", "⎛": "(", "⎜": "(", "⎝": "(", "⎡": "[", "⎢": "[",
+               "⎣": "[", "⎧": r"\{", "⎨": r"\{", "⎩": r"\{", "⎞": ")", "⎟": ")", "⎠": ")", "⎤": "]", "⎥": "]",
+               "⎦": "]", "⎫": r"\}", "⎬": r"\}", "⎭": r"\}", "⎪": None}
+BIG_OPERATORS = frozenset("∑∫∏∮⋃⋂")
+# A script is set this much smaller than its base, or less (0.8 in OpenStax, 0.7 in TeX, 0.71 in
+# Word), and off its baseline by this share of an em, or more: OpenStax lowers an index by 0.18 em.
+SCRIPT_SIZE = 0.88
+SCRIPT_SHIFT = 0.1
+# What may stand between the parts of a formula: digits, brackets, operators.
+MATH_NEUTRAL = frozenset("0123456789.,;:()[]{}|'/") | frozenset(MATH_RELATIONS)
+# Letters a math font lost the plane of: "푭" for "𝑭" (LS-DYNA manuals); see repair_math.
+CUT_PLANE = range(0xD400, 0xD800)
+MATH_STYLES = (("DOUBLE-STRUCK", r"\mathbb"), ("FRAKTUR", r"\mathfrak"), ("BLACK-LETTER", r"\mathfrak"),
+               ("SCRIPT", r"\mathcal"), ("BOLD", "bold"))
+# The classes of box whose text runs as a paragraph: rendered again with their formulas.
+INLINE_CLASSES = ("text", "caption", "footnote", "list-item")
+
+
+class Glyph:
+    """A character of the page, as `extractRAWDICT` gives it, with what the formulas need of its span."""
+    __slots__ = ("c", "x0", "y0", "x1", "y1", "oy", "size", "bold", "italic", "math", "key", "pieces", "after")
+
+    def __init__(self, char, span, key, after=""):
+        self.c = char["c"]
+        self.x0, self.y0, self.x1, self.y1 = char["bbox"]
+        self.oy = char["origin"][1]
+        self.size = span["size"]
+        self.bold = bool(span["flags"] & pymupdf.TEXT_FONT_BOLD) or "Bold" in span["font"]
+        self.italic = (bool(span["flags"] & pymupdf.TEXT_FONT_ITALIC) or "Italic" in span["font"]
+                       or "Oblique" in span["font"])
+        self.math = bool(MATH_FONT_RE.search(span["font"]))
+        self.key = key  # (block, line, span, char): where to take it out of the page
+        self.pieces = ()  # the other pieces of a tall delimiter
+        self.after = after  # the next character of its span
+
+    @property
+    def xc(self):
+        return (self.x0 + self.x1) / 2
+
+    def letter(self):
+        return self.c.isascii() and self.c.isalpha()
+
+
+class Atom:
+    """A glyph with what hangs on it (accent, scripts), a fraction, a radical, or a space."""
+
+    def __init__(self, kind, glyph=None, x0=0.0, x1=0.0):
+        self.kind = kind  # "glyph", "frac", "sqrt", "space"
+        self.base = glyph
+        self.x0 = glyph.x0 if glyph else x0
+        self.x1 = glyph.x1 if glyph else x1
+        self.accent = self.accent_glyph = None
+        self.sub, self.sup, self.num, self.den = [], [], [], []
+        self.size = glyph.size if glyph else 10.0
+        self.rule_y = None
+        self.spaces = []  # the spaces inside a radicand, on the row: they go with the radical
+
+    def glyphs(self):
+        out = [g for g in (self.base, self.accent_glyph) if g is not None]
+        if self.base is not None:
+            out += list(self.base.pieces)
+        for part in (self.sub, self.sup, self.num, self.den):
+            for atom in part:
+                out += atom.glyphs()
+        return out
+
+    def plain(self):
+        """The glyph's character when nothing hangs on it, else None."""
+        if self.kind == "glyph" and not (self.sub or self.sup or self.accent):
+            return self.base.c
+        return None
+
+
+def math_strokes(pdf_page):
+    """The page's thin horizontal strokes (y, x0, x1), and the tops of its steep strokes
+    (x, y, length): a fraction's rule, a radical's bar and the stroke that climbs to it."""
+    rules, steep = [], []
+    for drawing in pdf_page.get_drawings():
+        for item in drawing["items"]:
+            if item[0] == "l":
+                p, q = item[1], item[2]
+                if abs(p.y - q.y) < 0.3 and abs(p.x - q.x) > 2:
+                    rules.append(((p.y + q.y) / 2, min(p.x, q.x), max(p.x, q.x)))
+                # The long stroke of a short radical: 8.4 high for 2.2 wide (OpenStax p. 111).
+                elif abs(q.y - p.y) > max(2.5 * abs(q.x - p.x), 4):
+                    top, bottom = (p, q) if p.y < q.y else (q, p)
+                    if bottom.x < top.x:  # a radical's long stroke climbs to the right
+                        steep.append((top.x, top.y, bottom.y - top.y))
+            elif item[0] == "re":
+                rect = item[1]
+                if rect.height <= 1.2 and rect.width > 2:
+                    rules.append(((rect.y0 + rect.y1) / 2, rect.x0, rect.x1))
+    return rules, steep
+
+
+def box_glyphs(blocks, rect):
+    """The glyphs and the spaces of the raw blocks that the renderer puts in `rect`; horizontal text only.
+
+    `get_raw_lines` takes a span whose box, as high as its line, lies mostly in the layout box: a
+    glyph's own middle would leave out the index under the last line's letters, which the renderer
+    still writes with the box, as text then (Adams, p. 33).
+    """
+    from pymupdf4llm.helpers.utils import almost_in_bbox
+
+    glyphs, spaces = [], []
+    for b, block in enumerate(blocks):
+        for l, line in enumerate(block["lines"]):
+            if abs(line["dir"][0] - 1) > 1e-3:
+                continue
+            for s, span in enumerate(line["spans"]):
+                box = (span["bbox"][0], line["bbox"][1], span["bbox"][2], line["bbox"][3])
+                if not almost_in_bbox(box, rect, portion=0.51):
+                    continue
+                chars = span["chars"]
+                for i, char in enumerate(chars):
+                    glyph = Glyph(char, span, (b, l, s, i), chars[i + 1]["c"] if i + 1 < len(chars) else "")
+                    (glyphs if char["c"].strip() else spaces).append(glyph)
+    return glyphs, spaces
+
+
+def stack_pieces(glyphs):
+    """The glyphs, each stack of a tall delimiter's pieces as one glyph that holds the others."""
+    stacks = []
+    for g in sorted((g for g in glyphs if g.c in MATH_PIECES), key=lambda g: g.oy):
+        for stack in stacks:
+            lead = stack[0]
+            kinds = {MATH_PIECES[x.c] for x in stack} | {MATH_PIECES[g.c]}
+            if min(lead.x1, g.x1) - max(lead.x0, g.x0) > 0.5 * (g.x1 - g.x0) and len(kinds - {None}) <= 1:
+                stack.append(g)
+                break
+        else:
+            stacks.append([g])
+    leads = []
+    for stack in stacks:
+        lead = next((g for g in stack if MATH_PIECES[g.c] is not None), stack[0])
+        lead.pieces = tuple(g for g in stack if g is not lead)
+        lead.oy = max(g.oy for g in stack)
+        leads.append(lead)
+    return [g for g in glyphs if g.c not in MATH_PIECES] + leads
+
+
+def common_size(glyphs):
+    sizes = collections.Counter(round(g.size, 1) for g in glyphs if g.c not in MATH_PIECES)
+    return sizes.most_common(1)[0][0] if sizes else 10.0
+
+
+def main_size(glyphs):
+    """The size of a part's base glyphs: the largest in use, a large operator or delimiter aside.
+
+    Not the commonest: a line of small indices would make its own base look large.
+    """
+    common = common_size(glyphs)
+    sizes = [g.size for g in glyphs if g.c not in MATH_PIECES and g.c not in BIG_OPERATORS and g.size <= 1.3 * common]
+    return max(sizes) if sizes else common
+
+
+def baseline_of(glyphs, size):
+    lines = collections.Counter(round(g.oy, 1) for g in glyphs if g.size >= SCRIPT_SIZE * size)
+    return lines.most_common(1)[0][0] if lines else None
+
+
+def without_text_rows(part, everything, x0, x1, size, beside=()):
+    """The glyphs of `part` that are not on a line of text running on past the rule: the line above
+    a fraction, set close, is no numerator, nor is the line an underline or a radical's bar is under.
+
+    The parts of the fractions `beside`, rules at the same height, are no such line: two fractions
+    side by side have their numerators on one baseline (OpenStax p. 122).
+    """
+    rows = {round(g.oy, 1) for g in part}
+    text = {round(g.oy, 1) for g in everything
+            if round(g.oy, 1) in rows and (g.x1 < x0 - 0.8 * size or g.x0 > x1 + 0.8 * size)
+            and not any(a - 0.5 <= g.xc <= b + 0.5 for _, a, b in beside)}
+    return [g for g in part if round(g.oy, 1) not in text]
+
+
+def find_structures(glyphs, rules, steep, used, everything):
+    """Fractions and radicals among the glyphs: a rule with a numerator above it and a denominator
+    below, or a radicand under a bar that a radical's stroke, or a "√", reaches."""
+    found = []
+    for y, x0, x1 in sorted(rules, key=lambda r: r[2] - r[1]):
+        others = [r for r in rules if r != (y, x0, x1)]  # a part is read without the rule that framed it
+        inside = [g for g in glyphs if g not in used and x0 - 0.5 <= g.xc <= x1 + 0.5]
+        if not inside:
+            continue
+        size = main_size(inside)
+        below = [g for g in inside if y + 0.3 * g.size < g.oy < y + 1.6 * size]
+        radical = next((s for s in steep if abs(s[0] - x0) < 1.0 and abs(s[1] - y) < 1.0 and s[2] > 0.5 * size),
+                       None)
+        # MathTime's radical sign has no Unicode: MuPDF gives "�" (Adams).
+        sign = next((g for g in glyphs if (g.c == "√" or g.c == "\ufffd" and g.math) and g not in used
+                     and abs(g.x1 - x0) < 1.5
+                     and g.y0 - 1.5 < y < g.y0 + 0.4 * size), None)
+        # A radicand sits on the line of text, and the text runs on past its bar.
+        if (radical or sign) and below:
+            used.update(below)
+            atom = Atom("sqrt", x0=sign.x0 if sign else x0 - 0.5 * size, x1=x1)
+            if sign:
+                used.add(sign)
+                atom.base = sign
+            atom.num = parse_part(below, others, steep, size)
+            atom.rule_y, atom.size = y, size
+            found.append(atom)
+            continue
+        if any(g.oy - 0.55 * g.size < y < g.oy - 0.05 * g.size for g in inside):
+            continue  # struck through
+        beside = [r for r in others if abs(r[0] - y) < 0.3 * size]
+        above = without_text_rows([g for g in inside if y - 1.2 * size < g.oy < y - 0.05 * size], everything,
+                                  x0, x1, size, beside)
+        below = without_text_rows(below, everything, x0, x1, size, beside)
+        if not above or not below:
+            continue
+        left, right = min(g.x0 for g in above + below), max(g.x1 for g in above + below)
+        if left > x0 + 0.6 * size or right < x1 - 0.6 * size:
+            continue  # the rule is longer than what it would divide: a table's, a figure's
+        used.update(above + below)
+        atom = Atom("frac", x0=x0, x1=x1)
+        atom.num = parse_part(above, others, steep, size)
+        atom.den = parse_part(below, others, steep, size)
+        atom.rule_y, atom.size = y, size
+        found.append(atom)
+    return found
+
+
+def lowered_after(b, glyphs):
+    """Whether `b` is an index: set lower than a larger glyph just left of it. What stands above
+    it is then that glyph's superscript, "φ⁻ₛ" (Adams, p. 33), and no accent of `b`'s."""
+    return any(p.size > 1.2 * b.size and -0.5 < b.x0 - p.x1 < 0.3 * p.size and b.oy - p.oy > 0.1 * p.size
+               for p in glyphs)
+
+
+def find_accents(glyphs, used):
+    """{letter: accent}: a combining accent after its letter, or an accent set above one."""
+    marks = {}
+    bases = [g for g in glyphs if g not in used and (g.c.isalnum() or g.c in TEX_GREEK)]
+    for g in glyphs:
+        if g in used or g.c not in MATH_COMBINING:
+            continue
+        before = [b for b in bases if b not in marks and abs(b.oy - g.oy) < 0.2 * b.size
+                  and b.x0 < g.x0 + 0.01 and g.x0 - b.x1 < 0.3 * b.size]
+        if before:
+            marks[max(before, key=lambda b: b.x1)] = g
+            used.add(g)
+    for g in glyphs:
+        if g in used or g.c not in MATH_ACCENTS:
+            continue
+        if g.c in "−-–" and g.after.isalnum():
+            continue  # the minus of a script, "−1" above an index (LS-DYNA manuals)
+        under = [b for b in bases if b is not g and b not in marks and 0.35 * b.size < b.oy - g.oy < 1.0 * b.size
+                 and min(b.x1, g.x1) - max(b.x0, g.x0) >= 0.5 * min(g.x1 - g.x0, b.x1 - b.x0)
+                 and not lowered_after(b, glyphs)]
+        if under:
+            marks[min(under, key=lambda b: abs(b.xc - g.xc))] = g
+            used.add(g)
+    return marks
+
+
+def parse_part(glyphs, rules, steep, size):
+    """The atoms of a numerator, a denominator or a radicand: one row."""
+    inner = set()
+    structures = find_structures(glyphs, rules, steep, inner, glyphs)
+    rest = [g for g in glyphs if g not in inner]
+    marks = find_accents(rest, inner)
+    rest = [g for g in rest if g not in inner]
+    main = main_size(rest) if rest else size
+    return row_atoms(rest, structures, marks, baseline_of(rest, main), main)
+
+
+def row_atoms(glyphs, structures, marks, baseline, main, scripts=None):
+    """The atoms of a row, left to right, each script hung on the atom before it.
+
+    `scripts`, the glyphs known to be scripts; without it, a glyph smaller than its base and off
+    the row's baseline is one.
+    """
+    atoms = list(structures)
+    for g in glyphs:
+        atom = Atom("glyph", g)
+        if g in marks:
+            atom.accent, atom.accent_glyph = MATH_ACCENTS.get(marks[g].c) or MATH_COMBINING[marks[g].c], marks[g]
+            atom.x1 = max(atom.x1, marks[g].x1)
+        atoms.append(atom)
+    atoms.sort(key=lambda a: a.x0)
+    out = []
+    for atom in atoms:
+        g = atom.base if atom.kind == "glyph" else None
+        host = out[-1] if out else None
+        if scripts is not None:
+            script = g in scripts
+        else:
+            # Measured against the base, but no larger than the row's text: a large operator does
+            # not make what follows it a script.
+            size = (host.base.size if host is not None and host.kind == "glyph" and host.base.size <= 1.3 * main
+                    and host.base.c not in BIG_OPERATORS else main)
+            script = (g is not None and baseline is not None and g.c not in MATH_PIECES
+                      and g.size < SCRIPT_SIZE * size and abs(g.oy - baseline) > SCRIPT_SHIFT * size)
+        if script and host is not None and baseline is not None:
+            (host.sub if g.oy > baseline else host.sup).append(atom)
+            host.x1 = max(host.x1, atom.x1)
+            continue
+        out.append(atom)
+    return out
+
+
+def glyph_band(g):
+    """The height a glyph takes on its line, from its origin: its box may be loose or tight."""
+    return g.oy - 0.7 * g.size, g.oy + 0.25 * g.size
+
+
+def scripts_of(glyphs, spaces=(), marks=None):
+    """The glyphs set as scripts: smaller than the glyph just left of them on their line, off its
+    baseline and close to it, or following such a script on its baseline.
+
+    Measured glyph by glyph rather than against a line's baseline: a caption's text is smaller than
+    its formulas (9 points, then 10), and a tall bar sits below its line. A space ends a script
+    set in the font of the text.
+    """
+    marks = marks or {}
+    order = sorted(glyphs, key=lambda g: g.x1)
+    ends = [g.x1 for g in order]
+    gaps = sorted((s.xc, s.oy) for s in spaces)
+    body = common_size(glyphs)
+
+    def spaced(a, b):
+        """Whether a space of their line stands between a and b."""
+        i = bisect.bisect_left(gaps, (a.x1 - 0.5,))
+        while i < len(gaps) and gaps[i][0] <= b.x0 + 0.5:
+            if min(abs(gaps[i][1] - a.oy), abs(gaps[i][1] - b.oy)) < 0.5 * a.size:
+                return True
+            i += 1
+        return False
+
+    scripts = set()
+    for g in sorted(glyphs, key=lambda g: g.x0):
+        if g.c in MATH_PIECES:
+            continue
+        top, bottom = glyph_band(g)
+        left = None
+        for h in order[bisect.bisect_left(ends, g.x0 - 1.2 * g.size / SCRIPT_SIZE):
+                       bisect.bisect_right(ends, g.x0 + 0.5)]:
+            if h is g or h.x0 >= g.x0 - 0.1 or h.size > 1.25 * body:
+                continue  # a tall delimiter hosts no script: what follows it is on the line
+            h_top, h_bottom = glyph_band(h)
+            if min(bottom, h_bottom) - max(top, h_top) > 0 and (left is None or h.x1 > left.x1):
+                left = h
+        # A space ends a script, unless the script is set in a math font: MuPDF writes a space into
+        # the gap a vector's arrow leaves before its index.
+        if left is None or spaced(left, g) and not g.math:
+            continue
+        if left in scripts:
+            if (abs(left.oy - g.oy) < 0.15 * g.size and abs(left.size - g.size) < 0.5
+                    and g.x0 - left.x1 < 0.4 * g.size):
+                scripts.add(g)
+            continue
+        # OpenStax sets a vector's index half an em after its arrow.
+        edge = max(left.x1, marks[left].x1) if left in marks else left.x1
+        if (left.c not in BIG_OPERATORS and g.size < SCRIPT_SIZE * left.size and g.x0 - edge < 0.6 * left.size
+                and SCRIPT_SHIFT * left.size < abs(g.oy - left.oy) < 0.75 * left.size):
+            scripts.add(g)
+    return scripts
+
+
+def box_rows(blocks, rect, strokes):
+    """The rows of a layout box that holds mathematics: [(baseline, atoms)], spaces as atoms."""
+    rules, steep = strokes
+    glyphs, spaces = box_glyphs(blocks, rect)
+    if not any(g.math for g in glyphs):
+        return []
+    glyphs = stack_pieces(glyphs)
+    used = set()
+    near = [r for r in rules if rect.y0 - 2 <= r[0] <= rect.y1 + 2 and r[1] >= rect.x0 - 2 and r[2] <= rect.x1 + 2]
+    structures = find_structures(glyphs, near, steep, used, glyphs)
+    marks = find_accents(glyphs, used)
+    rest = [g for g in glyphs if g not in used]
+    scripts = scripts_of(rest, spaces, marks)
+    bases = [g for g in rest if g not in scripts and g.c not in MATH_PIECES and g.c not in BIG_OPERATORS]
+    if not bases:
+        return []
+    body = common_size(bases)
+    # Lines are found from glyphs of the text's size: a tall delimiter's origin sits below its line.
+    bases = [g for g in bases if 0.95 * body <= g.size <= 1.3 * body] or bases
+    rows = []
+    for y in sorted({round(g.oy, 1) for g in bases}):
+        if rows and y - rows[-1][-1] < 0.3 * body:
+            rows[-1].append(y)
+        else:
+            rows.append([y])
+    baselines = [collections.Counter(round(g.oy, 1) for g in bases if row[0] <= round(g.oy, 1) <= row[-1])
+                 .most_common(1)[0][0] for row in rows]
+    members = collections.defaultdict(list)
+    for g in rest + spaces:
+        nearest = min(baselines, key=lambda b: abs(g.oy - b))
+        if abs(g.oy - nearest) <= 0.8 * body:
+            members[nearest].append(g)
+    framed = collections.defaultdict(list)
+    for structure in structures:
+        anchor = structure.rule_y + (0.3 if structure.kind == "frac" else 0.7) * body
+        framed[min(baselines, key=lambda b: abs(anchor - b))].append(structure)
+    out = []
+    for b in baselines:
+        inked = [g for g in members[b] if g.c.strip()]
+        main = main_size([g for g in inked if g not in scripts]) if inked else body
+        atoms = row_atoms(inked, framed[b], marks, b, main, scripts)
+        for g in members[b]:
+            if not g.c.strip():
+                inside = next((s for s in framed[b] if s.x0 <= g.x0 and g.x1 <= s.x1), None)
+                if inside is not None:
+                    inside.spaces.append(g)
+                else:
+                    atoms.append(Atom("space", g))
+        atoms.sort(key=lambda a: (a.x0, a.kind != "space"))
+        out.append((b, atoms))
+    return out
+
+
+def plain_letter(c):
+    """A mathematical letter or digit as its plain character, its style and whether it is italic:
+    "𝑎" is an italic "a", "ℰ" a calligraphic "E"."""
+    if ord(c) in CUT_PLANE:
+        c = chr(ord(c) + 0x10000)
+    if (0x1D400 <= ord(c) <= 0x1D7FF or 0x2100 <= ord(c) <= 0x214F or c in "µΩ∆") and c not in MATH_SYMBOLS:
+        name = unicodedata.name(c, "")
+        plain = {"µ": "μ", "Ω": "Ω", "∆": "Δ"}.get(c) or unicodedata.normalize("NFKC", c)
+        if len(plain) != 1:
+            return c, None, False
+        style = next((style for key, style in MATH_STYLES if key in name), None)
+        if style in (r"\mathcal", r"\mathbb", r"\mathfrak") and not plain.isupper():
+            style = None
+        return plain, style, "ITALIC" in name
+    return c, None, False
+
+
+def is_math(atom):
+    """Whether an atom is mathematics wherever it stands: set in a math font, or an italic letter
+    that carries a script."""
+    if atom.kind in ("frac", "sqrt") or atom.accent:
+        return True
+    if atom.kind != "glyph":
+        return False
+    g = atom.base
+    return g.math or bool((atom.sub or atom.sup) and g.italic and (g.c.isalpha() or g.c in TEX_GREEK))
+
+
+def word_at(atoms, i):
+    """The end of the upright word that starts at `i`, or `i - 1` if none starts there."""
+    j = i - 1
+    while (j + 1 < len(atoms) and atoms[j + 1].kind == "glyph" and atoms[j + 1].base.letter()
+           and not atoms[j + 1].base.italic and not atoms[j + 1].accent
+           and (j < i or not atoms[j].sub and not atoms[j].sup)
+           and (j < i or atoms[j + 1].base.bold == atoms[i].base.bold)):
+        j += 1
+    return j
+
+
+def split_words(run):
+    """The run cut at its upright words of three letters or more, which are prose: "3.0 units"."""
+    parts, current, i = [], [], 0
+    while i < len(run):
+        j = word_at(run, i)
+        if j >= i:
+            word = "".join(a.base.c for a in run[i:j + 1])
+            if len(word) >= 3 and word not in TEX_OPERATORS and not run[j].sub and not run[j].sup:
+                if current:
+                    parts.append(current)
+                current, i = [], j + 1
+                continue
+            current += run[i:j + 1]
+            i = j + 1
+            continue
+        current.append(run[i])
+        i += 1
+    if current:
+        parts.append(current)
+    return parts
+
+
+def split_gaps(run):
+    """The run cut where two terms stand wide apart, neither a relation: two formulas side by side,
+    "mg – kδst = 0" then "F = –kx" 0.8 em further (Adams, p. 31), read as one "…= 0F =…"."""
+    parts, current, last = [], [], None
+    for atom in run:
+        if atom.kind != "space":
+            if (last is not None and atom.x0 - last.x1 > 0.6 * atom_size(last)
+                    and last.plain() not in MATH_RELATIONS and atom.plain() not in MATH_RELATIONS):
+                parts.append(current)
+                current = []
+            last = atom
+        current.append(atom)
+    return parts + [current] if current else parts
+
+
+def trimmed_run(run):
+    """The run without what belongs to the prose around it: spaces, punctuation at either end,
+    a bracket left open, a last upright word that is no unit."""
+    while True:
+        while run and run[-1].kind == "space":
+            run = run[:-1]
+        while run and run[0].kind == "space":
+            run = run[1:]
+        if not run:
+            return run
+        first, last = run[0].plain(), run[-1].plain()
+        if last is not None and last in ".,;:?!([{":
+            run = run[:-1]
+            continue
+        if first is not None and first in ",;:.)]}":
+            run = run[1:]
+            continue
+        # A bracket left open is the prose's: "+247° (23° below the axis)" keeps "(23°" out.
+        stack, closing = [], None
+        for k, atom in enumerate(run):
+            if atom.plain() in ("(", "[", "{"):
+                stack.append(k)
+            elif atom.plain() in (")", "]", "}"):
+                if stack:
+                    stack.pop()
+                elif closing is None:
+                    closing = k
+        if stack:
+            run = run[:stack[-1]] if stack[-1] else run[1:]
+            continue
+        if closing is not None:
+            run = run[closing + 1:] if closing < len(run) - 1 else run[:-1]
+            continue
+        # A last upright word of two letters is a unit after a number, a "/" or another unit: else prose.
+        k = len(run) - 1
+        while k >= 0 and run[k].kind == "glyph" and run[k].base.letter() and not run[k].base.italic and run[k].plain():
+            k -= 1
+        if len(run) - 1 - k >= 2:
+            before = next((a for a in reversed(run[:k + 1]) if a.kind != "space"), None)
+            mark = before.plain() if before is not None else None
+            if mark is None or not (mark.isdigit() or mark in "/·⋅"):
+                run = run[:k + 1]
+                continue
+        return run
+
+
+def atom_kind(atoms, i):
+    """"math", "neutral" (may stand in a formula), "space" or "prose"."""
+    atom = atoms[i]
+    if atom.kind == "space":
+        return "space"
+    previous = atoms[i - 1] if i else None
+    if is_math(atom):
+        # An italic word that ends on a note's call is prose: "_et al._³". A letter before it that
+        # carries a script is a variable: "m₁v₁²" (Adams, p. 73).
+        if (not atom.base.math if atom.kind == "glyph" else False) and previous is not None \
+                and previous.kind == "glyph" and previous.plain() is not None and previous.base.c.isalpha() \
+                and previous.x1 > atom.x0 - 0.15 * atom.size:
+            return "prose"
+        return "math"
+    c = atom.plain()
+    if c is None:
+        return "prose"
+    following = atoms[i + 1] if i + 1 < len(atoms) else None
+    # A comma or a semicolon of the text's font, then a space, ends a formula: "$x$, $y$".
+    if c in ",;" and not atom.base.math and following is not None and following.kind == "space":
+        return "prose"
+    if c in MATH_NEUTRAL or c in MATH_PIECES or c in TEX_GREEK:
+        return "neutral"
+    if (atom.base.italic or atom.base.bold) and c.isalpha():
+        # A lone italic or bold letter is a variable; one inside a word is prose.
+        glued = [a for a in (previous, following) if a is not None and a.kind == "glyph"
+                 and a.base.c.isalpha() and not is_math(a)]
+        return "prose" if glued else "neutral"
+    # An upright letter set against the symbol after it is the formula's: the imaginary unit of
+    # "α ± iωd" (Adams, p. 32). Against a letter before it, it ends a word: "forω²".
+    if (c.isalpha() and following is not None and is_math(following)
+            and following.x0 - atom.x1 < 0.15 * atom.size
+            and not (previous is not None and previous.kind == "glyph" and previous.base.c.isalpha()
+                     and atom.x0 - previous.x1 < 0.15 * atom.size)):
+        return "neutral"
+    return "prose"
+
+
+def atom_size(atom):
+    return atom.base.size if atom.base is not None else atom.size
+
+
+def formula_runs(atoms):
+    """The formulas of a row, each a list of atoms."""
+    segments, current = [], []
+    for i, atom in enumerate(atoms):
+        kind = atom_kind(atoms, i)
+        if kind == "prose":
+            if current:
+                segments.append(current)
+            current = []
+        else:
+            current.append((atom, kind))
+    if current:
+        segments.append(current)
+    out = []
+    for segment in segments:
+        maths = [i for i, (_, kind) in enumerate(segment) if kind == "math"]
+        if not maths:
+            continue
+        # Glued neutrals join the formula on either side: "(x", "x)"; across a space only next to an
+        # operator: "1 + x", "x + 1"; never across a wide gap, as before an equation's number.
+        start, k = maths[0], maths[0] - 1
+        while k >= 0:
+            atom, kind = segment[k]
+            if kind == "space":
+                k -= 1
+                continue
+            edge = segment[start][0]
+            gap = edge.x0 - atom.x1
+            spaced = k + 1 < start or gap > 0.25 * atom_size(atom)
+            if gap > atom_size(atom) or spaced and not (atom.plain() in MATH_RELATIONS
+                                                         or edge.plain() in MATH_RELATIONS):
+                break
+            start, k = k, k - 1
+        end, k = maths[-1], maths[-1] + 1
+        while k < len(segment):
+            atom, kind = segment[k]
+            if kind == "space":
+                k += 1
+                continue
+            edge = segment[end][0]
+            gap = atom.x0 - edge.x1
+            spaced = k - 1 > end or gap > 0.25 * atom_size(atom)
+            if gap > atom_size(atom) or spaced and not (atom.plain() in MATH_RELATIONS
+                                                         or edge.plain() in MATH_RELATIONS):
+                break
+            end, k = k, k + 1
+        for part in (piece for word in split_words([atom for atom, _ in segment[start:end + 1]])
+                     for piece in split_gaps(word)):
+            part = trimmed_run(part)
+            # Only what the text cannot say is rebuilt: digits, or a Greek letter alone, read as well
+            # in the PDF's characters ("37°", "10 μm").
+            if any(a.kind in ("frac", "sqrt") or a.accent or a.sub or a.sup
+                   or a.kind == "glyph" and is_math(a) and (plain_letter(a.base.c)[0].isascii()
+                                                            and plain_letter(a.base.c)[0].isalpha()
+                                                            or plain_letter(a.base.c)[1] is not None)
+                   for a in part):
+                out.append(part)
+    return out
+
+
+def spaced_word(atoms, i, j):
+    """The letters of atoms i to j, with a space where the glyphs leave one."""
+    text = atoms[i].base.c
+    for a, b in zip(atoms[i:j], atoms[i + 1:j + 1]):
+        if b.base.x0 - a.base.x1 > 0.15 * a.base.size:
+            text += " "
+        text += b.base.c
+    return text
+
+
+def latex_of(atoms, nested=False):
+    """The LaTeX of a run of atoms, or None if a glyph has no LaTeX this knows to be right."""
+    pieces, i, last = [], 0, None
+    previous = None  # "number", "unit", "operator", "other": what decides the space before a unit
+    while i < len(atoms):
+        atom = atoms[i]
+        if atom.kind == "space":
+            following = next((a for a in atoms[i + 1:] if a.kind != "space"), None)
+            unit = (following is not None and following.kind == "glyph" and following.base.letter()
+                    and not following.base.italic and not following.base.bold)
+            # Two letters or numbers the PDF sets apart: "trace E", "det F" (z-mat), "5 2" where a
+            # radical stood between them.
+            apart = (last is not None and following is not None and last.kind == following.kind == "glyph"
+                     and plain_letter(last.base.c)[0].isalnum() and plain_letter(following.base.c)[0].isalnum())
+            if previous == "number" and unit or apart or previous == "unit" and following is not None and not (
+                    following.kind == "glyph" and following.base.c in MATH_RELATIONS):
+                pieces.append(r"\ ")  # "0.25 m", "5.00 N · m": math mode would glue them
+            i += 1
+            continue
+        if atom.kind == "frac":
+            num, den = latex_of(atom.num, True), latex_of(atom.den, True)
+            if not num or not den:
+                return None
+            piece, previous = rf"\frac{{{num}}}{{{den}}}", "other"
+            i += 1
+        elif atom.kind == "sqrt":
+            inner = latex_of(atom.num, True)
+            if not inner:
+                return None
+            piece, previous = rf"\sqrt{{{inner}}}", "other"
+            i += 1
+        else:
+            g = atom.base
+            c, style, italic = plain_letter(g.c)
+            j = word_at(atoms, i) if not atom.accent else i - 1
+            if j >= i:
+                word = spaced_word(atoms, i, j)
+                if word in TEX_OPERATORS and not g.bold:
+                    piece, previous = "\\" + word, "operator"
+                elif " " in word or (nested and len(word) >= 3 and not g.bold):
+                    piece, previous = r"\text{%s}" % word, "unit"
+                else:
+                    piece, previous = (r"\mathbf{%s}" if g.bold else r"\mathrm{%s}") % word, (
+                        "other" if g.bold else "unit")
+                atom, i = atoms[j], j + 1
+            else:
+                if c in TEX_GREEK:
+                    piece, previous = "\\" + TEX_GREEK[c], "other"
+                elif c in MATH_RELATIONS:
+                    piece, previous = MATH_RELATIONS[c], "operator"
+                elif c in MATH_SYMBOLS:
+                    piece = MATH_SYMBOLS[c]
+                    previous = "number" if c == "." and previous == "number" else "other"
+                elif c in MATH_PIECES:
+                    piece, previous = MATH_PIECES[c] or "|", "other"
+                elif c.isascii() and c.isdigit():
+                    piece, previous = (r"\mathbf{%s}" % c if style == "bold" else c), "number"
+                elif c.isascii() and c.isalpha():
+                    piece, previous = c, "other"
+                else:
+                    return None
+                if style and style != "bold" and c.isascii() and c.isalpha():
+                    piece = f"{style}{{{piece}}}"
+                elif (g.bold or style == "bold") and (c.isalpha() or c in TEX_GREEK):
+                    piece = (r"\boldsymbol{%s}" if g.italic or italic or c in TEX_GREEK else r"\mathbf{%s}") % piece
+                if atom.accent:
+                    piece = rf"{atom.accent}{{{piece}}}"
+                i += 1
+        for part, mark in ((atom.sub, "_"), (atom.sup, "^")):
+            if part:
+                inner = latex_of(part, True)
+                # A script that ends with an operator after something lost its end to the other
+                # script: "i = 1 − 6" under "k = 1 − 2" read as "i=1" and "k=1−" (z-mat p. 162).
+                # A charge, "+" alone, is one.
+                ends = [a for a in part if a.kind != "space"]
+                if inner is None or len(ends) > 1 and ends[-1].plain() in MATH_RELATIONS:
+                    return None
+                piece += f"{mark}{{{inner}}}"
+                previous = "unit" if previous == "unit" else "other"
+        pieces.append(piece)
+        last = atom
+    out = ""
+    for piece in pieces:
+        # A command runs into a letter after it: "\neq B", not "\neqB".
+        if re.search(r"\\[A-Za-z]+$", out) and piece[:1].isalpha():
+            out += " "
+        out += piece
+    return out.strip()
+
+
+def raw_text_blocks(pdf_page):
+    """The page's text blocks as pymupdf4llm extracts them, with their characters."""
+    from pymupdf4llm.helpers import document_layout  # late import: it loads the layout model
+
+    textpage = pdf_page.get_textpage(flags=document_layout.FLAGS, clip=pymupdf.INFINITE_RECT())
+    return [block for block in textpage.extractRAWDICT()["blocks"] if block["type"] == 0]
+
+
+def page_dict(blocks, removed=frozenset(), added=None, escape=False, unlifted=frozenset()):
+    """`extractDICT` blocks made from raw ones: without the characters `removed`, with the spans
+    `added` ({(block, line): [span]}) in their lines, with each "$" of the text escaped if
+    `escape`, so that only a formula's dollars open one, and without the superscript flag of the
+    spans `unlifted` ({(block, line, span)})."""
+    added = added or {}
+    out = []
+    for b, block in enumerate(blocks):
+        lines = []
+        for l, line in enumerate(block["lines"]):
+            spans, touched = [], False
+            for s, span in enumerate(line["spans"]):
+                pieces, current = [], []
+                for i, char in enumerate(span["chars"]):
+                    if (b, l, s, i) in removed:
+                        touched = True
+                        if current:
+                            pieces.append(current)
+                        current = []
+                    else:
+                        current.append(char)
+                if current:
+                    pieces.append(current)
+                for piece in pieces:
+                    new = {key: value for key, value in span.items() if key != "chars"}
+                    new["text"] = "".join(char["c"] for char in piece)
+                    if escape and not span["flags"] & pymupdf.TEXT_FONT_MONOSPACED:
+                        new["text"] = new["text"].replace("$", r"\$")
+                    if (b, l, s) in unlifted:
+                        new["flags"] = span["flags"] & ~pymupdf.TEXT_FONT_SUPERSCRIPT
+                    if len(piece) != len(span["chars"]):
+                        new["bbox"] = (min(char["bbox"][0] for char in piece), span["bbox"][1],
+                                       max(char["bbox"][2] for char in piece), span["bbox"][3])
+                        new["origin"] = piece[0]["origin"]
+                    spans.append(new)
+            extra = added.get((b, l), [])
+            if extra:
+                touched = True
+                spans = sorted(spans + extra, key=lambda span: span["bbox"][0])
+            new_line = {key: value for key, value in line.items() if key != "spans"}
+            new_line["spans"] = spans
+            if touched and spans:
+                inked = [span for span in spans if span["text"].strip()] or spans
+                new_line["bbox"] = (min(span["bbox"][0] for span in spans), min(span["bbox"][1] for span in inked),
+                                    max(span["bbox"][2] for span in spans), max(span["bbox"][3] for span in inked))
+            if spans:
+                lines.append(new_line)
+        out.append({**{key: value for key, value in block.items() if key != "lines"}, "lines": lines})
+    return out
+
+
+def lifted_spans(blocks):
+    """The spans MuPDF marks superscript that are text, as `lifted_runs` tells them: as large as the
+    page's text and on the baseline most of their line sits on, or blank. {(block, line, span)}"""
+    sizes = collections.Counter()
+    for block in blocks:
+        for line in block["lines"]:
+            for span in line["spans"]:
+                sizes[round(span["size"], 1)] += sum(1 for char in span["chars"] if not char["c"].isspace())
+    if not sizes:
+        return set()
+    body = max(sizes, key=sizes.get)
+    out = set()
+    for b, block in enumerate(blocks):
+        for l, line in enumerate(block["lines"]):
+            # The baseline of the line's text, not of its scripts: a line of MuPDF may hold an
+            # index and the full stop lifted after it, "AB" then "." (OpenStax p. 58).
+            spans = [span for span in line["spans"] if span["size"] >= LIFT_SIZE * body] or line["spans"]
+            bases = collections.Counter()
+            for span in spans:
+                bases[round(span["origin"][1])] += sum(1 for char in span["chars"] if not char["c"].isspace())
+            base = max(bases, key=bases.get) if bases else None
+            for s, span in enumerate(line["spans"]):
+                if span["flags"] & pymupdf.TEXT_FONT_SUPERSCRIPT and (
+                        not "".join(char["c"] for char in span["chars"]).strip()
+                        or span["size"] >= LIFT_SIZE * body and round(span["origin"][1]) == base):
+                    out.add((b, l, s))
+    return out
+
+
+def render_box(blocks, box, level):
+    """A box's text as pymupdf4llm writes it, from the given blocks."""
+    from pymupdf4llm.helpers import document_layout
+    from pymupdf4llm.helpers.get_text_lines import get_raw_lines
+
+    lines = [{"bbox": line[0], "spans": line[1]} for line in get_raw_lines(
+        textpage=None, blocks=blocks, clip=pymupdf.Rect(box["bbox"]), ignore_invisible=False)]
+    if box["class"] == "list-item":
+        return document_layout.list_item_to_md(lines, level)
+    if box["class"] == "footnote":
+        return document_layout.footnote_to_md(lines)
+    return document_layout.text_to_md(lines)
+
+
+def glued_marks(atoms, run):
+    """The brackets and punctuation set against the run on either side, without a space: "(", ")," .
+
+    The renderer puts a space between two spans: they go into the formula's span, as the PDF
+    sets them, "$x$, $y$" rather than "$x$ , $y$".
+    """
+    index = {id(atom): k for k, atom in enumerate(atoms)}
+    before, after = [], []
+    k = index[id(run[0])] - 1
+    while k >= 0 and atoms[k].plain() in ("(", "[") and atoms[k + 1].x0 - atoms[k].x1 < 0.15 * atom_size(atoms[k]):
+        before.insert(0, atoms[k])
+        k -= 1
+    k = index[id(run[-1])] + 1
+    while (k < len(atoms) and atoms[k].plain() is not None and atoms[k].plain() in ".,;:!?)]"
+           and atoms[k].x0 - atoms[k - 1].x1 < 0.15 * atom_size(atoms[k])):
+        after.append(atoms[k])
+        k += 1
+    return before, after
+
+
+def anchor_of(run, atoms, baseline):
+    """The glyph whose line the formula's span goes into, and takes the height of: one set on the
+    row's baseline at the row's size, in the line of MuPDF that holds most of the row, the run's
+    own first, the nearest to it.
+
+    The renderer gives a span the height of its line: a tall bar's line reaches below the row
+    (its origin sits there), a numerator's is above it, even with a minus sign of the row in it
+    (z-mat p. 191), and the formula would come after the next line, or on one of its own.
+    """
+    size = common_size([atom.base for atom in atoms if atom.kind == "glyph"])
+
+    def on_row(atom):
+        return (atom.kind == "glyph" and abs(atom.base.oy - baseline) < 0.1 * size
+                and atom.base.size < 1.25 * size and atom.base.c not in MATH_PIECES)
+
+    row = [atom.base for atom in atoms if on_row(atom)]
+    if not row:
+        return min((g for atom in run for g in atom.glyphs()), key=lambda g: abs(g.oy - baseline))
+    lines = collections.Counter(g.key[:2] for g in row)
+    own = {id(atom.base) for atom in run if on_row(atom)}
+
+    def distance(g):
+        return 0 if id(g) in own else min(abs(g.x1 - run[0].x0), abs(g.x0 - run[-1].x1))
+
+    # `max` keeps the first of equals: the run's leftmost glyph in that line.
+    return max(row, key=lambda g: (lines[g.key[:2]], id(g) in own, -distance(g)))
+
+
+def formula_span(run, latex, blocks, first, before=(), after=()):
+    """A plain span that holds the formula, and the marks glued to it, in the line of the glyph `first`."""
+    glyphs = [g for atom in run for g in atom.glyphs()]
+    b, l, s, _ = first.key
+    span = blocks[b]["lines"][l]["spans"][s]
+    new = {key: value for key, value in span.items() if key != "chars"}
+    marks = [atom.base for atom in (*before, *after)]
+    left, right = min(g.x0 for g in glyphs + marks), max(g.x1 for g in glyphs + marks)
+    text = "".join(atom.base.c for atom in before) + f"${latex}$" + "".join(atom.base.c for atom in after)
+    # No superscript, italic, monospace or bold flag, nor a struck or underlined character: a style
+    # would wrap the dollars in its marks.
+    new.update(text=text, flags=span["flags"] & ~(pymupdf.TEXT_FONT_SUPERSCRIPT | pymupdf.TEXT_FONT_ITALIC
+                                                  | pymupdf.TEXT_FONT_MONOSPACED | pymupdf.TEXT_FONT_BOLD),
+               char_flags=0, bbox=(left, span["bbox"][1], right, span["bbox"][3]), origin=(left, first.oy))
+    return (b, l), new
+
+
+def run_keys(run, before=(), after=()):
+    """The keys of the characters a formula takes out of the text: its atoms', the spaces between
+    them, the marks glued to it."""
+    return {g.key for atom in (*before, *run, *after)
+            for g in ([atom.base] if atom.kind == "space" else atom.glyphs() + atom.spaces)}
+
+
+def whole_runs(runs, glyphs):
+    """The runs of `inline_formulas` that take all that is theirs out of the box's `glyphs`.
+
+    A glyph left in the text inside a formula's box was not understood: MathTime's radical sign,
+    on a line of MuPDF's own, made "ωd = √(ωn² − α²)" "ωd = ωn² − α²" (Adams, p. 33). A formula
+    that ends against a digit left in the text cuts a number: "+ 9" before "0°" (same page).
+    Such a formula stays text, as the PDF gives it.
+    """
+    keys = [run_keys(run, before, after) for run, _, _, before, after in runs]
+    taken = set().union(*keys)
+    left = [g for g in glyphs if g.key not in taken]
+    kept = []
+    for entry, own in zip(runs, keys):
+        mine = [g for g in glyphs if g.key in own]
+        if mine:
+            x0, y0 = min(g.x0 for g in mine), min(g.y0 for g in mine)
+            x1, y1 = max(g.x1 for g in mine), max(g.y1 for g in mine)
+            if any(x0 < g.xc < x1 and y0 < (g.y0 + g.y1) / 2 < y1 for g in left):
+                continue
+        run, before, after = entry[0], entry[3], entry[4]
+        first, last = (before or run)[0], (after or run)[-1]
+        if any(g.c.isdigit() and abs(g.oy - edge.base.oy) < 0.2 * edge.base.size
+               and -0.5 < gap < 0.15 * edge.base.size
+               for edge, side in ((first, -1), (last, 1)) if edge.kind == "glyph" and edge.base.c.isdigit()
+               for g in left
+               for gap in [g.x0 - edge.base.x1 if side > 0 else edge.base.x0 - g.x1]):
+            continue
+        kept.append(entry)
+    return kept
+
+
+def inline_formulas(pdf_page, chunk):
+    """The page text where each formula set inside a paragraph is LaTeX between dollars.
+
+    The boxes of running text that hold a math font are read again glyph by glyph, and rendered
+    again by pymupdf4llm's functions from the same characters, those of each formula written
+    whole in LaTeX replaced by a span of it; a formula that is not stays text. The renderer must
+    first give back, from the untouched characters, exactly what pymupdf4llm wrote: a box it would
+    write otherwise is left as it is. Returns the text, the boxes, with their positions in the text
+    moved to match, and the characters the formulas took (`char_key`).
+    """
+    text, boxes = chunk["text"], [dict(box) for box in chunk["page_boxes"]]
+    candidates = [box for box in boxes if box["class"] in INLINE_CLASSES]
+    if not candidates:
+        return text, boxes, frozenset()
+    blocks = raw_text_blocks(pdf_page)
+    if not any(MATH_FONT_RE.search(span["font"]) for block in blocks for line in block["lines"]
+               for span in line["spans"]):
+        return text, boxes, frozenset()
+    taken = set()
+    strokes, lifted = math_strokes(pdf_page), lifted_spans(blocks)
+    for box in sorted(candidates, key=lambda box: box["pos"][0], reverse=True):
+        runs = []
+        for baseline, atoms in box_rows(blocks, pymupdf.Rect(box["bbox"]), strokes):
+            for run in formula_runs(atoms):
+                latex = latex_of(run)
+                if latex:
+                    runs.append((run, latex, anchor_of(run, atoms, baseline), *glued_marks(atoms, run)))
+        runs = whole_runs(runs, box_glyphs(blocks, pymupdf.Rect(box["bbox"]))[0])
+        if not runs:
+            continue
+        start, end = box["pos"]
+        old = text[start:end]
+        level = (len(old) - len(old.lstrip(" "))) // 3 + 1
+        if render_box(page_dict(blocks), box, level) != old:
+            continue
+        removed, added = set(), {}
+        for run, latex, first, before, after in runs:
+            removed.update(run_keys(run, before, after))
+            where, span = formula_span(run, latex, blocks, first, before, after)
+            added.setdefault(where, []).append(span)
+        # Text MuPDF marked superscript after an index set lower is text again here: `unlift`
+        # would no longer find it whole, a formula now cutting it.
+        new = render_box(page_dict(blocks, removed, added, escape=True, unlifted=lifted), box, level)
+        # The renderer joins two spans side by side with the same flags: two formulas so joined,
+        # "$a$$b$", would open a displayed one.
+        texts = [span["text"] for spans in added.values() for span in spans]
+        for left, right in itertools.product(texts, texts):
+            if left.endswith("$") and right.startswith("$") and left + right in new:
+                new = new.replace(left + right, f"{left} {right}")
+        text = text[:start] + new + text[end:]
+        taken.update(char_key(blocks[b]["lines"][l]["spans"][s]["chars"][i]) for b, l, s, i in removed)
+        for other in boxes:
+            if other["pos"][0] >= end:
+                other["pos"] = (other["pos"][0] + len(new) - len(old), other["pos"][1] + len(new) - len(old))
+        box["pos"] = (start, start + len(new))
+    return text, boxes, frozenset(taken)
+
+
 def mended(text, glued, rules, lifted=None):
     """The repairs of a page's direct reading, the same for its text and for the tables set apart from it.
 
     `read_tables` finds a table in the page's text by its exact text: kept without a repair the
     text had (a struck root, words a justification glued, a drawn underscore), it was found no
-    more, and its formulas were not reread.
+    more, and its formulas were not reread. The repairs are for the text's words: the formulas of
+    `inline_formulas` are set aside while they run.
     """
-    text = unlift(text, lifted)
+    formulas = []
+
+    def set_aside(match):
+        formulas.append(match.group())
+        return f"\x00{len(formulas) - 1}\x00"
+
+    text = unlift(INLINE_FORMULA_RE.sub(set_aside, text), lifted)
     text = join_code_blocks(LEADERS_RE.sub(" … ", STRUCK_ROOT_RE.sub("√", repair_math(text))))
-    return restore_underscores(respace(text, glued), rules)
+    text = restore_underscores(respace(text, glued), rules)
+    return re.sub("\x00(\\d+)\x00", lambda match: formulas[int(match.group(1))], text)
 
 
 def read_native(doc, numbers, image_dir, slug, dpi, log):
@@ -1333,13 +2512,14 @@ def read_native(doc, numbers, image_dir, slug, dpi, log):
         if len(chunks) != len(batch):  # a shift would assign one page's text to another
             raise RuntimeError(f"pymupdf4llm returned {len(chunks)} pages instead of {len(batch)}")
         for number, chunk in zip(batch, chunks):
-            text, boxes = fence_code(doc[number - 1], chunk)
+            text, boxes, taken = inline_formulas(doc[number - 1], chunk)
+            text, boxes = fence_code(doc[number - 1], {**chunk, "text": text, "page_boxes": boxes})
             text, boxes = join_paragraphs(doc[number - 1], text, boxes)
             text, tables = separate_tables(doc[number - 1], {**chunk, "text": text, "page_boxes": boxes})
-            glued, rules = glued_words(doc[number - 1]), drawn_underscores(doc[number - 1])
+            glued, rules = glued_words(doc[number - 1], taken), drawn_underscores(doc[number - 1])
             lifted = lifted_runs(doc[number - 1])
             page = Page(number, relink_images(mended(text, glued, rules, lifted), slug, sources))
-            page.expected = source_words(doc[number - 1], chunk["page_boxes"])
+            page.expected = source_words(doc[number - 1], chunk["page_boxes"], taken)
             page.formula_boxes = {box["index"]: formula_zone(box, chunk["page_boxes"], doc[number - 1].rect)
                                   for box in chunk["page_boxes"] if box["class"] == "formula"}
             page.text_boxes = [tuple(box["bbox"]) for box in chunk["page_boxes"] if box["class"] in TEXT_CLASSES
@@ -1505,7 +2685,8 @@ def without_given_line(text, line):
     <sup>), stays as it is; a garbled one gives way to the PDF's line.
     """
     def plain(text):
-        return unicodedata.normalize("NFKC", re.sub(r"<[^>]+>", "", text))
+        # A formula of `inline_formulas` holds the line's letters, its commands none of them.
+        return unicodedata.normalize("NFKC", re.sub(r"<[^>]+>|\\[A-Za-z]+", "", text))
 
     target, vocabulary = letters(plain(line)), {w.lower() for w in re.findall(r"[A-Za-z]+", plain(line))}
     if not target:
@@ -1782,6 +2963,9 @@ def lost_words(native, model_text):
     missing = expected - collections.Counter(all_words(model_text))
     return sorted(missing.elements()), sum(expected.values())
 
+
+# A formula of `inline_formulas`: single dollars, no space inside either one, a dollar of the text escaped.
+INLINE_FORMULA_RE = re.compile(r"(?<![\\$])\$(?=[^\s$])(?:[^$\\\n]|\\.)+?(?<=[^\s\\])\$")
 
 # Markup is no word of the page: the target of a link ("![…](image)"), an HTML tag and its
 # attributes, the name of a LaTeX environment and the columns of an array ("\begin{array}{rcl}").

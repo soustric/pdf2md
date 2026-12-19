@@ -43,7 +43,9 @@ raison d'un fichier par chapitre, prêt pour [Obsidian](https://obsidian.md) ou 
 </picture>
 
 Chaque formule est découpée et lue à part, puis son LaTeX prend sa place dans le texte du
-PDF. Le texte, lui, ne passe jamais par le modèle.
+PDF. Le texte, lui, ne passe jamais par le modèle. Une formule composée dans un paragraphe en
+police mathématique se passe de modèle : son LaTeX est écrit d'après les caractères et les
+traits du PDF.
 
 ## Démarrage rapide
 
@@ -124,6 +126,15 @@ guide/
   (« <sup>becausethesetwovectorshavedifferentdirections</sup> »). Composé aussi grand que le
   texte de la page et sur la ligne de base de sa ligne, il redevient du texte, avec les espaces
   du PDF. Un vrai exposant est plus petit, et le reste.
+- Une formule composée dans un paragraphe en police mathématique (STIX, celles de TeX,
+  MathTime…) est écrite en LaTeX entre dollars, reconstruite d'après les caractères et les
+  traits du PDF : indices et exposants, accents (la flèche d'un vecteur, une barre, un point),
+  fractions et racines, lettres grecques et styles des alphabets mathématiques, comme
+  `$\vec{\mathbf{D}}_{AB}$` ou `$\bar{v}=\frac{\Delta x}{\Delta t}$`. Une lettre dans l'italique
+  du texte qui porte un indice en est une aussi, dans un paragraphe qui contient une police
+  mathématique (`$\frac{1}{2}m_{1}v_{1}^{2}$`). Un nombre ou une lettre grecque seuls restent du
+  texte, un signe dollar du texte est échappé (`\$5`), et une formule qui laisserait dans le
+  texte un de ses caractères reste du texte, telle que le PDF la donne.
 - Un trait bas que LaTeX dessine comme un filet et non comme un caractère, et que la lecture
   directe prend pour un barré (« linear ~~e~~ lastic »), est rétabli : « linear_elastic ».
 - Un titre composé en tête de son paragraphe (« 4.1.7 OBSOLETE ALLOYS – Table 4.1.7
@@ -227,6 +238,10 @@ un modèle, avec les mots qu'ajoute une lecture entière, celles où manquent de
 (avec ces mots), les pages non lues, et les signets introuvables. Les pages qui perdent plusieurs mots (de trois lettres ou plus) sont
 données sous la forme d'une option `--ocr-pages`, pour les faire lire en entier par un
 modèle à une seconde passe ; une page dont la lecture entière a déjà été rejetée ne l'est pas.
+Un indice que le PDF colle à sa lettre (« DAB » pour D d'indice AB) compte comme un mot à part
+là où les lectures l'en séparent : dans le LaTeX d'une formule, ou composé en police
+mathématique ou dans un style propre, mais pas dans un tableau. Une puissance reste un seul
+nombre (« 10⁴ » compte pour 104).
 `--review DIR` y ajoute `review.html`, qui montre chaque page signalée
 à côté de sa conversion, et `report.json`, destiné à un programme. Gardez ce dossier hors
 d'un coffre synchronisé.
@@ -241,8 +256,12 @@ manquante : relisez en regard du PDF les pages lues par un modèle.
 
 ## Limites
 
-- Une formule insérée dans le texte, que la mise en page ne repère pas, reste telle que le
-  PDF la donne ; `--ocr-pages` confie alors sa page au modèle.
+- Une formule composée dans un paragraphe n'est reconstruite que si ce paragraphe contient une
+  police mathématique : une variable composée seule dans l'italique du texte reste telle que le
+  PDF la donne, de même qu'une formule que la mise en page prend pour une image, une formule que
+  la lecture ne peut écrire entière (un symbole auquel le PDF ne donne pas d'Unicode), ou celle
+  d'un bloc que les fonctions mêmes de pymupdf4llm ne réécriraient pas exactement comme elles
+  l'ont fait. `--ocr-pages` confie alors sa page au modèle.
 - Deux tableaux consécutifs sans filets restent réunis.
 - Un PDF sans signets donne un seul fichier.
 - Les figures d'une page scannée ne sont pas extraites, ni celles d'un scan à couche OCR lu

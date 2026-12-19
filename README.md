@@ -42,7 +42,8 @@ chapter, ready for [Obsidian](https://obsidian.md) or any Markdown tool.
 </picture>
 
 Each formula is cropped and read on its own; its LaTeX replaces the formula in the PDF's
-text, and the text itself never goes through the model.
+text, and the text itself never goes through the model. A formula set inside a paragraph in a
+math font needs no model: its LaTeX is written from the characters and strokes of the PDF.
 
 ## Quick start
 
@@ -121,6 +122,14 @@ guide/
   ("<sup>becausethesetwovectorshavedifferentdirections</sup>"). Set as large as the text of the
   page and on the baseline of its line, it is text again, with the spaces of the PDF. A
   superscript proper is smaller, and stays one.
+- A formula set inside a paragraph in a math font (STIX, those of TeX, MathTime…) is written in
+  LaTeX between dollars, rebuilt from the characters and strokes of the PDF: indices and
+  exponents, accents (the arrow of a vector, a bar, a dot), fractions and radicals, Greek
+  letters and the styles of math alphabets, as in `$\vec{\mathbf{D}}_{AB}$` or
+  `$\bar{v}=\frac{\Delta x}{\Delta t}$`. A letter in the italic of the text that carries an
+  index is one too, in a paragraph that holds a math font (`$\frac{1}{2}m_{1}v_{1}^{2}$`). A
+  number or a Greek letter alone stays text, a dollar sign of the text is escaped (`\$5`), and a
+  formula that would leave a character of its own in the text stays text, as the PDF gives it.
 - An underscore LaTeX draws as a rule rather than a character, which the direct reading takes
   for a strikethrough ("linear ~~e~~ lastic"), is put back: "linear_elastic".
 - A heading set at the start of its paragraph ("4.1.7 OBSOLETE ALLOYS – Table 4.1.7
@@ -220,8 +229,11 @@ The "Conversion" section of the entry note lists the pages to check: those read 
 model, with the words a whole reading adds, those where PDF words are missing (with the
 words), unread pages, and bookmarks not found. Pages that lose several words (of three letters or more) are given as an
 `--ocr-pages` option, to have a model read them whole in a second run; a page whose whole
-reading was already rejected is not. `--review DIR` adds `review.html`, each flagged page next to its conversion, and
-`report.json` for a program. Keep that folder outside a synced vault.
+reading was already rejected is not. An index the PDF sets against its letter ("DAB" for D with
+the index AB) counts as a word of its own where the readings write it apart: in a formula's
+LaTeX, or set in a math font or in a style of its own, but not in a table. A power stays one
+number ("10⁴" counts as 104). `--review DIR` adds `review.html`, each flagged page next to its
+conversion, and `report.json` for a program. Keep that folder outside a synced vault.
 
 <p align="center">
   <img src="docs/images/review.png" width="760"
@@ -233,8 +245,11 @@ the pages read by a model against the PDF.
 
 ## Limitations
 
-- An inline formula that the layout does not detect stays as the PDF text gives it;
-  `--ocr-pages` sends its page to the model.
+- A formula inside a paragraph is rebuilt only when the paragraph holds a math font: a variable
+  set alone in the italic of the text stays as the PDF text gives it, and so does a formula the
+  layout takes for a picture, one the reading cannot write whole (a symbol the PDF gives no
+  Unicode for), or one in a box that pymupdf4llm's own functions would not write again exactly
+  as it did. `--ocr-pages` sends such a page to the model.
 - Two consecutive tables without ruling lines stay merged.
 - A PDF without bookmarks gives a single file.
 - The figures of a scanned page are not extracted, nor are those of a scan with an OCR

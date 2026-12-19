@@ -2234,6 +2234,11 @@ def test_words_a_tight_justification_glued_are_cut_apart():
     assert pdf2md.respace("is solvableonlyasa _simultaneous_ pair. A lineardamping", glued) == (
         "is solvable only as a _simultaneous_ pair. A linear damping")
     assert pdf2md.respace("insolvableonlyasasimultaneouspair.", glued) == "insolvable only as a simultaneous pair."
+    # A formula takes characters out of the word ("only" here): what is left of it is spaced too.
+    first = [char for block in page.get_text("rawdict")["blocks"] for line in block.get("lines", [])
+             for span in line["spans"] for char in span["chars"] if round(char["origin"][1]) == 100]
+    pieces = pdf2md.glued_words(page, {pdf2md.char_key(char) for char in first[8:12]})
+    assert pieces["asasimultaneouspair."] == "as a simultaneous pair." and "solvable" not in pieces
 
 
 def test_a_glued_paragraph_converts_to_searchable_words(tmp_path):
@@ -2689,3 +2694,271 @@ def test_a_sentence_that_runs_on_to_the_next_page_stays_one_paragraph():
         "<!-- p. 1 -->\n\nbut the direction of the new vector\n\n<!-- p. 3 -->\n\ndisplacement vector from point A"
         "\n\n<!-- p. 4 -->\n\na. From the functional form of <!-- p. 5 -->\nthe acceleration (as a traffic engineer"
         " would.)\n\n<!-- p. 6 -->\n\nand a new page.\n")
+
+
+MATH_FONTS = {"MI": ("STIXGeneral-Italic", "tiit"), "MR": ("STIXGeneral-Regular", "tiro"),
+              "MB": ("STIXGeneral-Bold", "tibo")}
+
+
+def math_fonts(page):
+    """PyMuPDF's Times under the names of STIX, the math fonts of OpenStax: its name is what
+    tells a math font."""
+    doc = page.parent
+    for alias, (name, base) in MATH_FONTS.items():
+        xref = page.insert_font(fontname=alias, fontbuffer=pymupdf.Font(base).buffer)
+        descendant = int(doc.xref_get_key(xref, "DescendantFonts")[1].strip("[]").split()[0])
+        descriptor = int(doc.xref_get_key(descendant, "FontDescriptor")[1].split()[0])
+        for number, key in ((xref, "BaseFont"), (descendant, "BaseFont"), (descriptor, "FontName")):
+            doc.xref_set_key(number, key, f"/{name}")
+
+
+def set_text(page, x, y, text, size=10, font="helv"):
+    """Sets text at (x, y), in Helvetica or in a font of `math_fonts`. Returns where it ends,
+    measured in the font itself: the widths of Base-14 Times lack "Δ" and "−"."""
+    page.insert_text((x, y), text, fontsize=size, fontname=font)
+    return x + pymupdf.Font(MATH_FONTS.get(font, (None, font))[1]).text_length(text, fontsize=size)
+
+
+def inline_pdf(path):
+    """A paragraph with formulas set in it, as OpenStax sets them: an index, a vector, a bar,
+    a fraction and a radical drawn with strokes."""
+    doc = pymupdf.open()
+    page = doc.new_page()
+    math_fonts(page)
+    set_text(page, 72, 300, "A cart rolls along a straight track at a speed that does not change from start to end.")
+    x = set_text(page, 72, 314, "The speed ")
+    x = set_text(page, x, 314, "v", font="MI")
+    x = set_text(page, x, 316, "0", 7, "MR")
+    set_text(page, x, 314, " of the cart is constant, and it costs $5 to ride it. Its displacement")
+    set_text(page, 71.4, 321.3, "→", font="MB")  # the arrow over the vector, its index half an em after it
+    x = set_text(page, 72, 328, "D", font="MB")
+    x = set_text(page, x + 4, 330, "AB", 7, "MI")
+    x = set_text(page, x, 328, " is drawn as an arrow, and its mean speed is ")
+    set_text(page, x + 0.5, 322.6, "–", 7, "MR")  # the bar over v
+    x = set_text(page, x, 328, "v", font="MI")
+    left = set_text(page, x + 1, 328, "=", font="MR") + 1
+    set_text(page, set_text(page, left, 322, "Δ", font="MR"), 322, "x", font="MI")
+    set_text(page, set_text(page, left, 334.5, "Δ", font="MR"), 334.5, "t", font="MI")
+    page.draw_line((left, 325), (left + 12, 325), width=0.5)
+    set_text(page, left + 14, 328, " over the trip.")
+    x = set_text(page, 72, 342, "Its length is ")
+    page.draw_line((x, 338), (x + 2, 336), width=0.5)  # the radical, drawn up to the bar over a + b
+    page.draw_line((x + 2, 336), (x + 4.5, 343), width=0.5)
+    page.draw_line((x + 4.5, 343), (x + 7, 332.5), width=0.5)
+    end = set_text(page, set_text(page, set_text(page, x + 7.5, 342, "a", font="MI"), 342, " + ", font="MR"),
+                   342, "b", font="MI")
+    page.draw_line((x + 7, 332.5), (end + 0.5, 332.5), width=0.5)
+    set_text(page, end + 1, 342, ", the root of a sum.")
+    x = set_text(page, 72, 356, "The points ")
+    for letter, after in (("x", ", "), ("y", " and "), ("z", " lie on the track, at an angle ")):
+        x = set_text(page, set_text(page, x, 356, letter, font="MI"), 356, after)
+    x = set_text(page, set_text(page, x, 356, "θ", font="MI"), 356, " of ")
+    set_text(page, set_text(page, x, 356, "37°", font="MR"), 356, " to it.")
+    doc.save(path)
+
+
+def test_a_formula_set_in_a_paragraph_is_written_in_latex(tmp_path):
+    pdf = tmp_path / "cart.pdf"
+    inline_pdf(pdf)
+    report = pdf2md.convert(pdf, tmp_path / "out", ocr=never_called, log=lambda message: None)
+    text = read(tmp_path / "out")["0 - cart.md"]
+    assert ("The speed $v_{0}$ of the cart is constant, and it costs \\$5 to ride it. Its displacement "
+            "$\\vec{\\mathbf{D}}_{AB}$ is drawn as an arrow, and its mean speed is "
+            "$\\bar{v}=\\frac{\\Delta x}{\\Delta t}$ over the trip. Its length is $\\sqrt{a+b}$, the root of a sum. "
+            "The points $x$, $y$ and $z$ lie on the track, at an angle _θ_ of 37° to it.") in text
+    # The formulas lose no word of the PDF: nothing is to be read again.
+    assert report.notes == [] and report.reread == []
+
+
+def test_a_box_the_renderer_would_write_otherwise_is_left_as_it_is(tmp_path):
+    import pymupdf4llm
+
+    pdf = tmp_path / "cart.pdf"
+    inline_pdf(pdf)
+    doc = pymupdf.open(pdf)
+    chunk = pymupdf4llm.to_markdown(doc, page_chunks=True, header=False, footer=False, use_ocr=False,
+                                    write_images=False)[0]
+    text, boxes, taken = pdf2md.inline_formulas(doc[0], chunk)
+    assert "$v_{0}$" in text and [box["pos"] for box in boxes] != [box["pos"] for box in chunk["page_boxes"]]
+    assert {key[0] for key in taken} >= {"v", "0", "Δ", "D", "A", "B"}
+    # A text the functions of pymupdf4llm do not give back from the same characters: its box keeps it.
+    changed = {**chunk, "text": chunk["text"].replace("A cart rolls", "A cart  rolls")}
+    assert pdf2md.inline_formulas(doc[0], changed) == (changed["text"], changed["page_boxes"], frozenset())
+
+
+def test_a_script_inside_a_word_of_the_pdf_is_a_word_of_its_own_where_the_readings_set_it_apart():
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+    x = set_text(page, 72, 100, "The distance ")
+    x = set_text(page, x, 100, "D", font="MI")
+    x = set_text(page, x, 102, "AB", 7, "MI")  # an index, set against its base: the PDF writes "DAB"
+    x = set_text(page, x, 100, " is near 10")
+    x = set_text(page, x, 96, "4", 7)
+    x = set_text(page, x, 100, " metres; the damping c")
+    x = set_text(page, x, 102, "x", 7)  # in the font of the text: the direct reading glues it too
+    set_text(page, x, 100, " is low.")
+    words = [word[4] for word in pdf2md.page_words(page)]
+    assert words[2:6] == ["DAB", "is", "near", "104"] and words[9] == "cx"
+    words = [word[4] for word in pdf2md.marked_words(page)]
+    assert words[2:6] == ["D<sub>AB</sub>", "is", "near", "10<sup>4</sup>"] and words[9] == "cx"
+    # As the readings write them: a span of its own, LaTeX; a power stays one word.
+    for reading in ("The distance D AB is near 10<sup>4</sup> metres; the damping cx is low.",
+                    "The distance $D_{AB}$ is near $10^{4}$ metres; the damping cx is low."):
+        assert pdf2md.pdf_words(page, lambda x, y: True) == collections.Counter(pdf2md.all_words(reading))
+    # In a table, the direct reading glues an index to its base, as the PDF does.
+    assert pdf2md.box_words(page, (72, 80, 300, 110))["dab"] == 1
+    # Taken by a formula, an index of the text's font is written apart by its LaTeX: it counts apart.
+    index = next(char for block in page.get_text("rawdict")["blocks"] for line in block.get("lines", [])
+                 for span in line["spans"] if span["size"] < 8 for char in span["chars"] if char["c"] == "x")
+    assert [word[4] for word in pdf2md.marked_words(page, {pdf2md.char_key(index)})][9] == "c<sub>x</sub>"
+    assert [word[4] for word in pdf2md.marked_words(page)][9] == "cx"
+
+
+def test_the_repairs_of_the_text_leave_a_formula_as_it_is():
+    assert pdf2md.mended("the sum $a+ab$ of ab", {"ab": "a b"}, []) == "the sum $a+ab$ of a b"
+    assert pdf2md.INLINE_FORMULA_RE.findall("costs \\$5 and \\$6, so $x_{1}$, not $ y$ or $2 $") == ["$x_{1}$"]
+
+
+def test_a_letter_of_a_math_alphabet_is_a_plain_letter_with_its_style():
+    assert pdf2md.plain_letter(chr(0xD44E)) == ("a", None, True)  # MuPDF cuts it from its plane
+    assert pdf2md.plain_letter("ℰ") == ("E", r"\mathcal", False)
+    assert pdf2md.plain_letter("𝑭") == ("F", "bold", True) and pdf2md.plain_letter("ℝ") == ("R", r"\mathbb", False)
+    assert pdf2md.plain_letter("θ") == ("θ", None, False)
+
+
+def test_text_marked_superscript_after_a_lowered_index_is_text_again_in_a_box_rendered_anew():
+    def span(text, size, flags, y):
+        return {"chars": [{"c": c} for c in text], "size": size, "flags": flags, "origin": (72, y)}
+
+    blocks = [{"lines": [
+        {"spans": [span("A line of the text of the page, in its size", 9.5, 4, 400)]},
+        # A line of MuPDF that opens with an index set lower: the full stop after it is marked
+        # superscript, though it sits on the line of the text (OpenStax p. 58).
+        {"spans": [span("AB", 8, 6, 429.4), span(".", 10, 5, 426.7)]},
+        {"spans": [span("2", 6.5, 5, 440)]}]}]  # a superscript proper
+    assert pdf2md.lifted_spans(blocks) == {(0, 1, 1)}
+
+
+def test_two_fractions_side_by_side_are_two_fractions(tmp_path):
+    pdf = tmp_path / "interval.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    math_fonts(page)
+    set_text(page, 72, 500, "The mean velocity over each interval of the trip is the slope of its line, and")
+    x = set_text(page, 72, 520, "over the second one ")
+    set_text(page, x + 0.5, 514.6, "–", 7, "MR")  # the bar over v
+    x = set_text(page, set_text(page, x, 520, "v", font="MI") + 1, 520, "=", font="MR") + 1
+    # Their numerators on one baseline, as OpenStax sets them (p. 122): the second fraction's
+    # numerator runs on past the first's rule.
+    for top, bottom in ((("Δ", "x"), ("Δ", "t")), (("0.5 m − 0.5 m",), ("1.0 s − 0.5 s",))):
+        ends = []
+        for y, part in ((516.4, top), (525.9, bottom)):
+            end = x
+            for piece in part:
+                end = set_text(page, end, y, piece, font="MI" if piece in "xt" else "MR")
+            ends.append(end)
+        page.draw_line((x, 517.6), (max(ends), 517.6), width=0.6)
+        x = set_text(page, max(ends) + 1, 520, "=", font="MR") + 1
+    x = set_text(page, x, 520, "0.0 m/s", font="MR")
+    set_text(page, x, 520, ": the cart stays where it is.")
+    set_text(page, 72, 540, "It does not move during that second, as the graph of its position shows.")
+    doc.save(pdf)
+    pdf2md.convert(pdf, tmp_path / "out", ocr=never_called, log=lambda message: None)
+    text = read(tmp_path / "out")["0 - interval.md"]
+    assert "over the second one $\\bar{v}=\\frac{\\Delta x}{\\Delta t}=\\frac{0.5" in text
+    assert "$: the cart stays" in text and "$$" not in text
+
+
+def test_a_letter_alone_counts_without_its_accent_as_latex_sets_it_apart():
+    assert pdf2md.all_words("the rate ṫ, written $\\dot{t}$") == ["the", "rate", "t", "written", "dot", "t"]
+    assert pdf2md.all_words("un café à côté") == ["un", "café", "a", "côté"]  # a word keeps its accents
+
+
+def glyph(c, x0, x1, oy, size=10, font="MTGU", top=None, bottom=None):
+    """A character as `extractRAWDICT` gives it, its box from `top` (an x-height above its
+    origin by default) to `bottom` (its origin)."""
+    char = {"c": c, "bbox": (x0, oy - 0.7 * size if top is None else top, x1, oy if bottom is None else bottom),
+            "origin": (x0, oy)}
+    return pdf2md.Glyph(char, {"size": size, "flags": 0, "font": font}, (0, 0, 0, x0))
+
+
+def test_the_glyphs_of_a_box_are_those_the_renderer_writes_with_it():
+    def span(c, x0, x1, y0, y1, size):
+        return {"bbox": (x0, y0, x1, y1), "size": size, "flags": 0, "font": "Palatino-Roman",
+                "chars": [{"c": c, "bbox": (x0, y0, x1, y1), "origin": (x0, y1)}]}
+
+    line = {"dir": (1.0, 0.0), "bbox": (62.8, 108.8, 72.1, 118.3),
+            "spans": [span("φ", 62.8, 68.9, 108.8, 117.4, 10), span("s", 68.9, 72.1, 114.6, 118.3, 7.6)]}
+    # The index's own middle, 116.45, is below the box; the renderer still writes it with the box.
+    glyphs, _ = pdf2md.box_glyphs([{"lines": [line]}], pymupdf.Rect(50, 100, 300, 116.2))
+    assert [g.c for g in glyphs] == ["φ", "s"]
+
+
+def test_a_radical_sign_without_unicode_against_its_bar_is_a_radical():
+    sign = glyph("\ufffd", 106.3, 114.6, 94.8, font="MTSYN", top=94.3, bottom=106.3)  # MathTime's, Adams p. 33
+    omega, minus, alpha = glyph("ω", 114.6, 121.6, 103.5), glyph("−", 128.6, 136.3, 103.5, font="MTSYN"), \
+        glyph("α", 138.5, 144.0, 103.5)
+    glyphs = [sign, omega, minus, alpha]
+    found = pdf2md.find_structures(glyphs, [(94.5, 114.6, 148.3)], [], set(), glyphs)
+    assert [atom.kind for atom in found] == ["sqrt"] and found[0].base is sign
+    assert [atom.base.c for atom in found[0].num] == ["ω", "−", "α"]
+
+
+def test_a_bar_over_an_index_is_the_superscript_of_its_base():
+    phi, minus = glyph("φ", 354.8, 360.9, 103.5), glyph("−", 360.9, 366.8, 99.9, 7.6, "MTSYN")
+    index = glyph("s", 360.9, 364.1, 106.2, 7.6, "Palatino-Roman")  # φ⁻ₛ, Adams p. 33
+    assert pdf2md.find_accents([phi, minus, index], set()) == {}
+    v, bar = glyph("v", 200.3, 204.7, 520.1, font="STIXGeneral-Italic"), glyph("–", 200.5, 204.5, 514.7, 8)
+    assert pdf2md.find_accents([v, bar], set()) == {v: bar}  # v̄, OpenStax
+
+
+def test_a_formula_that_leaves_a_character_of_its_own_in_the_text_stays_text():
+    def run(*glyphs):
+        atoms = [pdf2md.Atom("glyph", g) for g in glyphs]
+        return atoms, "latex", glyphs[0], [], []
+
+    x, equals, y = glyph("x", 100, 105, 200), glyph("=", 107, 114, 200), glyph("y", 116, 121, 200)
+    plus, nine = glyph("+", 123, 128, 200), glyph("9", 130, 135, 200, font="Palatino-Roman")
+    zero = glyph("0", 135, 140, 200, font="Palatino-Roman")
+    glyphs = [x, equals, y, plus, nine, zero]
+    whole = run(x, equals, y)
+    assert pdf2md.whole_runs([whole], glyphs) == [whole]
+    # A sign the formula did not understand, inside its box: "x = √y" would read "x = y".
+    sign = glyph("\ufffd", 106, 115, 190, font="MTSYN", top=190, bottom=201)
+    assert pdf2md.whole_runs([whole], glyphs + [sign]) == []
+    # A formula that ends against a digit left in the text cuts a number: "+ 9" before "0".
+    assert pdf2md.whole_runs([run(plus, nine)], glyphs) == []
+
+
+def test_a_variable_with_a_script_may_follow_another_but_a_note_call_ends_an_italic_word():
+    def atom(c, x0, x1, sub="", sup=""):
+        a = pdf2md.Atom("glyph", glyph(c, x0, x1, 325.4, font="Palatino-Italic"))
+        a.sub = [pdf2md.Atom("glyph", glyph(sub, x1, x1 + 3.8, 327.0, 7.6, "Palatino-Roman"))] if sub else []
+        a.sup = [pdf2md.Atom("glyph", glyph(sup, x1, x1 + 3.8, 321.4, 7.6, "Palatino-Roman"))] if sup else []
+        a.x1 = x1 + 3.8 if sub or sup else x1
+        return a
+
+    # "m₁v₁²", Adams p. 73: the m carries an index, it is no letter of a word.
+    assert pdf2md.atom_kind([atom("m", 100, 107.8, sub="1"), atom("v", 111.6, 116.6, "1", "2")], 1) == "math"
+    # "_al_³": the note's call hangs on the last letter of an italic word.
+    assert pdf2md.atom_kind([atom("a", 100, 105), atom("l", 105, 108, sup="3")], 1) == "prose"
+
+
+def test_an_upright_letter_against_a_symbol_is_the_formulas_and_a_wide_gap_ends_one():
+    def atoms(*specs):
+        return [pdf2md.Atom("space", glyph(" ", x0, x1, 232.4, font="Palatino-Roman")) if c == " "
+                else pdf2md.Atom("glyph", glyph(c, x0, x1, 232.4, font=font)) for c, x0, x1, font in specs]
+
+    # "α ± iωd" (Adams, p. 32): the imaginary unit is set upright, against the ω.
+    row = atoms(("±", 345.2, 353.0, "MTSYN"), (" ", 353.0, 355.2, "Palatino-Roman"),
+                ("i", 355.2, 358.1, "Palatino-Roman"), ("ω", 358.2, 365.2, "MTGU"))
+    assert pdf2md.atom_kind(row, 2) == "neutral"
+    # "forω": the letter ends a word.
+    word = atoms(("o", 280.0, 285.4, "Palatino-Roman"), ("r", 285.4, 289.4, "Palatino-Roman"),
+                 ("ω", 289.5, 296.5, "MTGU"))
+    assert pdf2md.atom_kind(word, 1) == "prose"
+    # "k δ = 0" and "F =", two labels 0.8 em apart (Adams, p. 31), are two formulas.
+    labels = atoms(("k", 135.0, 140.1, "WarnockPro-It"), ("δ", 140.1, 144.0, "MT-Symbol"),
+                   ("=", 152.0, 157.0, "MT-Symbol"), ("0", 160.0, 164.0, "WarnockPro"),
+                   ("F", 171.9, 176.6, "WarnockPro-It"), ("=", 179.0, 184.0, "MT-Symbol"))
+    assert [[a.base.c for a in part] for part in pdf2md.split_gaps(labels)] == [["k", "δ", "=", "0"], ["F", "="]]
