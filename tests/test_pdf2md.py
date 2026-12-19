@@ -1,4 +1,5 @@
 """Tests of pdf2md. The test PDF is made here: no real document is needed."""
+import collections
 import pathlib
 import re
 import sys
@@ -2124,3 +2125,95 @@ def test_a_heading_may_add_a_word_before_the_bookmark_title():
     assert pdf2md.find_title(lines, "linear_elastic", 0) == (1, 2)
     assert pdf2md.find_title(["**The model umat and more**"], "umat", 0) is None
     assert pdf2md.find_title(["**Chapter 1 Introduction**"], "Introduction", 0) is None
+
+
+def test_a_heading_run_into_its_paragraph_takes_its_bookmark_before_it():
+    # MMPDS sets its headings at the start of their paragraph, in small capitals.
+    paragraph = ("4.1.7 OBSOLETE ALLOYS, TEMPERS, AND PRODUCT FORMS – Table 4.1.7 includes a summary "
+                 "of the magnesium alloys that have been removed from the Handbook.")
+    lines = ["A paragraph of 4.1.6.", paragraph, "Table 4.1.7 Obsolete Alloys, Tempers, and Product Forms"]
+    assert pdf2md.find_title(lines, "4.1.7 Obsolete Alloys, Tempers, and Product Forms", 0) == (1, 1)
+    marked, missing = pdf2md.mark_headings("\n".join(lines), [(5, "4.1.7 Obsolete Alloys, Tempers, and Product Forms")])
+    assert marked[:3] == ["A paragraph of 4.1.6.", 5, paragraph] and missing == []
+    assert pdf2md.find_title(["5.1.3 MANUFACTURING CONSIDERATIONS —Comments relating"],
+                             "5.1.3 Manufacturing Considerations", 0) == (0, 0)
+    # A title quoted in running text, or followed by more words, is not a heading.
+    assert pdf2md.find_title(["See 4.1.7 Obsolete Alloys – below."], "4.1.7 Obsolete Alloys", 0) is None
+    assert pdf2md.find_title(["Joining Methods for thin sheet – none."], "Joining Methods", 0) is None
+
+
+def test_a_value_the_columns_cut_in_two_is_whole_again():
+    # MMPDS centres a value over an A and a B column; the direct reading cuts it at their boundary.
+    table = "\n".join([
+        "|Thickness, in … |0.016-|0.062|0.063-|0.249|",
+        "|---|---|---|---|---|",
+        "|Basis … |A|B|A|B|",
+        "|L … |6|7|6|8|",
+        "|E, 10<sup>3 </sup>ksi … ||6|.5||",
+        "|Specification … |AMS|4377|||",
+        "|Thickness, in … |0.0<br>0.0|15-<br>79|0.0<br>1|80-<br>2|"])
+    words = collections.Counter("Thickness, in. 0.016-0.062 0.063-0.249 Basis A B A B L 6 7 6 8 E, 103 ksi 6.5 "
+                                "Specification AMS 4377 Thickness, in. 0.015- 0.079 0.080- 0.187".split())
+    assert pdf2md.join_cut_words(table, words).split("\n") == [
+        "|Thickness, in … |0.016-0.062||0.063-0.249||",
+        "|---|---|---|---|---|",
+        "|Basis … |A|B|A|B|",
+        "|L … |6|7|6|8|",
+        "|E, 10<sup>3 </sup>ksi … ||6.5|||",
+        "|Specification … |AMS|4377|||",
+        "|Thickness, in … |0.015-<br>0.079||0.0<br>1|80-<br>2|"]
+
+
+def test_a_greek_letter_that_names_a_quantity_does_not_send_a_table_to_a_model():
+    for cell in ("|ω, lb/in.<sup>3 </sup> … |0.0639|", "|Physical Properties:<br>ω, lb|", "|ρ|Mass density|"):
+        assert not pdf2md.MATH_GREEK_RE.search(cell), cell
+    for cell in ("|υr= υ<br>υ0|", "|heat capacity (_ρCp_)|", "|small deformation **_ϵ_**–**_σ_**|", "|1 + ν|"):
+        assert pdf2md.MATH_GREEK_RE.search(cell), cell
+
+
+def test_invisible_text_over_a_picture_of_the_page_is_an_ocr_layer():
+    picture = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 40), False)
+    for image, mode, layer in ((True, 3, True), (True, 0, False), (False, 3, False)):
+        doc = pymupdf.open()
+        page = doc.new_page()
+        if image:
+            page.insert_image(page.rect, pixmap=picture)
+        page.insert_text((72, 100), "Repeat this experiment with Fig. 27", fontsize=11, render_mode=mode)
+        assert pdf2md.ocr_layer(page) is layer, (image, mode)
+
+
+def test_a_reading_of_an_ocr_layer_is_judged_on_the_layer_s_longer_words():
+    layer = ("Repeat this experiment with Fig. 27, clamp 7 2 and apply To to the shaft. The torque "
+             "in the shaft is To sin cot and the angle of twist of the shaft is therefore larger.")
+    expected = collections.Counter(pdf2md.all_words(layer))
+    good = ("Repeat this experiment with Fig. 27, clamp $I_2$ and apply $T_0$ to the shaft. The torque "
+            "in the shaft is $T_0 \\sin \\omega t$ and the angle of twist of the shaft is therefore larger.")
+    short = "Repeat this experiment with Fig. 27, clamp $I_2$ and apply $T_0$ to the shaft."
+    for answer, kept in ((good, True), (short, False)):
+        doc = pymupdf.open()
+        doc.new_page()
+        # The direct reading of the layer ran words together: no reading could give them back.
+        page = pdf2md.Page(1, "Repeat<sup>thisexperiment</sup> with Fig. 27, clamp<sup>7 2and</sup> apply …",
+                           reason=pdf2md.OCR_LAYER, expected=expected, ocr_layer=True)
+        assert pdf2md.garbled(page)
+        pdf2md.read_with_models(doc, [page], pdf2md.MODELS, lambda model, png: (answer, False), 150,
+                                lambda message: None)
+        assert (page.reader == "glm-ocr") is kept, page.notes
+    # The same reading of a page whose text is the PDF's own loses its numbers: rejected.
+    doc = pymupdf.open()
+    doc.new_page()
+    page = pdf2md.Page(1, layer, reason="reading requested", expected=expected)
+    pdf2md.read_with_models(doc, [page], pdf2md.MODELS, lambda model, png: (good, False), 150, lambda message: None)
+    assert page.reader == "pdf"
+
+
+def test_a_running_head_the_reading_leaves_out_does_not_count_as_lost():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 60), "42 ONE DEGREE OF FREEDOM", fontsize=11)
+    page.insert_text((72, 100), "Repeat this experiment with Fig. 27.", fontsize=11)
+    page.insert_text((72, 120), "Then the shaft at the section A.", fontsize=11)
+    missing = pdf2md.all_words("42 ONE DEGREE OF FREEDOM section")
+    assert pdf2md.running_lines(page, missing) == collections.Counter(pdf2md.all_words("42 ONE DEGREE OF FREEDOM"))
+    # A line the reading keeps in part is not a running head it left out.
+    assert pdf2md.running_lines(page, ["degree", "freedom"]) == collections.Counter()

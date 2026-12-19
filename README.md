@@ -112,6 +112,8 @@ guide/
   a gap between them.
 - An underscore LaTeX draws as a rule rather than a character, which the direct reading takes
   for a strikethrough ("linear ~~e~~ lastic"), is put back: "linear_elastic".
+- A heading set at the start of its paragraph ("4.1.7 OBSOLETE ALLOYS – Table 4.1.7
+  includes…") takes its bookmark just before that paragraph, which stays whole.
 - Running headers and footers are dropped: a line that recurs from page to page, a page
   number, the name of the current section. Whatever else the layout takes for a header or a
   footer, such as a caption at the foot of a page, is kept.
@@ -121,6 +123,8 @@ guide/
   ("|Card 2.T|his card is r|equired.|") or leaves hyphenated across the lines of a cell are
   mended against the words the PDF gives there. A row whose cells hold several lines is rebuilt
   from the lines of the PDF it is made of: a sentence in one cell, a row of values in its columns.
+  A value centred over two columns and cut at their boundary ("|6|.5|") is whole again in the
+  first.
 - **Nothing is ever deleted** in the output folder, even with `--overwrite`.
 
 ## How models are used
@@ -138,7 +142,9 @@ guide/
   layout boxed together, it goes back between them. A line of text the layout took for a
   formula ("EQ.2.0: Linear hardening") is the PDF's, without a model. A
   reading that still loses a sentence sends the whole page to the model.
-- **Tables** that carry symbols are reread by the formula model. The reading replaces the
+- **Tables** that carry formulas are reread by the formula model: a Greek letter next to an
+  operator or set in italics counts, not one that names a quantity (ω for a density in a table
+  of values). The reading replaces the
   PDF's table only if it has the same shape, every number of the PDF, and loses at most
   10 % of its words. Failing that, its rows with formulas replace the PDF's one by one, each
   only if it has as many cells and keeps the words of its row.
@@ -149,6 +155,11 @@ guide/
   the reading loses more than 10 % of its words, or a single number. An equation number the
   reading lost is put back from the PDF when the page has as many numbers as formulas;
   otherwise the report names it.
+- **Scans with an OCR layer** (invisible text over a picture of the page) whose direct
+  reading loses several words are read whole by the formula model. The layer is only an old
+  reading of the image ("7" for "I"): the reading is kept unless it loses more than 10 % of
+  the layer's words of three letters or more, a running head it leaves out aside; a lost
+  number does not reject it.
 
 Readings are cached: an interrupted conversion, run again with the same command, resumes
 without calling the model for pages already read. A cache that cannot be written (a full
@@ -188,7 +199,8 @@ The model must accept images, and must be named with `--formula-model` or `--sca
 The "Conversion" section of the entry note lists the pages to check: those read by a
 model, those where PDF words are missing (with the words), unread pages, and bookmarks not
 found. Pages that lose several words (of three letters or more) are given as an
-`--ocr-pages` option, to have a model read them whole in a second run. `--review DIR` adds `review.html`, each flagged page next to its conversion, and
+`--ocr-pages` option, to have a model read them whole in a second run; a page whose whole
+reading was already rejected is not. `--review DIR` adds `review.html`, each flagged page next to its conversion, and
 `report.json` for a program. Keep that folder outside a synced vault.
 
 <p align="center">
@@ -205,7 +217,8 @@ the pages read by a model against the PDF.
   `--ocr-pages` sends its page to the model.
 - Two consecutive tables without ruling lines stay merged.
 - A PDF without bookmarks gives a single file.
-- The figures of a scanned page are not extracted.
+- The figures of a scanned page are not extracted, nor are those of a scan with an OCR
+  layer read whole; its captions may be lost with them.
 
 ## Formula bench
 

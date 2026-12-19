@@ -113,6 +113,8 @@ guide/
   laisse un écart entre eux.
 - Un trait bas que LaTeX dessine comme un filet et non comme un caractère, et que la lecture
   directe prend pour un barré (« linear ~~e~~ lastic »), est rétabli : « linear_elastic ».
+- Un titre composé en tête de son paragraphe (« 4.1.7 OBSOLETE ALLOYS – Table 4.1.7
+  includes… ») reçoit son signet juste avant ce paragraphe, qui reste entier.
 - Les en-têtes et pieds de page courants sont retirés : une ligne qui revient de page en
   page, un numéro de page, le nom de la section en cours. Tout ce que la mise en page prend
   d'autre pour un en-tête ou un pied de page, comme une légende en bas de page, est gardé.
@@ -123,7 +125,8 @@ guide/
   (« |Card 2.T|his card is r|equired.| ») ou laisse coupés en fin de ligne d'une cellule sont
   réparés d'après les mots que le PDF y donne. Une ligne dont les cellules tiennent sur
   plusieurs lignes est refaite d'après les lignes du PDF qui la composent : une phrase dans une
-  cellule, une ligne de valeurs dans ses colonnes.
+  cellule, une ligne de valeurs dans ses colonnes. Une valeur centrée sur deux colonnes et
+  coupée à leur frontière (« |6|.5| ») est recollée dans la première.
 - **Rien n'est jamais effacé** dans le dossier de sortie, même avec `--overwrite`.
 
 ## Le recours aux modèles
@@ -142,7 +145,9 @@ guide/
   déjà n'est ni cherchée dans la lecture, ni répétée dedans ; entre deux formules que la mise
   en page a réunies, elle revient entre elles. Une ligne de texte que la mise en page a prise
   pour une formule (« EQ.2.0: Linear hardening ») reste celle du PDF, sans modèle. Une lecture qui perd encore une phrase fait lire la page entière.
-- **Les tableaux à symboles** sont relus par le modèle des formules. Sa lecture ne remplace
+- **Les tableaux à formules** sont relus par le modèle des formules : une lettre grecque
+  voisine d'un opérateur ou composée en italique compte, pas celle qui nomme une grandeur
+  (ω pour une masse volumique dans un tableau de valeurs). Sa lecture ne remplace
   le tableau du PDF que si elle en garde la forme, tous les nombres, et au moins 90 % des
   mots. À défaut, ses lignes à formules remplacent celles du PDF une à une, chacune seulement
   si elle a autant de cellules et garde les mots de sa ligne.
@@ -153,6 +158,11 @@ guide/
   garde le texte du PDF si la lecture en perd plus de 10 % des mots, ou un seul nombre. Un
   numéro d'équation que la lecture a perdu est repris du PDF quand la page a autant de
   numéros que de formules ; sinon, le compte rendu le signale.
+- **Les scans à couche OCR** (un texte invisible posé sur l'image de la page) dont la lecture
+  directe perd plusieurs mots sont lus entiers par le modèle des formules. La couche n'est
+  qu'une ancienne lecture de l'image (« 7 » pour « I ») : la lecture est gardée sauf si elle
+  perd plus de 10 % des mots de trois lettres ou plus de la couche, titre courant omis mis à
+  part ; un nombre perdu ne la fait pas rejeter.
 
 Les lectures sont mises en cache : une conversion interrompue, relancée avec la même
 commande, reprend sans rappeler le modèle pour les pages déjà lues. Un cache impossible à
@@ -193,7 +203,7 @@ La section « Conversion » de la note d'entrée liste les pages à vérifier : 
 un modèle, celles où manquent des mots du PDF (avec ces mots), les pages non lues, et les
 signets introuvables. Les pages qui perdent plusieurs mots (de trois lettres ou plus) sont
 données sous la forme d'une option `--ocr-pages`, pour les faire lire en entier par un
-modèle à une seconde passe.
+modèle à une seconde passe ; une page dont la lecture entière a déjà été rejetée ne l'est pas.
 `--review DIR` y ajoute `review.html`, qui montre chaque page signalée
 à côté de sa conversion, et `report.json`, destiné à un programme. Gardez ce dossier hors
 d'un coffre synchronisé.
@@ -212,7 +222,8 @@ manquante : relisez en regard du PDF les pages lues par un modèle.
   PDF la donne ; `--ocr-pages` confie alors sa page au modèle.
 - Deux tableaux consécutifs sans filets restent réunis.
 - Un PDF sans signets donne un seul fichier.
-- Les figures d'une page scannée ne sont pas extraites.
+- Les figures d'une page scannée ne sont pas extraites, ni celles d'un scan à couche OCR lu
+  entier ; ses légendes peuvent se perdre avec elles.
 
 ## Banc des formules
 

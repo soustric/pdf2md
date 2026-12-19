@@ -44,11 +44,12 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.26"
+__version__ = "0.9.28"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
 SCAN_COVER = 0.5  # share of the page an image must cover for a barely written page to be a scan
+OCR_HIDDEN = 0.9  # share of a page's characters that must be invisible for its text to be an OCR layer
 MAX_LOSS = 0.10  # share of the PDF's words a model may lose before its reading is rejected
 BATCH = 25  # pages read at once: bounds memory and gives progress
 # A dense page rendered at 150 dpi costs nearly 2800 input tokens: Ollama's default
@@ -59,6 +60,7 @@ NUM_PREDICT = 8000
 # The bench switches it on to measure that (bench.py measure --think).
 THINK = False
 UNREAD = "unread"
+OCR_LAYER = "OCR layer of a scan"  # why a page whose OCR layer the direct reading garbles is read whole
 MODELS = {"formulas": "glm-ocr", "scan": "qwen3.6:35b"}  # Ollama's
 # Services that speak OpenAI's API (/chat/completions): address, variable that holds the key.
 SERVICES = {
@@ -151,6 +153,11 @@ GREEK.update(zip("sigma tau upsilon phi chi psi omega".split(), "στυφχψω"
 GREEK.update(varepsilon="ε", vartheta="θ", varpi="π", varrho="ρ", varsigma="σ", varphi="φ")
 LATEX_GREEK_RE = re.compile(r"\\(" + "|".join(sorted(GREEK, key=len, reverse=True)) + r")(?![A-Za-z])", re.I)
 GREEK_RE = re.compile("[\u0370-\u03FF]")
+# A Greek letter in a formula: next to an operator, over a flattened fraction ("υr= υ<br>υ0"),
+# or set in italics as math. Upright and alone, it names a quantity in words: "ω, lb/in.3".
+_OPERATOR = "[=+\\-\u2212\u00b1\u00d7/^\u2264\u2265]"
+MATH_GREEK_RE = re.compile(r"[\u0370-\u03FF]\s*(?:" + _OPERATOR + r"|<br>)|" + _OPERATOR + r"\s*[\u0370-\u03FF]"
+                           r"|_(?=[^_|\s])[^_|]*[\u0370-\u03FF][^_|]*_")
 # Formulas a model delimits the LaTeX way. A backslash before the bracket
 # (a line break followed by spacing) does not open a formula.
 INLINE_MATH_RE = re.compile(r"(?<!\\)\\\((.+?)(?<!\\)\\\)", re.S)
@@ -183,6 +190,7 @@ class Page:
     notes: list = dataclasses.field(default_factory=list)
     missing: list = dataclasses.field(default_factory=list)  # PDF words absent from the converted text
     failed: bool = False  # a model should have read it and did not answer
+    ocr_layer: bool = False  # its text is the invisible OCR layer of a scan, not the PDF's own
 
 
 @dataclasses.dataclass
@@ -781,6 +789,40 @@ def mend_table(markdown, known):
     return "\n".join(out)
 
 
+def join_cut_words(markdown, words):
+    """A table of the direct reading where a word the columns cut in two is whole again.
+
+    A value centred over two columns is cut at their boundary: "|6|.5|", "|0.016-|0.062|"
+    (MMPDS, where each thickness heads an A and a B column). The word check cannot see it:
+    "6.5" and "6 .5" are the same words to it. Two pieces are joined when the PDF gives the
+    word they make more often than the table does; the word goes into the first cell. Two
+    cells of as many lines join line by line: "|0.0<br>0.0|15-<br>79|" is "0.015-<br>0.079".
+    `words` counts the PDF's words in the table's box, as PyMuPDF cuts them.
+    """
+    rows = [line[1:-1].split("|") if line.startswith("|") and line.endswith("|") and not set(line) <= set("|-: ")
+            else None for line in markdown.split("\n")]
+    found = collections.Counter(token for cells in rows if cells for cell in cells
+                                for token in cell.replace("<br>", " ").split())
+    out = []
+    for line, cells in zip(markdown.split("\n"), rows):
+        if cells:
+            for k in range(len(cells) - 1):
+                lefts, rights = cells[k].split("<br>"), cells[k + 1].split("<br>")
+                if len(lefts) != len(rights) or any(not l.strip() or not r.strip() or " " in r.strip()
+                                                    for l, r in zip(lefts, rights)):
+                    continue
+                pairs = [(l.split()[-1], r.strip()) for l, r in zip(lefts, rights)]
+                joined = collections.Counter(l + r for l, r in pairs)
+                if all(words[word] >= found[word] + n for word, n in joined.items()):
+                    found += joined
+                    found -= collections.Counter(piece for pair in pairs for piece in pair)
+                    cells[k] = "<br>".join(l.rstrip() + r.strip() for l, r in zip(lefts, rights))
+                    cells[k + 1] = ""
+            line = "|" + "|".join(cells) + "|"
+        out.append(line)
+    return "\n".join(out)
+
+
 def monospaced_lines(page, bbox):
     """The lines of a zone, spaces kept, if all its text is in a monospaced font; else None."""
     rect, lines = pymupdf.Rect(bbox), []
@@ -874,12 +916,15 @@ def separate_tables(page, chunk):
             expected = box_words(page, box["bbox"])
             words = [w for w in page.get_text("words") if in_boxes(w, [box["bbox"]])]
             known = Glossary([w[4] for w in words], expected, text_lines(words))
-            mended = mend_table(raw, known)
-            if mended != raw:
+            whole = join_cut_words(raw, collections.Counter(w[4] for w in words))
+            mended = mend_table(whole, known)
+            if mended != whole:
                 lost = [sum((expected - collections.Counter(all_words(repair_math(candidate)))).values())
-                        for candidate in (raw, mended)]
+                        for candidate in (whole, mended)]
                 if lost[1] < lost[0]:
-                    text, raw = text[:start] + mended + text[end:], mended
+                    whole = mended
+            if whole != raw:
+                text, raw = text[:start] + whole + text[end:], whole
             tables.append((formula_zone(box, chunk["page_boxes"], page.rect), raw, box["bbox"]))
     return text, tables
 
@@ -1072,9 +1117,11 @@ def read_native(doc, numbers, image_dir, slug, dpi, log):
                         page.expected += collections.Counter(all_words(
                             " ".join(part for kind, part in parts if kind == "text")))
             for key, (zone, raw, bbox) in enumerate(tables):
-                # Only a table that carries symbols is worth rereading: the direct reading
-                # flattens its fractions. A table of words, it already gets right.
-                if repair_math(raw) != raw or GREEK_RE.search(raw):
+                # Only a table that carries formulas is worth rereading: the direct reading
+                # flattens its fractions. A table of words, it already gets right. A model reads
+                # a table of values (MMPDS) with merged cells, which are refused: eleven tables of
+                # sixty pages, read for nothing because "ω" names the density.
+                if repair_math(raw) != raw or MATH_GREEK_RE.search(raw):
                     page.table_boxes[key] = (zone, LEADERS_RE.sub(" … ", repair_math(raw)).strip(),
                                              box_words(doc[number - 1], bbox))
             margins = any(box["class"] in {"page-header", "page-footer"} for box in chunk["page_boxes"])
@@ -1470,13 +1517,15 @@ def clean_model_output(text):
     return INLINE_MATH_RE.sub(lambda match: f"${match.group(1).strip()}$", text)
 
 
-def unfaithful(missing, total):
+def unfaithful(missing, total, numbers=True):
     """Why a reading that lacks the PDF words `missing`, out of `total`, cannot replace the PDF's text.
 
     Returns (kind, reason), or ("", "") if it can. A number cannot be lost: a wrong value costs
     only one word in two hundred, ".42788" read as "4.2788", and would pass under the threshold.
+    Against an OCR layer (`numbers` false), a lost number does not count: the layer's numbers
+    are its misreadings ("7" for "I") as often as the page's.
     """
-    numbers = [word for word in missing if word.isdigit()]
+    numbers = [word for word in missing if word.isdigit()] if numbers else []
     if numbers:
         return "unfaithful", "it lacks " + ("the numbers " if len(numbers) > 1 else "the number ") + " ".join(numbers[:6])
     if total and len(missing) / total > MAX_LOSS:
@@ -1493,6 +1542,21 @@ def lost_words(native, model_text):
     expected = collections.Counter(all_words(native))
     missing = expected - collections.Counter(all_words(model_text))
     return sorted(missing.elements()), sum(expected.values())
+
+
+def running_lines(pdf_page, missing):
+    """The words of the page's first and last lines when a reading lacks the whole line.
+
+    A model leaves out the running head and the folio ("42 ONE DEGREE OF FREEDOM"); against an
+    OCR layer, where nothing marks them as such, they would count as lost words.
+    """
+    lines = text_lines(pdf_page.get_text("words"))
+    lacking, out = collections.Counter(missing), collections.Counter()
+    for _, line in lines[:1] + lines[-1:]:
+        words = collections.Counter(all_words(" ".join(word[4] for word in line)))
+        if words and not words - lacking:
+            out |= words
+    return out
 
 
 def drop_unknown_images(page, sources):
@@ -2429,7 +2493,17 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
             if text:
                 page.text, page.reader = text, model
             continue
-        kind, reason = unfaithful(*lost_words(page.text, text))
+        missing, total = lost_words(page.text, text)
+        if page.ocr_layer and page.expected is not None:
+            # The direct reading of an OCR layer runs its words together ("intheshaftk"), which
+            # no reading can give back: the measure is the layer's own words, those of three
+            # letters or more. The shorter ones are mostly its reading of formulas as letters
+            # ("cot" for "ωt", "mx"), which a model writes in LaTeX.
+            lacking = page.expected - collections.Counter(all_words(text))
+            running = running_lines(pdf_page, list(lacking.elements()))
+            missing = long_words((lacking - running).elements())
+            total = len(long_words((page.expected - running).elements()))
+        kind, reason = unfaithful(missing, total, numbers=not page.ocr_layer)
         if kind:
             page.notes.append(f"reading by {model} rejected, {reason}: PDF text kept")
             continue
@@ -2461,7 +2535,11 @@ def code_lines(lines):
 
 
 def find_title(lines, title, start):
-    """Looks for a bookmark's title from line `start` on. Returns (start, end) or None."""
+    """Looks for a bookmark's title from line `start` on. Returns (start, end) or None.
+
+    The lines from start to end are the title; an empty range is where a title run into its
+    paragraph begins.
+    """
     key = norm(title)
     if not key:
         return None
@@ -2496,6 +2574,12 @@ def find_title(lines, title, start):
         if (wanted and HEADING_RE.match(lines[i]) and words[-len(wanted):] == wanted
                 and len(words) - len(wanted) <= 1):
             return i, i + 1
+    # A heading run into its paragraph: "4.1.7 OBSOLETE ALLOYS, TEMPERS, AND PRODUCT FORMS – Table
+    # 4.1.7 includes…" (MMPDS). The bookmark goes before the paragraph, which stays whole: (i, i).
+    run_in = re.compile(r"[*_\s]*" + r"\s+".join(map(re.escape, title.split())) + r"[*_]*(?:\s*[—–:]|\s+-\s)", re.I)
+    for i, _ in texts:
+        if run_in.match(lines[i]):
+            return i, i
     near = [(similarity(key, text), i) for i, text in texts if 0.7 < len(text) / len(key) < 1.4]
     if near and max(near)[0] >= 0.85:
         return max(near)[1], max(near)[1] + 1
@@ -2697,6 +2781,19 @@ def convert(pdf, out=None, level=1, pages=None, ocr_pages=None, ocr=None, models
         doc.close()
 
 
+def ocr_layer(pdf_page):
+    """Whether the page's text is the OCR layer of a scan: invisible text over a picture of the page.
+
+    Such a text is only an old reading of the image (Den Hartog, Mechanical Vibrations: "7" for
+    every "I", "cot" for "ωt"), not what the page prints.
+    """
+    traces = pdf_page.get_texttrace()
+    chars = sum(len(trace["chars"]) for trace in traces)
+    hidden = sum(len(trace["chars"]) for trace in traces if trace["type"] == 3)  # 3: render mode "invisible"
+    covered = max((abs(pymupdf.Rect(info["bbox"]) & pdf_page.rect) for info in pdf_page.get_image_info()), default=0)
+    return bool(chars) and hidden >= OCR_HIDDEN * chars and covered >= SCAN_COVER * abs(pdf_page.rect)
+
+
 def classify(pdf_page):
     """"text", "scan" (a large image, barely any text) or "blank"."""
     if len(pdf_page.get_text().strip()) >= MIN_CHARS:
@@ -2710,6 +2807,17 @@ def classify(pdf_page):
     if pdf_page.get_image_info() or pdf_page.get_drawings():
         return "scan"  # a figure without text: only a model can read it
     return "blank"
+
+
+def long_words(words):
+    """The words of three letters or more: shorter ones are mostly an OCR's or a layout's noise."""
+    return [word for word in words if len(re.sub(r"[\W\d_]", "", word)) >= 3]
+
+
+def garbled(page):
+    """Whether the direct reading of a page loses words enough for a model to read it whole."""
+    missing = page.expected - collections.Counter(all_words(page.text))
+    return len(long_words(missing.elements())) >= REREAD_WORDS
 
 
 def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, log, zones=True, review=None, tables=True):
@@ -2739,11 +2847,17 @@ def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, l
             by_number[number] = Page(number, "", notes=["blank page"])
         ordered = [by_number[n] for n in numbers]
         for page in ordered:
+            if page.reader == "pdf" and page.expected is not None:
+                page.ocr_layer = ocr_layer(doc[page.number - 1])
             # The request comes before detected formulas: it is the one that gets the whole page,
             # the only way to catch an inline formula the layout did not see.
             if page.reader == "pdf" and page.number in forced and kinds[page.number] != "blank":
                 # On a blank page, a model can only invent: it stays flagged, nothing more.
                 page.reason = "reading requested"
+            elif page.reader == "pdf" and page.ocr_layer and garbled(page):
+                # The direct reading of an OCR layer runs words together and lifts them into
+                # superscripts; a model reads the image itself.
+                page.reason = OCR_LAYER
             elif page.reader == "pdf" and page.formula_boxes:
                 page.reason = "formulas"
             elif page.reader == "pdf" and page.table_boxes and zones and tables:
@@ -2758,9 +2872,10 @@ def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, l
             if missing:
                 page.notes.append(f"{len(missing)} PDF word(s) missing from the converted text: "
                                   + " ".join(missing[:12]) + (" …" if len(missing) > 12 else ""))
-            # A page already read whole by a model would only be read the same way again.
-            words = [word for word in missing if len(re.sub(r"[\W\d_]", "", word)) >= 3]
-            if len(words) >= REREAD_WORDS and (page.reader == "pdf" or page.reason.endswith("read one by one")):
+            # A page already read whole by a model, or whose whole reading was rejected, would
+            # only be read the same way again.
+            if len(long_words(missing)) >= REREAD_WORDS and page.reason not in ("reading requested", OCR_LAYER) and (
+                    page.reader == "pdf" or page.reason.endswith("read one by one")):
                 report.reread.append(page.number)
 
         on_page = collections.defaultdict(list)
