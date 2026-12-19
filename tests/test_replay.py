@@ -26,6 +26,13 @@ def test_the_text_of_each_page_comes_from_the_page_markers(tmp_path):
     assert replay.pages_of(tmp_path) == {3: "# A\n\n\nthree", 4: "four\n\n# B\n\n\nmore"}
 
 
+def test_a_marker_that_ends_a_line_opens_its_page_after_it(tmp_path):
+    # A sentence that runs on from one page to the next: its marker ends the line the page cuts.
+    (tmp_path / "1 - A.md").write_text("# A\n\n<!-- p. 3 -->\n\nthree runs on <!-- p. 4 -->\nonto four\n",
+                                       encoding="utf-8")
+    assert replay.pages_of(tmp_path) == {3: "# A\n\n\nthree runs on", 4: "onto four"}
+
+
 def snap(version, notes, text, readers=None, failed=()):
     return {"pdf": "a.pdf", "pages": "1-3", "version": version, "misplaced": [], "failed": list(failed),
             "readers": readers or {}, "notes": notes, "text": text}

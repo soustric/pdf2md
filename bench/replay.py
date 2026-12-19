@@ -56,8 +56,11 @@ def pages_of(folder):
         # The heading that opens a note goes with the page its first marker names.
         page, held = None, []
         for line in note.read_text(encoding="utf-8").split("\n"):
-            marker = re.fullmatch(r"<!-- p\. (\d+) -->", line)
+            # A marker ends the line of a sentence that runs on from one page to the next.
+            marker = re.search(r"(?:^| )<!-- p\. (\d+) -->$", line)
             if marker:
+                if marker.start():
+                    (texts[page] if page is not None else held).append(line[:marker.start()])
                 page = int(marker.group(1))
                 texts[page] += held
                 held = []

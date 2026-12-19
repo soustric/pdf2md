@@ -31,7 +31,8 @@ raison d'un fichier par chapitre, prêt pour [Obsidian](https://obsidian.md) ou 
 - **Un modèle de vision ne lit que ce que le texte ne donne pas** : formules, tableaux à
   symboles, pages scannées. En local avec Ollama, ou par un service compatible OpenAI.
 - **La conversion se vérifie elle-même** : chaque mot du PDF absent du résultat est signalé,
-  de même que chaque page lue par un modèle.
+  de même que chaque mot qu'ajoute la lecture d'une page entière par un modèle, et chaque
+  page lue par un modèle.
 
 ## Comment ça marche
 
@@ -53,7 +54,8 @@ uv run pdf2md.py guide.pdf
 ```
 
 Sinon : `pip install -r requirements.txt`, puis `python pdf2md.py guide.pdf`. Python 3.11 ou
-plus récent : pymupdf4llm l'exige.
+plus récent : pymupdf4llm l'exige. pymupdf4llm et PyMuPDF sont fixés à la version testée : une
+nouvelle version change le texte, elle n'entre qu'après une comparaison avec `bench/replay.py`.
 
 Les modèles ne servent qu'aux formules et aux pages scannées :
 
@@ -108,10 +110,20 @@ guide/
   images/
 ```
 
-- `<!-- p. 78 -->` repère chaque page du PDF, pour retrouver l'original.
+- `<!-- p. 78 -->` repère chaque page du PDF, pour retrouver l'original. Quand une phrase
+  court d'une page à la suivante, le repère termine la ligne qu'il coupe, pour que le
+  paragraphe reste entier.
+- Un paragraphe que la mise en page a coupé en deux au sein d'une page, là où une ligne porte
+  des signes plus hauts comme les flèches des vecteurs, est recollé quand sa première partie
+  s'arrête sans finir sa phrase et que la seconde continue par une minuscule, juste en dessous.
 - Les mots qu'une justification serrée a collés (« asimultaneouspair » : un PDF produit par
   TeX n'écrit pas d'espace, il décale seulement le mot suivant) sont séparés là où le PDF
   laisse un écart entre eux.
+- Le texte qui suit un indice placé plus bas en début de ligne (« D » puis « AB ») est marqué
+  en exposant par MuPDF, et la lecture directe en colle les mots
+  (« <sup>becausethesetwovectorshavedifferentdirections</sup> »). Composé aussi grand que le
+  texte de la page et sur la ligne de base de sa ligne, il redevient du texte, avec les espaces
+  du PDF. Un vrai exposant est plus petit, et le reste.
 - Un trait bas que LaTeX dessine comme un filet et non comme un caractère, et que la lecture
   directe prend pour un barré (« linear ~~e~~ lastic »), est rétabli : « linear_elastic ».
 - Un titre composé en tête de son paragraphe (« 4.1.7 OBSOLETE ALLOYS – Table 4.1.7
@@ -156,14 +168,24 @@ guide/
   sans modèle.
 - **Les pages scannées** sont lues entières par le modèle des scans.
 - Une page qui a du texte et qu'un modèle lit en entier (en repli, ou avec `--ocr-pages`)
-  garde le texte du PDF si la lecture en perd plus de 10 % des mots, ou un seul nombre. Un
-  numéro d'équation que la lecture a perdu est repris du PDF quand la page a autant de
-  numéros que de formules ; sinon, le compte rendu le signale.
+  garde le texte du PDF si la lecture perd plus de 10 % des mots que porte le PDF, ou un seul
+  nombre. La mesure se fait sur les mots du PDF, et non sur sa lecture directe, qui écrit les
+  indices d'une formule comme un nombre (« v 20 » pour v₀²). Un numéro d'équation que la
+  lecture a perdu est repris du PDF quand la page a autant de numéros que de formules ;
+  sinon, le compte rendu le signale. Une phrase que le modèle a écrite dans une formule
+  centrée revient dans le texte ; une formule où reste un `$` égaré est signalée dans le
+  compte rendu. Les mots de trois lettres ou plus que la lecture contient et que la page ne
+  porte pas (une phrase inventée par le modèle, un paragraphe lu deux fois, mais aussi le
+  texte d'une figure que le PDF ne porte qu'en image) sont nommés dans le compte rendu, sans
+  faire rejeter la lecture. Les figures extraites de la page reprennent place là où le modèle
+  a écrit pour elles un lien à lui, s'il en a écrit un par figure, sinon après la ligne qui
+  les précédait dans le PDF ; un lien qui ne mène nulle part laisse place à son texte.
 - **Les scans à couche OCR** (un texte invisible posé sur l'image de la page) dont la lecture
   directe perd plusieurs mots sont lus entiers par le modèle des formules. La couche n'est
   qu'une ancienne lecture de l'image (« 7 » pour « I ») : la lecture est gardée sauf si elle
   perd plus de 10 % des mots de trois lettres ou plus de la couche, titre courant omis mis à
-  part ; un nombre perdu ne la fait pas rejeter.
+  part ; un nombre perdu ne la fait pas rejeter. Ses formules ne comptent pas parmi les mots
+  qu'ajoute la lecture : la couche les lit comme des lettres.
 
 Les lectures sont mises en cache : une conversion interrompue, relancée avec la même
 commande, reprend sans rappeler le modèle pour les pages déjà lues. Un cache impossible à
@@ -201,8 +223,8 @@ Le modèle doit accepter les images, et être désigné par `--formula-model` ou
 ## Relire une conversion
 
 La section « Conversion » de la note d'entrée liste les pages à vérifier : celles lues par
-un modèle, celles où manquent des mots du PDF (avec ces mots), les pages non lues, et les
-signets introuvables. Les pages qui perdent plusieurs mots (de trois lettres ou plus) sont
+un modèle, avec les mots qu'ajoute une lecture entière, celles où manquent des mots du PDF
+(avec ces mots), les pages non lues, et les signets introuvables. Les pages qui perdent plusieurs mots (de trois lettres ou plus) sont
 données sous la forme d'une option `--ocr-pages`, pour les faire lire en entier par un
 modèle à une seconde passe ; une page dont la lecture entière a déjà été rejetée ne l'est pas.
 `--review DIR` y ajoute `review.html`, qui montre chaque page signalée

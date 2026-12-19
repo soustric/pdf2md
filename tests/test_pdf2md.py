@@ -48,6 +48,16 @@ def read(folder):
 
 # --- pure functions ----------------------------------------------------------------
 
+def test_the_versions_of_pymupdf_are_pinned_the_same_in_both_places():
+    # pymupdf4llm 2.3 changed the text of OpenStax ch. 2-3 the day after its release (99 lines,
+    # 24 more words lost): a new version comes in by decision, after bench/replay.py.
+    root = pathlib.Path(__file__).resolve().parent.parent
+    header = re.search(r"^# dependencies = \[(.*)\]$", (root / "pdf2md.py").read_text(encoding="utf-8"), re.M)
+    pinned = sorted(re.findall(r'"([^"]+)"', header.group(1)))
+    assert pinned == sorted((root / "requirements.txt").read_text(encoding="utf-8").split())
+    assert all(re.fullmatch(r"[a-z0-9_]+==\d+(\.\d+)*", spec) for spec in pinned), pinned
+
+
 
 def test_safe_name_removes_what_windows_and_obsidian_refuse():
     assert pdf2md.safe_name('Chapter 2: A/B "x" [y] #z.') == "Chapter 2 A B x y z"
@@ -383,6 +393,23 @@ def test_pdf_without_bookmarks_gives_one_file(tmp_path):
     assert report.bookmarks == 0
 
 
+def test_the_contents_start_at_the_shallowest_bookmark_and_go_down_one_step_at_a_time(tmp_path):
+    pdf = tmp_path / "guide.pdf"
+    make_simple_pdf(pdf, [[LINE], [LINE], ["Heading 2", *PARAGRAPH], ["Heading 3", *PARAGRAPH]],
+                    toc=[[1, "Part", 1], [2, "Chapter", 1], [3, "Heading 2", 3], [3, "Heading 3", 4]])
+    pdf2md.convert(pdf, tmp_path / "out", pages="3-4", level=3, log=lambda message: None)
+    # Four spaces after the blank line made a code block, whose links were no longer links.
+    assert ("## Contents\n\n- [Heading 2](1%20-%20Heading%202.md) — p. 3\n"
+            "- [Heading 3](2%20-%20Heading%203.md) — p. 4\n") in read(tmp_path / "out")["out.md"]
+    # A bookmark three levels below the one above, its parents on a page left out: six spaces
+    # under an item are a code block too.
+    pdf = tmp_path / "jump.pdf"
+    make_simple_pdf(pdf, [["Part", *PARAGRAPH], ["Deep", *PARAGRAPH], [LINE]],
+                    toc=[[1, "Part", 1], [2, "Mid", 3], [3, "Low", 3], [4, "Deep", 2]])
+    pdf2md.convert(pdf, tmp_path / "out2", pages="1-2", log=lambda message: None)
+    assert "\n- [Part](1%20-%20Part.md) — p. 1\n  - Deep — p. 2\n" in read(tmp_path / "out2")["out2.md"]
+
+
 # --- short pages, blank pages, and unexpected model outputs -------------------------
 
 
@@ -462,6 +489,37 @@ def test_a_figure_invented_by_a_model_is_dropped(tmp_path):
     assert "images/inexistant" not in text_of(tmp_path / "sortie")
     assert report.images == 0
     assert any("missing figure" in note for _, note in report.notes)
+
+
+def test_a_figure_takes_the_place_of_the_link_a_model_wrote_for_it():
+    # OpenStax p. 154: glm-ocr writes "![Figure 3.30](image)" where the figure stands. In the PDF the
+    # figure follows a formula, which the model writes in LaTeX: anchored on it, the figure went astray.
+    native = ("d. This occurs at t = 6.3 s. Therefore, the displacement is\n\n"
+              "x(6.3) = 5.0(6.3 s ) − 1\n24(6.3 s )3 = 21.1 m.\n\n![](images/g-p0001-03.png)\n\n"
+              "Figure 3.30 (a) Velocity of the motorboat as a function of time.\n\nSignificance")
+    reading = ("d. This occurs at $t = 6.3$ s. Therefore, the displacement is\n\n"
+               "$$x(6.3) = 5.0(6.3 \\text{ s}) - \\frac{1}{24}(6.3 \\text{ s})^3 = 21.1 \\text{ m}.$$\n\n"
+               "![Figure 3.30](image)\n\n(a) Velocity of the motorboat as a function of time.\n\nSignificance")
+    text, orphans = pdf2md.anchor_images(reading, native, {})
+    # Blank lines aside: the notes are written paragraph by paragraph.
+    lines = [line for line in text.split("\n") if line]
+    assert orphans == 0 and lines[1].startswith("$$x(6.3)")
+    assert lines[2:4] == ["![](images/g-p0001-03.png)", "![Figure 3.30](image)"]
+    # The link leads nowhere: it gives way to its text, the number of the figure read on the page.
+    page = pdf2md.Page(1, text, reader="glm-ocr")
+    pdf2md.drop_unknown_images(page, {"g-p0001-03.png"})
+    assert [line for line in page.text.split("\n") if line][2:5] == [lines[2], "Figure 3.30", lines[4]]
+    assert page.notes == ["link to a missing figure removed: image; its text kept: Figure 3.30"]
+    # Not as many links as figures: each figure goes after the line that preceded it in the PDF.
+    text, _ = pdf2md.anchor_images(reading.replace("![Figure 3.30](image)", "![a](image) ![b](image)"), native, {})
+    assert [line for line in text.split("\n") if line][-2:] == ["Significance", "![](images/g-p0001-03.png)"]
+
+
+def test_the_pdf_text_keeps_its_links_to_elsewhere():
+    # A guide to Markdown writes links as its examples: only a model's reading loses those that lead nowhere.
+    page = pdf2md.Page(1, "Write ![a cat](cat) for a picture.")
+    pdf2md.drop_unknown_images(page, set())
+    assert page.text == "Write ![a cat](cat) for a picture." and page.notes == []
 
 
 def test_a_model_that_returns_nothing_does_not_stop_the_conversion(tmp_path):
@@ -1082,7 +1140,11 @@ FORMULA_PAGE = "\n".join([
 
 def formula_page():
     doc = pymupdf.open()
-    doc.new_page()
+    pdf_page = doc.new_page()
+    # The page carries the words of its text, away from the formula's zone: a whole reading
+    # that gives them back adds nothing.
+    for top, line in ((80, "Relative volume:"), (200, "A figure:"), (300, "The end.")):
+        pdf_page.insert_text((72, top), line, fontsize=11)
     page = pdf2md.Page(1, FORMULA_PAGE, reason="formulas", formula_boxes={3: (100.0, 100.0, 300.0, 140.0)})
     return doc, page
 
@@ -1251,6 +1313,8 @@ def test_review_tells_a_program_and_shows_an_eye_the_flagged_pages(tmp_path):
     third = data["details"][2]
     assert (third["page"], third["reader"], third["reason"]) == (3, "qwen3.6:35b", "page without text")
     assert third["files"] == ["3 - Chapter 3 Gamma.md"] and data["details"][0]["reader"] == "pdf"
+    # A scan carries no words: a reading of it adds none.
+    assert third["added_words"] == []
     page = (review / "review.html").read_text(encoding="utf-8")
     assert 'id="p3"' in page and 'id="p1"' not in page and "1 page(s) to review out of 3" in page
     # The converted text is shown as is, without becoming HTML.
@@ -1424,6 +1488,98 @@ def test_a_page_reading_that_loses_a_number_is_rejected():
                                 lambda message: None)
         assert (page.reader == "glm-ocr") is kept
         assert kept or page.notes == ["reading by glm-ocr rejected, it lacks the numbers 16 688: PDF text kept"]
+
+
+def test_a_whole_page_reading_is_judged_on_the_words_the_pdf_carries():
+    # OpenStax p. 140: the direct reading writes v0 squared as "v 20", a number the PDF does not
+    # carry as a word. Judged on it, an excellent reading was rejected for "the number 20".
+    words = " ".join(f"mot{chr(97 + i)}" for i in range(26))
+    expected = collections.Counter(pdf2md.all_words(f"{words} the speed is at 16.688 m/s"))
+    for answer, kept in ((f"{words} the speed $v^2 = v_0^2 + 2a(x - x_0)$ is at 16.688 m/s", True),
+                         (f"{words} the speed $v^2 = v_0^2 + 2a(x - x_0)$ is at 1.6688 m/s", False)):
+        doc = pymupdf.open()
+        doc.new_page()
+        page = pdf2md.Page(1, f"{words} the speed _v_ 20 is at 16.688 m/s", reason="reading requested",
+                           expected=expected)
+        pdf2md.read_with_models(doc, [page], pdf2md.MODELS, lambda model, png: (answer, False), 150,
+                                lambda message: None)
+        assert (page.reader == "glm-ocr") is kept, page.notes
+    # A number the PDF carries is still not to be lost.
+    assert page.notes == ["reading by glm-ocr rejected, it lacks the numbers 16 688: PDF text kept"]
+
+
+def test_a_sentence_written_inside_a_displayed_formula_goes_back_to_the_text():
+    out = pdf2md.prose_out_of_displays
+    # OpenStax p. 60, read whole by glm-ocr: the sentence after the equation, inside it.
+    reading = (r"$$\vec{D}_{AB} = \vec{D}_{AD} + \vec{D}_{DB} \text{ (see Figure 2.6(c)). This means his "
+               r"displacement vector $\vec{D}_{DB}$ is the difference of two vectors:}$$")
+    assert out(reading) == (r"$$\vec{D}_{AB} = \vec{D}_{AD} + \vec{D}_{DB}$$" "\n"
+                            r"(see Figure 2.6(c)). This means his displacement vector $\vec{D}_{DB}$ is the "
+                            r"difference of two vectors:", 0)
+    # The number of the equation stays with it; a sentence alone is no formula at all.
+    assert out(r"$$a = b \text{ so $x$ holds} \tag{3}$$") == ("$$a = b \\tag{3}$$\nso $x$ holds", 0)
+    assert out(r"$$\text{where $x$ is a length}$$") == ("where $x$ is a length", 0)
+    # A word in a formula is its own: "if" stays. A dollar no rule takes apart is counted.
+    assert out(r"$$a \text{ if } b$$") == (r"$$a \text{ if } b$$", 0)
+    assert out(r"$$a = b$ and $c = d$$") == (r"$$a = b$ and $c = d$$", 1)
+    # Through a whole reading: the sentence is text again, and a stray dollar goes to the report.
+    native = ("D AB = D AD + D DB (see Figure 2.6(c)). This means his displacement vector D DB "
+              "is the difference of two vectors:")
+    for answer, text, notes in (
+            (reading, "\n(see Figure 2.6(c)). This means", []),
+            (r"$$a = b$ and $c = d$$", "$$a = b$ and $c = d$$",
+             ['1 formula(s) of the reading by glm-ocr hold a stray "$": check how they display'])):
+        doc = pymupdf.open()
+        words = native if answer == reading else "a = b and c = d"
+        doc.new_page().insert_textbox(pymupdf.Rect(72, 72, 520, 300), words, fontsize=11)
+        page = pdf2md.Page(1, words, reason="reading requested", expected=collections.Counter(pdf2md.all_words(words)))
+        pdf2md.read_with_models(doc, [page], pdf2md.MODELS, lambda model, png: (answer, False), 150,
+                                lambda message: None)
+        assert page.reader == "glm-ocr" and page.notes == notes and text in page.text, (page.notes, page.text)
+
+
+def test_the_words_a_whole_reading_adds_are_reported_and_the_reading_kept(tmp_path):
+    import json
+
+    # The word check counted only what a reading loses: a sentence the model wrote on its own
+    # passed without a word, and so would a paragraph read twice.
+    pdf = tmp_path / "guide.pdf"
+    make_simple_pdf(pdf, [PARAGRAPH])
+    invented = "A fisherman measured displacements using a laser rangefinder."
+    for number, (answer, added) in enumerate((
+            ("\n".join(PARAGRAPH + [invented]),
+             ["displacements", "fisherman", "laser", "measured", "rangefinder", "using"]),
+            ("\n".join(PARAGRAPH + PARAGRAPH[:1]),
+             ["enough", "line", "number", "ordinary", "paragraph", "text", "with", "words"]))):
+        out, review = tmp_path / f"sortie{number}", tmp_path / f"revue{number}"
+        report = pdf2md.convert(pdf, out, ocr_pages="1", ocr=lambda model, png: (answer, False), review=review,
+                                log=lambda message: None)
+        detail = json.loads((review / "report.json").read_text(encoding="utf-8"))["details"][0]
+        # Flagged, not refused: a model may rightly read the text of a figure the PDF holds as an image.
+        assert detail["reader"] == "glm-ocr" and detail["added_words"] == added
+        assert (1, f"{len(added)} word(s) of the reading by glm-ocr that the PDF does not carry: "
+                + " ".join(added)) in report.notes
+        assert answer.splitlines()[-1] in text_of(out)
+        assert (f'<p class="added">Words the PDF does not carry: {" ".join(added)}</p>'
+                in (review / "review.html").read_text(encoding="utf-8"))
+
+
+def test_a_whole_reading_adds_no_word_by_writing_the_pdf_words_its_own_way():
+    doc = pymupdf.open()
+    pdf_page = doc.new_page()
+    # The running head, which the text leaves out: the measure is every word of the page.
+    pdf_page.insert_text((72, 50), "CHAPTER 2 VECTORS", fontsize=9)
+    # As an OCR layer gives it (Den Hartog, Mechanical Vibrations): a letter misread, a word cut in two.
+    pdf_page.insert_text((72, 100), "See Kqs. 4 and 5: the induct ance of the coil.", fontsize=11)
+    reading = ("CHAPTER 2 VECTORS\n\nSee Eqs. 4 and 5: the inductance of the coil.\n\n"
+               # Markup: a link's target, an HTML tag, an environment and the columns of an array.
+               '<span style="color:red">![](image)</span>\n\n$$\\begin{array}{rcl} a &=& b \\end{array}$$')
+    assert pdf2md.added_words(reading, pdf_page) == []
+    # Letters of a formula run together: measured against a PDF's text, not against an OCR
+    # layer, which reads formulas as letters.
+    reading += "\n\n$$dPot = \\frac{M^2dx}{2GI_p}$$"
+    assert pdf2md.added_words(reading, pdf_page) == ["dpot"]
+    assert pdf2md.added_words(reading, pdf_page, ocr_layer=True) == []
 
 
 def fused_page():
@@ -2056,9 +2212,9 @@ def test_a_cache_that_cannot_be_written_is_said_once(tmp_path):
     assert len(said) == 1 and "cannot be kept" in said[0] and "--cache" in said[0]
 
 
-def glued_line(page, y, words, gap=1.2, fontsize=10):
+def glued_line(page, y, words, gap=1.2, fontsize=10, x=72):
     """Words set side by side without a space character, `gap` points apart, as TeX justifies a tight line."""
-    font, x = pymupdf.Font("helv"), 72
+    font = pymupdf.Font("helv")
     for word in words.split():
         page.insert_text((x, y), word, fontsize=fontsize, fontname="helv")
         x += font.text_length(word, fontsize) + gap
@@ -2345,6 +2501,33 @@ def test_a_conversion_sends_a_table_to_a_model_only_for_its_formulas(tmp_path):
     assert report.failed == [1] and report.reread == []
 
 
+def test_a_table_with_formulas_is_found_again_in_its_repaired_page(tmp_path):
+    # Kept before the page's repairs, "linearelastic" was looked for in a text that reads
+    # "linear elastic": the table was not found, and its formulas were never reread.
+    doc = pymupdf.open()
+    page = doc.new_page()
+    put(page, (72, 260), "Table 2. Law of the material", 11)
+    for r, (name, law) in enumerate([("Name", "Law"), ("linear elastic", "σ = E ε"), ("plastic", "σ = K εⁿ")]):
+        glued_line(page, 283 + 18 * r, name, x=76)
+        put(page, (226, 283 + 18 * r), law)
+    for r in range(4):
+        page.draw_line((72, 270 + 18 * r), (372, 270 + 18 * r))
+    for x in (72, 222, 372):
+        page.draw_line((x, 270), (x, 324))
+    pdf = tmp_path / "law.pdf"
+    doc.save(pdf)
+    tables = []
+
+    def ocr(model, png, kind=False):
+        tables.append(kind)
+        return "", False
+
+    report = pdf2md.convert(pdf, tmp_path / "out", ocr=ocr, log=lambda message: None)
+    assert tables == [pdf2md.TABLE]
+    assert not any("not found" in note for _, note in report.notes), report.notes
+    assert "|linear elastic|" in text_of(tmp_path / "out")
+
+
 def formula_pdf(path):
     doc = pymupdf.open()
     page = doc.new_page()
@@ -2391,3 +2574,118 @@ def test_images_laid_one_over_the_other_cover_the_page_once():
     assert pdf2md.classify(page) == "scan"  # a figure without text: only a model can read it
     page.insert_text((72, 700), "A", fontsize=11)
     assert pdf2md.classify(page) == "text"
+
+
+def spaced_line(page, x, y, words, fontsize=10):
+    """Words set one by one, the spaces between them in another font: each a span of its own,
+    as some typesetters leave them. Returns where the line ends."""
+    for i, word in enumerate(words.split()):
+        if i:
+            page.insert_text((x, y), " ", fontsize=fontsize, fontname="tiro")
+            x += pymupdf.get_text_length(" ", fontname="tiro", fontsize=fontsize)
+        page.insert_text((x, y), word, fontsize=fontsize, fontname="helv")
+        x += pymupdf.get_text_length(word, fontname="helv", fontsize=fontsize)
+    return x
+
+
+def test_the_text_a_lowered_subscript_lifts_is_text_again(tmp_path):
+    pdf = tmp_path / "vectors.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    spaced_line(page, 72, 100, "The displacement of the camper is drawn as an arrow, and the magnitude")
+    # The line opens with the subscript of a vector, set lower: MuPDF marks the text after it
+    # superscript, and the layout glues its words (OpenStax, University Physics).
+    page.insert_text((72, 116.7), "AB", fontsize=8, fontname="helv")
+    spaced_line(page, 84, 114, "from point A to point B is the length of the arrow, drawn to scale.")
+    end = spaced_line(page, 72, 128, "The area of a square of side a is a")
+    page.insert_text((end + 0.5, 124), "2", fontsize=7, fontname="helv")  # an exponent proper
+    spaced_line(page, 72, 142, "whatever the units in which its sides are measured.")
+    doc.save(pdf)
+    report = pdf2md.convert(pdf, tmp_path / "out", log=lambda message: None)
+    text = text_of(tmp_path / "out")
+    assert "magnitude AB from point A to point B is the length of the arrow, drawn to scale." in text
+    assert "side a is a<sup>2</sup> whatever" in text
+    assert report.notes == []
+
+
+def test_lifted_text_gets_the_spaces_of_the_pdf_back_through_the_marks_of_the_layout():
+    lifted = {"(seeFigure2.6(c)).Thismeanshis": ("(see Figure 2.6(c)). This means his", True),
+              ".WhenwesubstituteEquation2.4intoEquation": (". When we substitute Equation 2.4 into Equation", False)}
+    # Superscripts side by side are one run; the arrow of the vector after it stays a superscript.
+    assert pdf2md.unlift("**D** _DB_<sup>(see</sup><sup>**Figure2.6**(c)).Thismeanshis</sup><sup>**→**</sup> **D**",
+                         lifted) == "**D** _DB_ (see **Figure 2.6**(c)). This means his<sup>**→**</sup> **D**"
+    assert pdf2md.unlift("**Figure 2.6** shows it<sup>.Whenwesubstitute</sup><sup>**Equation2.4**into</sup>"
+                         "<sup>**Equation**</sup> **2.5**", lifted) == (
+        "**Figure 2.6** shows it. When we substitute **Equation 2.4** into **Equation** **2.5**")
+    assert pdf2md.unlift("x<sup>2</sup> and<sup>(see</sup>", lifted) == "x<sup>2</sup> and<sup>(see</sup>"
+    # "**" is one mark: after a bold of the line, the one that ends "2.4" closes.
+    assert pdf2md.respace("**Figure 2.6** and **Equation2.4**into it", {"Equation2.4into": "Equation 2.4 into"}) == (
+        "**Figure 2.6** and **Equation 2.4** into it")
+
+
+def test_a_paragraph_the_layout_cut_into_boxes_is_whole_again():
+    page = pymupdf.open().new_page()
+    parts = [("page-header", (72, 26, 132, 33), ""),
+             ("text", (72, 100, 540, 124), "If you walk from the tent to the hole, as shown \n\n"),
+             ("text", (72, 125, 540, 160), "in **Figure 2.3**, the vector is an arrow. To solve it, we \n\n"),
+             # A box that opens with an arrow lifted like a superscript comes as a footnote, in a quote.
+             ("text", (72, 163, 540, 190), "> <sup>**→**</sup> need to draw the vector **D** to scale. \n\n"),
+             ("text", (72, 200, 540, 212), "**Solution** \n\n"),
+             ("text", (72, 214, 540, 240), "the speed is constant, as the graph of its position shows, also \n\n"),
+             ("text", (72, 242, 540, 260), "**dot product** the result of the scalar multiplication of \n\n"),
+             ("picture", (72, 262, 540, 400), "\n\n"),
+             ("text", (72, 402, 540, 420), "two vectors, and so on, \n\n"),
+             ("text", (72, 422, 540, 440), "(a) 2D elements \n\n"),
+             ("text", (72, 441, 540, 455), "(b) 3D elements \n\n"),  # parts of a figure, one under the other
+             ("text", (72, 500, 540, 520), "far below the box before. \n\n"),
+             ("text", (72, 522, 290, 540), "a column that ends \n\n"),
+             ("text", (320, 542, 540, 560), "beside the next one. \n\n")]
+    text, boxes = "", []
+    for index, (kind, bbox, part) in enumerate(parts):
+        boxes.append({"index": index, "class": kind, "bbox": bbox, "pos": (len(text), len(text) + len(part))})
+        text += part
+    joined, moved = pdf2md.join_paragraphs(page, text, boxes)
+    assert joined.split("\n\n")[0] == ("If you walk from the tent to the hole, as shown in **Figure 2.3**, the vector is "
+                                       "an arrow. To solve it, we <sup>**→**</sup> need to draw the vector **D** to scale. ")
+    # A heading in bold, a term of a glossary, a figure, a gap, a part of a figure, another column:
+    # no paragraph goes on.
+    assert joined.count("\n\n") == text.count("\n\n") - 2
+    for box, (_, _, part) in list(zip(moved, parts))[4:]:
+        assert joined[box["pos"][0]:box["pos"][1]] == part
+    assert moved[1]["pos"][0] == 0 and boxes[3]["pos"] != moved[3]["pos"]  # the boxes given are not changed
+
+
+def test_what_opens_a_box_tells_whether_it_goes_on_with_the_sentence_before():
+    assert pdf2md.opens_lower("> <sup>**→**</sup> need to draw") and pdf2md.opens_lower("**2.12** to write")
+    assert pdf2md.opens_lower(", and turn it") and pdf2md.opens_lower("(a), instantaneous acceleration")
+    assert not pdf2md.opens_lower("> <sup>**→**</sup> **F** _R_ is")  # the tag is no word
+    assert not pdf2md.opens_lower("**dot product** the result") and not pdf2md.opens_lower("(b) 3D elements")
+    assert not pdf2md.opens_lower("\ufffd\ufffd\ufffd \ufffd\ufffd a")  # a font the PDF maps to nothing
+
+
+def test_a_sentence_that_runs_on_to_the_next_page_stays_one_paragraph():
+    section = pdf2md.Section(None, 1, [
+        (1, "The direction of the x-axis is given"), (1, ""),
+        (2, "by the unit vector i to the east, the direction of the"),
+        (3, "y-axis by j. A page ends a sentence here."), (3, ""),
+        (4, "and the next opens with a small letter."), (4, ""), (4, "A list ends its page without a full stop"),
+        (5, "- a list item"), (5, ""), (5, "> a quote"), (5, "")])
+    assert pdf2md.render(section, []) == (
+        "<!-- p. 1 -->\n\nThe direction of the x-axis is given <!-- p. 2 -->\n"
+        "by the unit vector i to the east, the direction of the <!-- p. 3 -->\ny-axis by j. A page ends a sentence here."
+        "\n\n<!-- p. 4 -->\n\nand the next opens with a small letter.\n\nA list ends its page without a full stop\n"
+        "<!-- p. 5 -->\n\n- a list item\n\n> a quote\n")
+    # The text of a picture stays a block.
+    assert pdf2md.render(pdf2md.Section(None, 1, [(1, "picture text<br><!-- End of picture text -->"), (1, ""),
+                                                  (2, "and a sentence.")]), []) == (
+        "<!-- p. 1 -->\n\npicture text<br><!-- End of picture text -->\n\n<!-- p. 2 -->\n\nand a sentence.\n")
+    # A page left out of the conversion, a question numbered by a letter, a sentence closed
+    # inside its brackets: no sentence runs on (OpenStax, University Physics, p. 58 to 60, 153 to 154).
+    section = pdf2md.Section(None, 1, [
+        (1, "but the direction of the new vector"), (1, ""), (3, "displacement vector from point A"), (3, ""),
+        (4, "a. From the functional form of"), (4, ""), (5, "the acceleration (as a traffic engineer would.)"),
+        (5, ""), (6, "and a new page.")])
+    assert pdf2md.render(section, []) == (
+        "<!-- p. 1 -->\n\nbut the direction of the new vector\n\n<!-- p. 3 -->\n\ndisplacement vector from point A"
+        "\n\n<!-- p. 4 -->\n\na. From the functional form of <!-- p. 5 -->\nthe acceleration (as a traffic engineer"
+        " would.)\n\n<!-- p. 6 -->\n\nand a new page.\n")

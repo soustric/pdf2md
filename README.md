@@ -30,8 +30,8 @@ chapter, ready for [Obsidian](https://obsidian.md) or any Markdown tool.
 - **The bookmarks give the structure**: headings, levels, and the split into files.
 - **A vision model reads only what the text cannot give**: formulas, tables that carry
   symbols, scanned pages. Locally through Ollama, or through an OpenAI-compatible service.
-- **The conversion checks itself**: every PDF word missing from the result, and every page
-  read by a model, is reported.
+- **The conversion checks itself**: every PDF word missing from the result, every word a
+  model's reading of a whole page adds, and every page read by a model, is reported.
 
 ## How it works
 
@@ -53,7 +53,8 @@ uv run pdf2md.py guide.pdf
 ```
 
 Otherwise: `pip install -r requirements.txt`, then `python pdf2md.py guide.pdf`. Python 3.11 or
-later: pymupdf4llm requires it.
+later: pymupdf4llm requires it. pymupdf4llm and PyMuPDF are pinned to the version tested: a new
+one changes the text, so it comes in only after a comparison with `bench/replay.py`.
 
 The models are only needed for formulas and scans:
 
@@ -107,10 +108,19 @@ guide/
   images/
 ```
 
-- `<!-- p. 78 -->` marks each page of the PDF, to find the original.
+- `<!-- p. 78 -->` marks each page of the PDF, to find the original. When a sentence runs on
+  from one page to the next, the marker ends the line it cuts, so that the paragraph stays one.
+- A paragraph the layout cut in two within a page, where a line holds taller marks such as
+  the arrows of vectors, is whole again when its first part stops without ending its sentence
+  and the second goes on with a small letter, right below it.
 - Words a tight justification glued together ("asimultaneouspair": a PDF made by TeX writes
   no space character, it only moves the next word along) are cut apart where the PDF leaves
   a gap between them.
+- Text that follows a subscript set lower at the start of a line ("D" then "AB") is marked
+  superscript by MuPDF, and the direct reading glues its words
+  ("<sup>becausethesetwovectorshavedifferentdirections</sup>"). Set as large as the text of the
+  page and on the baseline of its line, it is text again, with the spaces of the PDF. A
+  superscript proper is smaller, and stays one.
 - An underscore LaTeX draws as a rule rather than a character, which the direct reading takes
   for a strikethrough ("linear ~~e~~ lastic"), is put back: "linear_elastic".
 - A heading set at the start of its paragraph ("4.1.7 OBSOLETE ALLOYS – Table 4.1.7
@@ -153,14 +163,23 @@ guide/
   model.
 - **Scanned pages** are read whole by the scan model.
 - A page that has text and is read whole (fallback, `--ocr-pages`) keeps the PDF text if
-  the reading loses more than 10 % of its words, or a single number. An equation number the
-  reading lost is put back from the PDF when the page has as many numbers as formulas;
-  otherwise the report names it.
+  the reading loses more than 10 % of the words the PDF carries, or a single number. The
+  measure is the PDF's words, not its direct reading, which writes the indices of a formula
+  as a number ("v 20" for v₀²). An equation number the reading lost is put back from the PDF
+  when the page has as many numbers as formulas; otherwise the report names it. A sentence
+  the model wrote inside a displayed formula goes back to the text; a formula still holding
+  a stray `$` is named in the report. The words of three letters or more that the reading
+  holds and the page does not carry (a sentence the model invented, a paragraph read twice,
+  but also the text of a figure the PDF holds as an image) are named in the report, without
+  rejecting the reading. The figures extracted from the page go back where the model wrote a
+  link of its own for them, if it wrote one per figure, otherwise after the line that
+  preceded them in the PDF; a link that leads nowhere gives way to its text.
 - **Scans with an OCR layer** (invisible text over a picture of the page) whose direct
   reading loses several words are read whole by the formula model. The layer is only an old
   reading of the image ("7" for "I"): the reading is kept unless it loses more than 10 % of
   the layer's words of three letters or more, a running head it leaves out aside; a lost
-  number does not reject it.
+  number does not reject it. Its formulas do not count among the words the reading adds:
+  the layer reads them as letters.
 
 Readings are cached: an interrupted conversion, run again with the same command, resumes
 without calling the model for pages already read. A cache that cannot be written (a full
@@ -198,8 +217,8 @@ The model must accept images, and must be named with `--formula-model` or `--sca
 ## Reviewing a conversion
 
 The "Conversion" section of the entry note lists the pages to check: those read by a
-model, those where PDF words are missing (with the words), unread pages, and bookmarks not
-found. Pages that lose several words (of three letters or more) are given as an
+model, with the words a whole reading adds, those where PDF words are missing (with the
+words), unread pages, and bookmarks not found. Pages that lose several words (of three letters or more) are given as an
 `--ocr-pages` option, to have a model read them whole in a second run; a page whose whole
 reading was already rejected is not. `--review DIR` adds `review.html`, each flagged page next to its conversion, and
 `report.json` for a program. Keep that folder outside a synced vault.

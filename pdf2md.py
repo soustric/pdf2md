@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pymupdf4llm>=2.1,<3", "pymupdf>=2.1,<3"]
+# dependencies = ["pymupdf4llm==2.2", "pymupdf==2.2"]
 # ///
 """pdf2md — converts a PDF into a folder of Markdown notes.
 
@@ -44,7 +44,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.29"
+__version__ = "0.9.33"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -126,6 +126,8 @@ DEFAULT_PROMPT = (
 )
 
 IMAGE_RE = re.compile(r"!\[[^\]]*\]\(images/([^)\s]+)\)")
+# Any image link, those a model writes to the figure it sees included: "![Figure 3.30](image)".
+LINK_RE = re.compile(r"!\[([^\]]*)\]\(([^)\n]*)\)")
 RAW_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^\n]*?\.(?:png|jpe?g))\)", re.I)
 PICTURE_TEXT_RE = re.compile(r"<!-- Start of picture text -->.*?<!-- End of picture text -->", re.S)
 HEADING_RE = re.compile(r"^(#{1,6}\s|\*\*.*\*\*\s*$)")
@@ -189,6 +191,7 @@ class Page:
     expected: collections.Counter | None = None  # words the page carries, None if it has no text
     notes: list = dataclasses.field(default_factory=list)
     missing: list = dataclasses.field(default_factory=list)  # PDF words absent from the converted text
+    added: list = dataclasses.field(default_factory=list)  # words of a model's whole reading the page does not carry
     failed: bool = False  # a model should have read it and did not answer
     ocr_layer: bool = False  # its text is the invisible OCR layer of a scan, not the PDF's own
 
@@ -447,14 +450,16 @@ def with_space(marks, before):
 
     The space goes after what closes ("_pair._ The", "</sup> ") and before what opens
     ("pair. _The_", " <sub>"). An emphasis mark opens when the line before it holds an even
-    number of the same mark.
+    number of the same mark: "**" is one mark, not two ("**Equation 2.4** into"), and "****"
+    two, a bold that closes where the next opens.
     """
     if not marks:
         return " "
     closing, opening = "", ""
     line = before[before.rfind("\n") + 1:]
     for token in re.findall(r"</?su[bp]>|\*+|_+", marks):
-        closes = token.startswith("</") or (token[0] in "*_" and (line + closing).count(token[0]) % 2 == 1)
+        closes = token.startswith("</") or (
+            token[0] in "*_" and (line + closing).count("**" if token[0] == "*" else "_") % 2 == 1)
         if closes and not opening:
             closing += token
         else:
@@ -489,6 +494,140 @@ def respace(text, glued):
         # word ("ably the tasks…" after "consider-") is joined to that word in the text.
         text = re.sub(pattern, spaced_match, text)
     return text
+
+
+# MuPDF measures a line from its first span. When that is a subscript set lower ("D" then "AB"),
+# the text after it sits above that baseline and is marked superscript; pymupdf4llm then writes it
+# as such and glues its words, whose spaces are spans of their own: "<sup>becausethesetwovectors
+# havedifferentdirections:</sup>" (OpenStax, University Physics: 193 superscripts on 18 of 114 pages).
+# A superscript proper is set smaller: 0.84 of the text in that book, 0.89 in one of its boxes, 0.7 in TeX.
+LIFT_SIZE = 0.92
+SUP_RUN_RE = re.compile(r"(?:<sup>(?:(?!</?sup>).)*</sup>)+")
+
+
+def body_size(blocks):
+    """The size most of a page's text is set in, from the blocks of `get_text("dict")`; None without text."""
+    sizes = collections.Counter()
+    for line in (line for block in blocks for line in block.get("lines", [])):
+        for span in line["spans"]:
+            sizes[round(span["size"], 1)] += len(span["text"].strip())
+    return max(sizes, key=sizes.get) if sizes else None
+
+
+def lifted_runs(pdf_page):
+    """The page's runs of text marked superscript that are not, as the direct reading glues them.
+
+    Such a run is set as large as the page's text and sits on the baseline that most of its
+    line sits on. Each maps to its text as the PDF spaces it, and whether a space comes before
+    it. A run that a superscript proper of the page also spells is left out: it could be either.
+    """
+    blocks = [block for block in pdf_page.get_text("dict")["blocks"] if block.get("lines")]
+    body = body_size(blocks)
+    if body is None:
+        return {}
+    lifted, proper = {}, set()
+
+    def keep(text, space_before):
+        if text.strip():
+            lifted.setdefault("".join(text.split()), (" ".join(text.split()), space_before))
+
+    for block in blocks:
+        chain = None  # a run that ends a line, with the runs it continues: the direct reading joins them
+        for line in block["lines"]:
+            bases = collections.Counter()
+            for span in line["spans"]:
+                bases[round(span["origin"][1])] += len(span["text"].strip())
+            base = max(bases, key=bases.get)
+            groups = []  # spans side by side of one kind: text, lifted, or a superscript proper
+            for span in line["spans"]:
+                kind = "text"
+                if span["flags"] & pymupdf.TEXT_FONT_SUPERSCRIPT:
+                    kind = "lifted" if not span["text"].strip() or (
+                        span["size"] >= LIFT_SIZE * body and round(span["origin"][1]) == base) else "proper"
+                if groups and groups[-1][0] == kind:
+                    groups[-1][1].append(span)
+                else:
+                    groups.append((kind, [span]))
+            ends = None
+            for index, (kind, group) in enumerate(groups):
+                text = "".join(span["text"] for span in group)
+                if kind == "proper":
+                    proper.add("".join(text.split()))
+                if kind != "lifted":
+                    continue
+                space_before = not index or groups[index - 1][1][-1]["text"][-1:].isspace() or text[:1].isspace()
+                keep(text, space_before)
+                if not index and chain:
+                    head = chain[0].rstrip()
+                    # As the direct reading does, a word hyphenated at the end of the line is joined back.
+                    hyphenated = head.endswith("-") and len(head.split()[-1]) > 2
+                    text, space_before = (head[:-1] if hyphenated else head + " ") + text.lstrip(), chain[1]
+                    keep(text, space_before)
+                if index == len(groups) - 1:
+                    ends = (text, space_before)
+            chain = ends
+    return {bare: value for bare, value in lifted.items() if bare not in proper}
+
+
+def spaced_like(marked, spaced, before):
+    """`marked`, a text whose spaces were lost between its emphasis marks, with the spaces of `spaced`.
+
+    None if the two are not the same text.
+    """
+    chars = [c for c in spaced if not c.isspace()]
+    cuts, count = set(), 0
+    for c in spaced:
+        if c.isspace():
+            cuts.add(count)
+        else:
+            count += 1
+    out, marks, k, gap = [], "", 0, False
+    for c in marked:
+        if c.isspace():
+            out.append(marks + c)
+            marks, gap = "", True
+        elif k < len(chars) and c == chars[k]:
+            cut = k in cuts and k > 0 and not gap
+            out.append(with_space(marks, before + "".join(out)) if cut else marks)
+            out.append(c)
+            marks, gap, k = "", False, k + 1
+        elif c in "*_":
+            marks += c
+        else:
+            return None
+    return "".join(out) + marks if k == len(chars) else None
+
+
+def unlift(text, lifted):
+    """Text the direct reading wrote as superscripts put back as text, with the PDF's spaces.
+
+    The direct reading runs superscripts side by side into one: the lifted text and the arrow
+    of the vector after it (",whereeachvectoris" then "→"). The longest runs of them that the
+    PDF lifted are taken, the rest stays as it is.
+    """
+    if not lifted:
+        return text
+    out, last = [], 0
+    for match in SUP_RUN_RE.finditer(text):
+        elements = re.findall(r"<sup>(?:(?!</?sup>).)*</sup>", match.group())
+        out.append(text[last:match.start()])
+        last, i = match.end(), 0
+        while i < len(elements):
+            for j in range(len(elements), i, -1):
+                inner = re.sub(r"</?sup>", "", "".join(elements[i:j]))
+                found = lifted.get(re.sub(r"\s|[*_]", "", inner))
+                head = "".join(out)
+                mended_run = found and spaced_like(inner, found[0], head)
+                if mended_run:
+                    if found[1] and head and not head[-1].isspace():
+                        out.append(" ")
+                    out.append(mended_run)
+                    i = j
+                    break
+            else:
+                out.append(elements[i])
+                i += 1
+    return "".join(out) + text[last:]
 
 
 def page_words(page):
@@ -891,6 +1030,67 @@ def fence_code(page, chunk):
     return text, boxes
 
 
+# What closes a sentence, past the marks and brackets that may follow it ("**Solution**", "engineer.)").
+CLOSED_RE = re.compile(r"[.:;!?](?:\*+|_+|</su[bp]>|[)\]\"'’”»]|\s)*$")
+
+
+def opens_lower(text):
+    """Whether a box's text starts with a small letter, past the marks and symbols before it.
+
+    A term in bold opens an entry of a glossary ("**dot product** the result of"), not the
+    rest of a sentence: it does not count, unless it is a lone letter, a unit vector ("**j**").
+    Nor does a letter that numbers a question or a part of a figure ("a. From the functional
+    form", "(b) 3D elements"), nor a glyph the PDF maps to no character ("\ufffd").
+    """
+    for token in text.split()[:4]:
+        token = re.sub(r"</?[A-Za-z][A-Za-z0-9]*>", "", token)
+        if "\ufffd" in token:
+            return False
+        letters = [c for c in token if c.isalpha()]
+        if not letters:
+            continue
+        if token.startswith("**") and sum(c.isalpha() for c in token.split("**")[1]) > 1:
+            return False
+        return letters[0].islower() and not re.fullmatch(r"\(?[a-z][.)]", token)
+    return False
+
+
+def join_paragraphs(page, text, boxes):
+    """The page text where a paragraph the layout cut into boxes is whole again.
+
+    The layout cuts a paragraph where a line holds taller marks, the arrows of vectors set
+    above their letters: "as shown" ends a box, "in Figure 2.3, the vector" opens the next
+    (OpenStax, University Physics, 28 times in 114 pages). Two boxes of text that follow
+    each other are one paragraph when the first stops without closing its sentence and the
+    second goes on with a small letter, right below it in the same column. Returns the
+    text and the boxes, with their positions in the text moved to match.
+    """
+    boxes = [dict(box) for box in boxes]
+    placed = sorted((box for box in boxes if box["pos"][1] > box["pos"][0]), key=lambda box: box["pos"][0])
+    size = body_size(page.get_text("dict")["blocks"]) or 10
+    for first, second in reversed(list(zip(placed, placed[1:]))):
+        if first["class"] != "text" or second["class"] != "text" or first["pos"][1] != second["pos"][0]:
+            continue
+        head, tail = text[first["pos"][0]:first["pos"][1]], text[second["pos"][0]:second["pos"][1]]
+        above, below = pymupdf.Rect(first["bbox"]), pymupdf.Rect(second["bbox"])
+        overlap = min(above.x1, below.x1) - max(above.x0, below.x0)
+        if (not head.strip() or CLOSED_RE.search(head) or head.rstrip().endswith("-")
+                or re.fullmatch(r"\s*\*\*[^*]+\*\*\s*", head) or not opens_lower(tail)
+                or not -2 <= below.y0 - above.y1 <= size or overlap < 0.5 * min(above.width, below.width)):
+            continue
+        end, start = first["pos"][0] + len(head.rstrip()), second["pos"][0]
+        # A box whose first line opens with a mark lifted like a superscript, the arrow of a
+        # vector, is written as a footnote, in a quote: inside a paragraph, it is none.
+        quote = 2 if tail.startswith("> ") else 0
+        shift = end + 1 - start - quote
+        text = text[:end] + " " + text[start + quote:]
+        first["pos"] = (first["pos"][0], end + 1)
+        for box in boxes:
+            if box is not first and box["pos"][0] >= start:
+                box["pos"] = (max(box["pos"][0] + shift, end + 1), box["pos"][1] + shift)
+    return text, boxes
+
+
 def join_code_blocks(text):
     """Code blocks that only blank lines separate, joined into one.
 
@@ -1104,6 +1304,18 @@ def margin_text(pdf_page, boxes, repeated, body, titles=frozenset()):
     return "\n\n".join(above), "\n\n".join(below)
 
 
+def mended(text, glued, rules, lifted=None):
+    """The repairs of a page's direct reading, the same for its text and for the tables set apart from it.
+
+    `read_tables` finds a table in the page's text by its exact text: kept without a repair the
+    text had (a struck root, words a justification glued, a drawn underscore), it was found no
+    more, and its formulas were not reread.
+    """
+    text = unlift(text, lifted)
+    text = join_code_blocks(LEADERS_RE.sub(" … ", STRUCK_ROOT_RE.sub("√", repair_math(text))))
+    return restore_underscores(respace(text, glued), rules)
+
+
 def read_native(doc, numbers, image_dir, slug, dpi, log):
     """Reads the pages that have text. Returns the pages and the image → original file table."""
     import pymupdf4llm  # late import: it loads the layout model
@@ -1122,11 +1334,11 @@ def read_native(doc, numbers, image_dir, slug, dpi, log):
             raise RuntimeError(f"pymupdf4llm returned {len(chunks)} pages instead of {len(batch)}")
         for number, chunk in zip(batch, chunks):
             text, boxes = fence_code(doc[number - 1], chunk)
+            text, boxes = join_paragraphs(doc[number - 1], text, boxes)
             text, tables = separate_tables(doc[number - 1], {**chunk, "text": text, "page_boxes": boxes})
-            text = join_code_blocks(LEADERS_RE.sub(" … ", STRUCK_ROOT_RE.sub("√", repair_math(text))))
-            text = respace(text, glued_words(doc[number - 1]))
-            text = restore_underscores(text, drawn_underscores(doc[number - 1]))
-            page = Page(number, relink_images(text, slug, sources))
+            glued, rules = glued_words(doc[number - 1]), drawn_underscores(doc[number - 1])
+            lifted = lifted_runs(doc[number - 1])
+            page = Page(number, relink_images(mended(text, glued, rules, lifted), slug, sources))
             page.expected = source_words(doc[number - 1], chunk["page_boxes"])
             page.formula_boxes = {box["index"]: formula_zone(box, chunk["page_boxes"], doc[number - 1].rect)
                                   for box in chunk["page_boxes"] if box["class"] == "formula"}
@@ -1149,7 +1361,7 @@ def read_native(doc, numbers, image_dir, slug, dpi, log):
                 # a table of values (MMPDS) with merged cells, which are refused: eleven tables of
                 # sixty pages, read for nothing because "ω" names the density.
                 if repair_math(raw) != raw or MATH_GREEK_RE.search(raw):
-                    page.table_boxes[key] = (zone, LEADERS_RE.sub(" … ", repair_math(raw)).strip(),
+                    page.table_boxes[key] = (zone, relink_images(mended(raw, glued, rules, lifted), slug, sources).strip(),
                                              box_words(doc[number - 1], bbox))
             margins = any(box["class"] in {"page-header", "page-footer"} for box in chunk["page_boxes"])
             if repeated is None and (margins or not all_words(page.text)):
@@ -1571,6 +1783,78 @@ def lost_words(native, model_text):
     return sorted(missing.elements()), sum(expected.values())
 
 
+# Markup is no word of the page: the target of a link ("![…](image)"), an HTML tag and its
+# attributes, the name of a LaTeX environment and the columns of an array ("\begin{array}{rcl}").
+# A tag's name is followed by a space or its end: "$a<b$ and $c>d$" holds none.
+MARKUP_RE = re.compile(r"\]\([^()\s]*\)|<!--.*?-->|</?[A-Za-z][A-Za-z0-9]*(?:\s[^<>]*)?/?>"
+                       r"|\\(?:begin|end)\s*\{[^{}]*\}(?:\s*\{[lcr|\s]*\})?", re.S)
+MATH_SPAN_RE = re.compile(r"(?<!\\)\$\$.+?\$\$|(?<!\\)\$[^$]+\$", re.S)
+
+
+def carried_words(pdf_page):
+    """Every word the page carries, its running heads, captions and figure text included.
+
+    Each in every form the PDF gives it: as written, glued words cut apart, a word hyphenated
+    at the end of a line joined back. A reading may give any of them.
+    """
+    return (collections.Counter(all_words(" ".join(word[4] for word in pdf_page.get_text("words"))))
+            | collections.Counter(all_words(" ".join(word[4] for word in page_words(pdf_page))))
+            | pdf_words(pdf_page, lambda x, y: True))
+
+
+def near(a, b):
+    """Whether two words are one word read two ways: a letter misread ("dog" for "deg"), a subscript
+    glued on ("fmax" for "F_{max}")."""
+    short, longer = sorted((a, b), key=len)
+    if len(longer) - len(short) <= 2 and (longer.startswith(short) or longer.endswith(short)):
+        return True
+    # One letter in four is already a ratio of 0.75: the ratio alone would part short words.
+    if len(a) == len(b) and sum(x != y for x, y in zip(a, b)) == 1:
+        return True
+    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.8
+
+
+def halves(word, pool):
+    """The two words of `pool` that `word` is when written apart, None if there are none.
+
+    An OCR layer cuts words in two on one line ("induct ance"), or puts the end of a word
+    hyphenated at the end of a line in another block ("equa-" and "tion").
+    """
+    for cut in range(1, len(word)):
+        pair = collections.Counter((word[:cut], word[cut:]))
+        if not pair - pool:
+            return pair
+    return None
+
+
+def added_words(text, pdf_page, ocr_layer=False):
+    """Words of three letters or more that a model's reading holds and the page does not carry.
+
+    The word check counted only what a reading loses: a sentence added to glm-ocr's reading of
+    OpenStax p. 60 passed without a word (19 of its 21 are counted here), and so would a
+    paragraph read twice (22 of 23). The measure is every word of the page, so that a reading
+    of its running head or of a caption adds nothing. A word the reading writes otherwise than the PDF
+    is not counted: near a word the reading lacks, or two of them written apart.
+    Against an OCR layer (`ocr_layer`), formulas are left out: the layer reads them as letters.
+    """
+    if ocr_layer:
+        text = MATH_SPAN_RE.sub(" ", text)
+    read = collections.Counter(all_words(without_commands(MARKUP_RE.sub(" ", text))))
+    carried = carried_words(pdf_page)
+    lacking = carried - read
+    added = []
+    for word in long_words(sorted((read - carried).elements())):
+        other = next((other for other in lacking if lacking[other] > 0 and near(word, other)), None)
+        pair = None if other else halves(word, lacking)
+        if other:
+            lacking[other] -= 1
+        elif pair:
+            lacking -= pair
+        else:
+            added.append(word)
+    return added
+
+
 def running_lines(pdf_page, missing):
     """The words of the page's first and last lines when a reading lacks the whole line.
 
@@ -1587,21 +1871,30 @@ def running_lines(pdf_page, missing):
 
 
 def drop_unknown_images(page, sources):
-    """Removes links to a figure the direct reading did not extract.
+    """Replaces by its text a link to a figure the direct reading did not extract.
 
-    A model may write "![](images/…)" on its own: the link would lead nowhere.
+    A model may write "![](images/…)" on its own, or a link to the figure it sees,
+    "![Figure 3.30](image)" (glm-ocr, OpenStax p. 154): either leads nowhere. Its text was
+    read on the page, the number of the figure or its caption: it stays. The PDF's own text
+    keeps its other links: it may be a guide to Markdown.
     """
-    unknown = []
+    unknown, kept = [], []
 
     def keep(match):
-        if match.group(1) in sources:
+        text, target = match.group(1).strip(), match.group(2).strip()
+        if target.startswith("images/"):
+            if target.removeprefix("images/") in sources:
+                return match.group(0)
+        elif page.reader == "pdf":
             return match.group(0)
-        unknown.append(match.group(1))
-        return ""
+        unknown.append(target.removeprefix("images/"))
+        kept.extend([text] if text else [])
+        return text
 
-    page.text = IMAGE_RE.sub(keep, page.text)
+    page.text = LINK_RE.sub(keep, page.text)
     if unknown:
-        page.notes.append("link to a missing figure removed: " + ", ".join(unknown))
+        page.notes.append("link to a missing figure removed: " + ", ".join(unknown)
+                          + ("; its text kept: " + " / ".join(kept) if kept else ""))
 
 
 def image_index(name):
@@ -1641,9 +1934,16 @@ def anchor_images(model_text, native, dropped):
 
     out = model_text.split("\n")
     keys = [norm(line) for line in out]
+    # The model's own links to the figures it sees ("![Figure 3.30](image)") say where they stand:
+    # as many as the figures to put back, they take them in order. On OpenStax p. 154 the line
+    # before the figure is a formula, which the model writes in LaTeX: the figure went above it.
+    marks = [i for i, line in enumerate(out) for _ in LINK_RE.finditer(line)]
     after = collections.defaultdict(list)
     orphans = 0
-    for key, unit in units:
+    for index, (key, unit) in enumerate(units):
+        if len(marks) == len(units):
+            after[marks[index] - 1].append(unit)  # just above the link, which gives way to its text
+            continue
         if not key:
             after[-1].append(unit)
             continue
@@ -2109,6 +2409,50 @@ def restore_prose(latex, words):
     return PROSE_GROUP_RE.sub(replace, latex)
 
 
+# A "\text{…}" group of a formula, its braces two levels deep at most: "\text{vector $\vec{D}_{DB}$}".
+TEXT_GROUP_RE = re.compile(r"\\text\s*\{((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*)\}")
+TAG_ONLY_RE = re.compile(r"\\tag\s*\{[^{}]*\}")
+
+
+def prose_out_of_displays(text):
+    """Puts back in the text a sentence a model wrote inside a displayed formula.
+
+    Reading OpenStax p. 60 whole, glm-ocr wrote the sentence after an equation inside it:
+    "$$\\vec{D}_{AB} = … \\text{ (see Figure 2.6(c)). This means his displacement vector
+    $\\vec{D}_{DB}$ is the difference of two vectors:}$$", a centred line of the formula. A
+    "\\text{…}" that holds a formula of its own is a sentence: it goes out, and the formula keeps
+    the rest. Returns the text and the number of displayed formulas left holding a "$".
+    """
+    left = 0
+
+    def split(match):
+        nonlocal left
+        inner = match.group(0)[2:-2]
+        # Formula, sentence, formula…: the pieces at odd places are the sentences.
+        pieces, start = [], 0
+        for group in TEXT_GROUP_RE.finditer(inner):
+            if "$" in group.group(1):
+                pieces += [inner[start:group.start()], group.group(1)]
+                start = group.end()
+        pieces = [piece.strip() for piece in pieces + [inner[start:]]]
+        formulas = [i for i in range(0, len(pieces) - 1, 2) if pieces[i]]
+        if len(pieces) == 1 or (TAG_ONLY_RE.fullmatch(pieces[-1]) and not formulas):
+            left += "$" in inner
+            return match.group(0)
+        # The number of the equation, set after the sentence, stays with its formula.
+        if TAG_ONLY_RE.fullmatch(pieces[-1]):
+            pieces[formulas[-1]] += " " + pieces.pop()
+        out = []
+        for i, piece in enumerate(pieces):
+            if piece and i % 2 == 0:
+                left += "$" in piece
+                piece = f"$${piece}$$"
+            out += [piece] if piece else []
+        return "\n".join(out)
+
+    return DISPLAY_RE.sub(split, text), left
+
+
 def edge_labels(words, latex, body):
     """The words left and right of a formula, apart from it, that its reading lacks.
 
@@ -2494,8 +2838,14 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
                     log(f"  {model}: reading p. {page.number} ({done}/{len(todo)})…")
                 calls += 1
                 text, truncated = ask(model, png)
-                # A sentence the model wrote as a run of letters comes back in the words of the page.
-                text = restore_prose(clean_model_output(text), [repair_math(w[4]) for w in pdf_page.get_text("words")])
+                # A sentence the model wrote as a run of letters comes back in the words of the page,
+                # and one it wrote inside a formula goes back to the text.
+                text, nested = prose_out_of_displays(restore_prose(
+                    clean_model_output(text), [repair_math(w[4]) for w in pdf_page.get_text("words")]))
+                # The zone path refuses a formula that holds a "$" (block_formula): here the whole
+                # page would be lost for it, so the reading stays and the report points to it.
+                strays = [f"{nested} formula(s) of the reading by {model} hold a stray \"$\": "
+                          "check how they display"] if nested else []
         except ModelError as failure:
             error = failure.__cause__
             page.failed = True
@@ -2525,21 +2875,36 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
         if scan:
             if text:
                 page.text, page.reader = text, model
+                page.notes += strays
             continue
-        missing, total = lost_words(page.text, text)
-        if page.ocr_layer and page.expected is not None:
-            # The direct reading of an OCR layer runs its words together ("intheshaftk"), which
-            # no reading can give back: the measure is the layer's own words, those of three
-            # letters or more. The shorter ones are mostly its reading of formulas as letters
-            # ("cot" for "ωt", "mx"), which a model writes in LaTeX.
+        if page.expected is None:
+            missing, total = lost_words(page.text, text)
+        else:
+            # Measured on the words the PDF carries, as a table is (box_words), not on the direct
+            # reading: that one writes the indices of an inline formula as a number ("v 20" for
+            # v₀², OpenStax p. 140), which no reading in LaTeX gives back. A faithful reading was
+            # rejected for "the number 20".
             lacking = page.expected - collections.Counter(all_words(text))
-            running = running_lines(pdf_page, list(lacking.elements()))
-            missing = long_words((lacking - running).elements())
-            total = len(long_words((page.expected - running).elements()))
+            missing, total = sorted(lacking.elements()), sum(page.expected.values())
+            if page.ocr_layer:
+                # The direct reading of an OCR layer runs its words together ("intheshaftk"), which
+                # no reading can give back: the measure is the layer's own words, those of three
+                # letters or more. The shorter ones are mostly its reading of formulas as letters
+                # ("cot" for "ωt", "mx"), which a model writes in LaTeX.
+                running = running_lines(pdf_page, list(lacking.elements()))
+                missing = long_words((lacking - running).elements())
+                total = len(long_words((page.expected - running).elements()))
         kind, reason = unfaithful(missing, total, check_numbers=not page.ocr_layer)
         if kind:
             page.notes.append(f"reading by {model} rejected, {reason}: PDF text kept")
             continue
+        page.notes += strays
+        # Flagged, not refused: a model may rightly read what the PDF holds only as an image, the
+        # text of a figure or a line an OCR layer lost (Den Hartog, Mechanical Vibrations, p. 200).
+        page.added = added_words(text, pdf_page, page.ocr_layer)
+        if page.added:
+            page.notes.append(f"{len(page.added)} word(s) of the reading by {model} that the PDF does not carry: "
+                              + " ".join(page.added[:12]) + (" …" if len(page.added) > 12 else ""))
         text, lost = restore_tags(attach_lone_tags(text), pdf_tags(pdf_page, page.formula_boxes.values()))
         if lost:
             page.notes.append(f"equation number(s) the reading by {model} lost: "
@@ -2660,11 +3025,28 @@ def split_sections(stream, toc, level, first_page):
     return sections
 
 
+PAGE_MARKER_RE = re.compile(r"<!-- p\. (\d+) -->")
+# A line that opens a block of its own: list, quote, table, heading, image, HTML, formula, code.
+BLOCK_RE = re.compile(r"\s*(?:[-*+]\s|>|\||#|!\[|<|\$\$|```|~~~|\d+[.)]\s)")
+
+
+def runs_on(before, after):
+    """Whether the sentence that ends a page goes on in the line that opens the next.
+
+    The text of a picture ends with a comment and its lines with "<br>": it stays a block.
+    """
+    return bool(before.strip() and after.strip() and not BLOCK_RE.match(before) and not BLOCK_RE.match(after)
+                and not CLOSED_RE.search(before) and not before.rstrip().endswith(("-", "-->"))
+                and "<br>" not in before and opens_lower(after))
+
+
 def render(section, toc):
     """Text of a section: headings at the level relative to the one that opens it, page markers."""
     base = toc[section.bookmark][0] if section.bookmark is not None else 1
-    out, current = [], None
+    out, current, follows = [], None, set()
     for page, line in section.items:
+        if page != current and current is not None and page == current + 1:
+            follows.add(page)  # the pages that go on from the one before, none being left out
         new_page, current = page != current, page
         marker = [f"<!-- p. {page} -->", ""] if new_page else []
         if isinstance(line, int):
@@ -2679,7 +3061,25 @@ def render(section, toc):
             in_code = not in_code
         if in_code or line or (kept and kept[-1]):
             kept.append(line)
-    return "\n".join(kept).strip("\n") + "\n"
+    # A sentence that runs on from one page to the next stays one paragraph: its marker goes
+    # at the end of the line the page cuts, where it ends nothing. On a line of its own, it
+    # ends the paragraph (fifteen sentences cut in two in 114 pages of OpenStax, University Physics).
+    joined, in_code, i = [], False, 0
+    while i < len(kept):
+        line = kept[i]
+        if line.lstrip().startswith("```"):
+            in_code = not in_code
+        marker = None if in_code else PAGE_MARKER_RE.fullmatch(line)
+        if marker and int(marker.group(1)) in follows:
+            back = 2 if len(joined) > 1 and not joined[-1] else 1  # a page's text may end without a blank line
+            ahead = i + 2 if i + 1 < len(kept) and not kept[i + 1] else i + 1
+            if len(joined) >= back and ahead < len(kept) and runs_on(joined[-back], kept[ahead]):
+                joined[-back:] = [f"{joined[-back]} {line}", kept[ahead]]
+                i = ahead + 1
+                continue
+        joined.append(line)
+        i += 1
+    return "\n".join(joined).strip("\n") + "\n"
 
 
 def fold_preamble(sections):
@@ -2709,11 +3109,16 @@ def index_note(title, pdf, sections, toc, marked, report):
     if None in opened:
         section = opened[None]
         lines.append(f"- {link(section.filename, pathlib.Path(section.filename).stem)} — p. {section.page}")
+    base, level = min((toc[index][0] for index in marked), default=1), -1
     for index in sorted(marked):
         depth, name, page = toc[index][:3]
         name = " ".join(name.split())
         label = link(opened[index].filename, name) if index in opened else name
-        lines.append(f"{'  ' * (depth - 1)}- {label} — p. {page}")
+        # From the shallowest bookmark listed, one step at most below the line above. Four spaces
+        # after the blank line, or six under an item, make a code block, whose links are no
+        # longer links: the contents of "--pages 3-4 --level 3" began with one.
+        level = min(depth - base, level + 1)
+        lines.append(f"{'  ' * level}- {label} — p. {page}")
     today = datetime.date.today().isoformat()
     lines += ["", "## Conversion", "",
               f"- Source: `{pdf.name}`, converted on {today} by pdf2md {__version__}"]
@@ -2732,6 +3137,7 @@ h1 { font-size: 1.4rem; } h2 { font-size: 1.1rem; margin: 0 0 .4rem; }
 .text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; }
 .notes { margin: .2rem 0 .8rem; padding-left: 1.2rem; color: #8a3b00; }
 .missing { color: #a00000; }
+.added { color: #5b2a86; }
 @media (max-width: 900px) { .sides { grid-template-columns: 1fr; } }
 """
 # Formulas are displayed if the browser reaches this script; otherwise their LaTeX stays readable as is.
@@ -2763,7 +3169,8 @@ def write_review(doc, pdf, pages, sections, report, files, folder):
         "unread_pages": report.unread, "failed_readings": report.failed, "flagged_pages": [page.number for page in flagged],
         "to_read_whole": report.reread,
         "details": [{"page": page.number, "reader": page.reader, "reason": page.reason, "notes": page.notes,
-                     "missing_words": page.missing, "files": by_page[page.number]} for page in pages],
+                     "missing_words": page.missing, "added_words": page.added,
+                     "files": by_page[page.number]} for page in pages],
     }
     (folder / "report.json").write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n",
                                         encoding="utf-8", newline="\n")
@@ -2781,6 +3188,8 @@ def write_review(doc, pdf, pages, sections, report, files, folder):
             body.append('<ul class="notes">' + "".join(f"<li>{escape(note)}</li>" for note in page.notes) + "</ul>")
         if page.missing:
             body.append(f'<p class="missing">PDF words missing: {escape(" ".join(page.missing))}</p>')
+        if page.added:
+            body.append(f'<p class="added">Words the PDF does not carry: {escape(" ".join(page.added))}</p>')
         body.append(f'<div class="sides"><img loading="lazy" src="{name}" alt="page {page.number}">'
                     f'<div class="text">{escape(page.text)}</div></div></section>')
     page_html = (f'<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
