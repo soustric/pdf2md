@@ -111,6 +111,8 @@ guide/
 - Les mots qu'une justification serrée a collés (« asimultaneouspair » : un PDF produit par
   TeX n'écrit pas d'espace, il décale seulement le mot suivant) sont séparés là où le PDF
   laisse un écart entre eux.
+- Un trait bas que LaTeX dessine comme un filet et non comme un caractère, et que la lecture
+  directe prend pour un barré (« linear ~~e~~ lastic »), est rétabli : « linear_elastic ».
 - Les en-têtes et pieds de page courants sont retirés : une ligne qui revient de page en
   page, un numéro de page, le nom de la section en cours. Tout ce que la mise en page prend
   d'autre pour un en-tête ou un pied de page, comme une légende en bas de page, est gardé.

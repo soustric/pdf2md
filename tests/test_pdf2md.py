@@ -2100,3 +2100,27 @@ def test_a_number_is_cut_from_a_word_but_not_from_a_lone_letter():
     assert pdf2md.word_boundary("pair.", "The") and pdf2md.word_boundary("(A),", "View")
     assert not pdf2md.word_boundary("4", "m2R2") and not pdf2md.word_boundary("c", "2")
     assert not pdf2md.word_boundary("x", "˙x")
+
+
+def test_an_underscore_drawn_as_a_rule_joins_its_name_again():
+    # LaTeX draws "\_" as a rule at the foot of the line; the text has a space there.
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "***behavior linear elastic", fontsize=12, fontname="cour")
+    space = [w for w in page.get_text("words") if w[4] == "linear"][0][2]
+    page.draw_line((space + 0.6, 101), (space + 6.6, 101), width=0.4)
+    page.insert_text((72, 140), "a classical linear elastic behavior", fontsize=12, fontname="cour")
+    assert pdf2md.drawn_underscores(page) == {("linear", "elastic")}
+    pairs = {("linear", "elastic"), ("mechanical", "step"), ("step", "phase"), ("THERMAL", "STRAIN"), ("no", "J")}
+    text = ("***behavior linear ~~e~~ lastic**\n\na classical linear elastic behavior\n\n"
+            "`THERMAL` ~~`S`~~ `TRAIN ]`\n\n***behavior mechanical ~~s~~ tep ~~p~~ hase\n\n`no` ~~`J`~~ option")
+    assert pdf2md.restore_underscores(text, pairs) == (
+        "***behavior linear_elastic**\n\na classical linear elastic behavior\n\n"
+        "`THERMAL_STRAIN ]`\n\n***behavior mechanical_step_phase\n\n`no` ~~`J`~~ option")
+
+
+def test_a_heading_may_add_a_word_before_the_bookmark_title():
+    lines = ["text before", "***behavior linear_elastic**", "**Description:**"]
+    assert pdf2md.find_title(lines, "linear_elastic", 0) == (1, 2)
+    assert pdf2md.find_title(["**The model umat and more**"], "umat", 0) is None
+    assert pdf2md.find_title(["**Chapter 1 Introduction**"], "Introduction", 0) is None

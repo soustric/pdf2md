@@ -110,6 +110,8 @@ guide/
 - Words a tight justification glued together ("asimultaneouspair": a PDF made by TeX writes
   no space character, it only moves the next word along) are cut apart where the PDF leaves
   a gap between them.
+- An underscore LaTeX draws as a rule rather than a character, which the direct reading takes
+  for a strikethrough ("linear ~~e~~ lastic"), is put back: "linear_elastic".
 - Running headers and footers are dropped: a line that recurs from page to page, a page
   number, the name of the current section. Whatever else the layout takes for a header or a
   footer, such as a caption at the foot of a page, is kept.

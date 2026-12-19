@@ -44,7 +44,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.25"
+__version__ = "0.9.26"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -254,7 +254,8 @@ REREAD_WORDS = 3
 def document_title(title, stem):
     """The title of the entry note: the PDF's own, unless it is a production code or a file's name.
 
-    Adams, Rotating Machinery Vibration, calls itself "K10362_C013", a production code; others carry "Microsoft Word - guide.docx". The PDF's file name says more.
+    Adams, Rotating Machinery Vibration, calls itself "K10362_C013", a production code; others
+    carry "Microsoft Word - guide.docx". The PDF's file name says more.
     """
     title = " ".join((title or "").split())
     code = " " not in title and re.search(r"[\d_]", title)
@@ -938,6 +939,63 @@ def rescue_text(page, pdf_page, boxes, repeated):
     page.notes.append("text taken back as is: the layout had discarded it as a header or footer")
 
 
+def drawn_underscores(pdf_page):
+    """The pairs of words that a drawn rule joins into one name: {("linear", "elastic")}.
+
+    LaTeX draws the underscore of a text font as a rule, not as a character: the PDF's text
+    then reads "linear elastic", with a space where the rule lies at the foot of the line,
+    and the direct reading takes the rule for a strikethrough, "linear ~~e~~ lastic" (z-mat
+    manual: 38 names cut in 35 pages, bookmarks no longer found).
+    """
+    rules = [d["rect"] for d in pdf_page.get_drawings() if d["rect"].height <= 1 and 1 < d["rect"].width < 12]
+    if not rules:
+        return set()
+    pairs = set()
+    for block in pdf_page.get_text("rawdict")["blocks"]:
+        for line in block.get("lines", []):
+            chars = [char for span in line["spans"] for char in span["chars"]]
+            text = "".join(char["c"] for char in chars)
+            for i, char in enumerate(chars):
+                if char["c"] != " ":
+                    continue
+                x0, y0, x1, y1 = char["bbox"]
+                # At the foot of the line, under the space: not an overline, not a table's rule.
+                if not any(rule.x0 < x1 and rule.x1 > x0 and min(rule.x1, x1) - max(rule.x0, x0) >= (x1 - x0) / 2
+                           and (y0 + y1) / 2 <= rule.y0 <= y1 + 1 for rule in rules):
+                    continue
+                # NFKC: the direct reading unfolds a ligature, "coeﬃcient" is "coefficient" there.
+                before = re.search(r"[A-Za-z0-9]+$", unicodedata.normalize("NFKC", text[:i]))
+                after = re.match(r"[A-Za-z0-9]+", unicodedata.normalize("NFKC", text[i + 1:]))
+                if before and after:
+                    pairs.add((before.group(), after.group()))
+    return pairs
+
+
+def restore_underscores(text, pairs):
+    """Puts back the underscore of each pair of `drawn_underscores`, where the text has it struck out.
+
+    Only the struck form is mended: "linear elastic" in a sentence stays two words. What the
+    layout set between the two parts (code spans, emphasis) goes, so that the name is one again:
+    "`THERMAL` ~~`S`~~ `TRAIN ]`" becomes "`THERMAL_STRAIN ]`".
+    """
+    marks = r"[\s`_*]*"
+    # A lone letter after the rule cannot be told from the struck letter of a longer name.
+    pairs = [(before, after) for before, after in pairs if len(after) > 1]
+    # A name of three parts, "mechanical_step_phase", is mended one rule after the other: the
+    # second part is whole only once the first rule is mended.
+    for _ in range(len(pairs)):
+        mended = text
+        for before, after in pairs:
+            # The strikethrough covers the first letter after the rule; the rest of the word follows it.
+            pattern = (rf"(?<![A-Za-z0-9]){re.escape(before)}{marks}~~[`_*]*{re.escape(after[0])}[`_*]*~~"
+                       rf"{marks}{re.escape(after[1:])}(?![A-Za-z0-9])")
+            mended = re.sub(pattern, f"{before}_{after}", mended)
+        if mended == text:
+            break
+        text = mended
+    return text
+
+
 def margin_text(pdf_page, boxes, repeated, body, titles=frozenset()):
     """Text of the page's header and footer boxes that is not a running header or footer.
 
@@ -995,6 +1053,7 @@ def read_native(doc, numbers, image_dir, slug, dpi, log):
             text, tables = separate_tables(doc[number - 1], {**chunk, "text": text, "page_boxes": boxes})
             text = join_code_blocks(LEADERS_RE.sub(" … ", STRUCK_ROOT_RE.sub("√", repair_math(text))))
             text = respace(text, glued_words(doc[number - 1]))
+            text = restore_underscores(text, drawn_underscores(doc[number - 1]))
             page = Page(number, relink_images(text, slug, sources))
             page.expected = source_words(doc[number - 1], chunk["page_boxes"])
             page.formula_boxes = {box["index"]: formula_zone(box, chunk["page_boxes"], doc[number - 1].rect)
@@ -2430,6 +2489,13 @@ def find_title(lines, title, start):
             bare = norm(re.sub(r"\{[^}]*\}", "", lines[i]))
             if any(bare == name or bare.startswith(name + "option") for name in names):
                 return i, i + 1
+    # The heading of a section adds a word before the bookmark's title: "***behavior umat" for "umat".
+    wanted = re.findall(r"[^\W_]+", title.lower())
+    for i, _ in texts:
+        words = re.findall(r"[^\W_]+", lines[i].lower())
+        if (wanted and HEADING_RE.match(lines[i]) and words[-len(wanted):] == wanted
+                and len(words) - len(wanted) <= 1):
+            return i, i + 1
     near = [(similarity(key, text), i) for i, text in texts if 0.7 < len(text) / len(key) < 1.4]
     if near and max(near)[0] >= 0.85:
         return max(near)[1], max(near)[1] + 1
