@@ -1,8 +1,11 @@
 """Tests of the test bench: the comparison of formulas and the results table, without PDF or model."""
+import argparse
 import datetime
 import json
 import pathlib
 import sys
+
+import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "bench"))
 import bench  # noqa: E402
@@ -73,9 +76,18 @@ def test_a_reference_is_found_by_name_in_references_then_in_local(tmp_path, monk
     references.mkdir()
     (references / "manual.json").write_text(json.dumps({"formulas": [1]}), encoding="utf-8")
     assert bench.load("manual")[1] == references / "manual.json"
-    # A path is taken as given; a new name is seeded in references/.
+    # A path is taken as given; a new name is seeded in local/, which git ignores, unless it is public.
     assert bench.load(str(local / "manual.json"))[1] == local / "manual.json"
-    assert bench.reference_path("new", existing=False) == references / "new.json"
+    assert bench.reference_path("new", existing=False) == local / "new.json"
+    assert bench.reference_path("new", existing=False, public=True) == references / "new.json"
+
+
+def test_a_reference_refuses_a_pdf_that_is_not_its_own(tmp_path):
+    pdf = tmp_path / "book.pdf"
+    pdf.write_bytes(b"%PDF-1.7 another edition")
+    args = argparse.Namespace(pdf=pdf)
+    with pytest.raises(SystemExit, match="is not the PDF of the reference"):
+        bench.open_pdf(args, {"pdf": "book.pdf", "sha256": "0" * 64})
 
 
 def test_a_measurement_is_a_row_of_the_results_table(tmp_path, monkeypatch):

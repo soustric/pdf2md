@@ -35,9 +35,12 @@
 - **The tool deletes nothing in the output folder.** Images go through a temporary
   folder for that reason.
 - **Bookmarks are the only source of structure.** A heading guessed from the layout does
-  not create one.
-- **The PDF text wins over a model's**: a reading that loses words is rejected, and
-  everything a model has read is flagged in the report.
+  not create one. Only when no bookmark falls on the converted pages are the layout's
+  headings kept, and the report says so.
+- **The PDF text wins over a model's**: a reading that loses a number, or more than 10 % of
+  the words (`MAX_LOSS`), is rejected, and everything a model has read is flagged in the
+  report. A scan has no text to measure against: its reading is kept, and a cut one counts as
+  a failed reading.
 - No dependency beyond `pymupdf4llm` and the PyMuPDF it brings (declared too, since the code
   imports it): calls to Ollama or to a remote service go through `urllib`.
 - **An API key is read only from the environment**: never from an argument, a file in

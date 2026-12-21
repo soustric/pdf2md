@@ -34,7 +34,6 @@ import json
 import os
 import pathlib
 import re
-import shutil
 import sys
 import tempfile
 import time
@@ -45,7 +44,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.34"
+__version__ = "0.9.41"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -240,7 +239,8 @@ class Report:
         if self.failed:
             # Up front: with a model down, every page keeps the PDF text; the conversion exits 3.
             out.append(f"Readings by a model that failed: p. {spans(self.failed)}. The notes say why; "
-                       "the same command reads them again, the others come from the cache")
+                       "the same command asks again for the pages the model did not answer, the others "
+                       "come from the cache")
         if self.by_model:
             groups = collections.defaultdict(list)  # otherwise a scanned PDF would make one line per page
             for page, model, reason in self.by_model:
@@ -314,11 +314,16 @@ def parse_pages(spec, count):
     """"1-40,78" becomes the sorted list of page numbers, bounded to the document."""
     numbers = set()
     for part in spec.split(","):
-        first, _, last = part.strip().partition("-")
-        try:
-            first, last = int(first), int(last or first)
-        except ValueError:
-            raise ValueError(f"invalid page number: \"{part.strip()}\"") from None
+        # Only "7" or "7-12": int() would take "1--2" for 1 to -2, and suggest writing "-2-1".
+        match = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?", part)
+        if not match:
+            raise ValueError(f"invalid page range: \"{part.strip()}\", write \"7\" or \"7-12\"")
+        first, last = int(match.group(1)), int(match.group(2) or match.group(1))
+        if first < 1:
+            raise ValueError(f"invalid page range: \"{part.strip()}\", pages are counted from 1")
+        # A reversed range would select nothing without a word: --ocr-pages would then read none.
+        if first > last:
+            raise ValueError(f"reversed page range: \"{part.strip()}\", write \"{last}-{first}\"")
         # Bounded before enumerating: "1-1000000000" must not build a billion pages.
         numbers.update(range(max(first, 1), min(last, count) + 1))
     return sorted(numbers)
@@ -1303,12 +1308,36 @@ def is_page_number(key):
     return not key or re.fullmatch(r"[ivxlcdm]{1,6}", key) is not None
 
 
+# A caption the layout takes for a footer when it ends its page: "Figure 2 caption", "Figure 3 caption"
+# on the next pages differ only by their numbers, as "Page 2", "Page 3" do. Never let go as a running
+# line, whatever the pages that follow it. The word is matched in any case, the Roman number only in capitals.
+CAPTION_RE = re.compile(r"^\W*(?i:fig(?:ure)?|table|tab|tableau|tabelle|abb(?:ildung)?)\.?\s*(?:\d|[IVXLC]+\b)")
+
+
+def running_line(line, repeated):
+    """Whether a line is a header or footer of `repeated_lines`, or a page number."""
+    key = line_key(line)
+    return is_page_number(key) or key in repeated and not CAPTION_RE.match(line)
+
+
 def repeated_lines(doc):
-    """Lines that recur on at least three pages of the PDF: headers and footers."""
-    seen = collections.Counter()
-    for pdf_page in doc:
-        seen.update({line_key(line) for line in pdf_page.get_text().split("\n")})
-    return {key for key, count in seen.items() if count >= 3}
+    """Lines that recur on at least three pages of the PDF: headers and footers.
+
+    Keyed without their numbers (`line_key`), as a footer carries the page's. A line counts if it
+    recurs as is, or if one of its numbers follows the page's, the same offset away on three pages:
+    "Page 12 of 300", "2-45" in a chapter. Three captions whose numbers change otherwise ("Figure 4",
+    "Figure 7", "Figure 9") are three captions, not a footer.
+    """
+    seen = collections.defaultdict(collections.Counter)
+    for index, pdf_page in enumerate(doc):
+        marks = collections.defaultdict(set)
+        for line in pdf_page.get_text().split("\n"):
+            numbers = [int(number) for number in re.findall(r"\d+", line)]
+            marks[line_key(line)] |= {("as is", tuple(numbers))} | {
+                ("page", position, number - index) for position, number in enumerate(numbers)}
+        for key, found in marks.items():
+            seen[key].update(found)
+    return {key for key, counts in seen.items() if max(counts.values()) >= 3}
 
 
 def rescue_text(page, pdf_page, boxes, repeated):
@@ -1326,7 +1355,7 @@ def rescue_text(page, pdf_page, boxes, repeated):
         if block[6] != 0 or any(rect.contains(pymupdf.Rect(block[:4])) for rect in figures):
             continue
         lines = [" ".join(line.split()) for line in block[4].split("\n")]
-        lines = [line for line in lines if not is_page_number(line_key(line)) and line_key(line) not in repeated]
+        lines = [line for line in lines if not running_line(line, repeated)]
         if lines:
             kept.append(" ".join(lines))
     text = repair_math("\n\n".join(kept))
@@ -1408,8 +1437,8 @@ def margin_text(pdf_page, boxes, repeated, body, titles=frozenset()):
 
     def running(line):
         key = line_key(line)
-        return (is_page_number(key) or key in repeated or norm(line) in known
-                or len(key) >= 8 and any(title.endswith(key) for title in titles))
+        return (running_line(line, repeated) or norm(line) in known
+                or len(key) >= 8 and not CAPTION_RE.match(line) and any(title.endswith(key) for title in titles))
 
     words = page_words(pdf_page)
     known = norm(body)
@@ -2773,6 +2802,20 @@ def ask_ollama(url, model, png, timeout=1800, formula=False):
     return reply["message"]["content"], reply.get("done_reason") == "length"
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuses to follow a redirect: the HTTPError of its 3xx reaches the caller instead.
+
+    urllib follows a 302 to another host with every header of the request, the key's
+    "Authorization" included: a service that redirects would hand the key to that host.
+    """
+
+    def redirect_request(self, *args):
+        return None
+
+
+API_OPENER = urllib.request.build_opener(NoRedirect)
+
+
 def ask_api(url, key, model, png, timeout=600, formula=False):
     """Like `ask_ollama`, with a service that speaks OpenAI's API."""
     image = "data:image/png;base64," + base64.b64encode(png).decode()
@@ -2797,11 +2840,18 @@ def ask_api(url, key, model, png, timeout=600, formula=False):
         attempt += 1
         request = urllib.request.Request(url.rstrip("/") + "/chat/completions", json.dumps(body).encode(), headers)
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with API_OPENER.open(request, timeout=timeout) as response:
                 reply = json.load(response)
             break
         except urllib.error.HTTPError as error:
             detail = api_error(error)
+            if 300 <= error.code < 400:
+                # Said without its query, which may carry a token of the service's, since the
+                # message goes into the report. A wrong address holds for every page: the reading stops.
+                target = urllib.parse.urlsplit(without_credentials(error.headers.get("Location") or ""))
+                target = urllib.parse.urlunsplit(target._replace(query="", fragment="")) or "nowhere"
+                raise PermissionError(f"HTTP {error.code}: the service redirects to {target}; "
+                                      "the key is not sent there, give the address it answers at") from error
             if error.code == 400 and optional:
                 # A model refuses a field it does not know (lightonocr: "max_completion_tokens
                 # is not supported"): the one the service names is removed, otherwise all of them.
@@ -2860,6 +2910,15 @@ def cache_folder(environ=None):
     return pathlib.Path(base) / "pdf2md" if base else pathlib.Path.home() / ".cache" / "pdf2md"
 
 
+def cache_origin(address):
+    """The address a reading is kept under: a service's name in lower case, a URL as given but for
+    its scheme and host, which carry no case. Its path does: "/v1" and "/V1" may be two services."""
+    parts = urllib.parse.urlsplit(address)
+    if not parts.netloc:
+        return address.lower()
+    return urllib.parse.urlunsplit(parts._replace(scheme=parts.scheme.lower(), netloc=parts.netloc.lower()))
+
+
 def without_credentials(address):
     """"https://user:pass@host/v1" becomes "https://host/v1"; a service name is left as is."""
     parts = urllib.parse.urlsplit(address)
@@ -2878,8 +2937,11 @@ class Cached:
     """
 
     def __init__(self, ocr, folder, origin, log=None):
-        # Written in every reading kept: a password in the address must not end up there.
+        # Written in every reading kept: a password in the address must not end up there, nor a
+        # token passed in its query. The key, a digest, keeps the whole address but the password.
         self.ocr, self.folder, self.origin = ocr, pathlib.Path(folder), without_credentials(origin)
+        parts = urllib.parse.urlsplit(self.origin)
+        self.shown = urllib.parse.urlunsplit(parts._replace(query="", fragment="")) if parts.netloc else self.origin
         self.hits = 0
         self.log, self.unwritable = log, False
 
@@ -2903,13 +2965,15 @@ class Cached:
             return text, truncated
         # A failure is not kept: the page will be read again.
         text, truncated = self.ocr(model, png, formula) if formula else self.ocr(model, png)
-        record = {"text": text, "truncated": truncated, "model": model, "origin": self.origin,
+        record = {"text": text, "truncated": truncated, "model": model, "origin": self.shown,
                   "version": __version__, "date": datetime.datetime.now().isoformat(timespec="seconds")}
         partial = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            # The readings hold the text of the documents: readable by their owner only.
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             # Written aside then renamed: a stop in mid-write does not leave a truncated reading.
-            partial.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+            with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as file:
+                file.write(json.dumps(record, ensure_ascii=False))
             partial.replace(path)
         except OSError as error:
             # Without a cache the conversion still goes to the end, but it must say so: on
@@ -3683,15 +3747,54 @@ def edge_labels(words, latex, body):
     return before, after if after != before else ""
 
 
+def split_run(token, vocabulary):
+    """The words of `vocabulary` a run of letters is made of, all of it: "whereithas" → where, it, has.
+
+    None if it is not made of them only: "other" does not hold "the", nor "hotdog" "dog".
+    """
+    cut = {0: []}  # length read → the words that make it up
+    for end in range(1, len(token) + 1):
+        for start in range(max(0, end - 40), end):
+            if start in cut and token[start:end] in vocabulary:
+                cut[end] = cut[start] + [token[start:end]]
+                break
+    return cut.get(len(token))
+
+
+def prose_words(text, vocabulary):
+    """The words of a reading, the glued ones taken apart against the PDF's `vocabulary`.
+
+    Math mode drops the spaces of a sentence a model wrote in a formula: "\\mathrm {f o r}" prints
+    its letters one by one, "whereithas" glues them. Letters set apart by spaces only are one word;
+    a brace or an operator between them ("p _ {c}") keeps them apart. The PDF glues an index to
+    its symbol, LaTeX sets it apart: neighbouring words that make up a word of the PDF give it
+    too ("s _ {i j}" gives "sij", "p _ {comp}" gives "pcomp").
+    """
+    text = re.sub(r"(?<![A-Za-z])[A-Za-z](?:[ \t]+[A-Za-z](?![A-Za-z]))+",
+                  lambda match: re.sub(r"\s+", "", match.group()), without_commands(text))
+    tokens = [token.lower() for token in re.findall(r"[A-Za-z]+", text)]
+    found = collections.Counter()
+    for i, token in enumerate(tokens):
+        found.update(split_run(token, vocabulary) or [token])
+        joined = token
+        for following in tokens[i + 1:i + 4]:
+            joined += following
+            if joined in vocabulary:
+                found[joined] += 1
+    return found
+
+
 def lost_prose(words, text, body):
     """Words of a sentence, in the body's size, that a reading lacks: more than two, a sentence is lost.
 
-    Counted: "the" printed twice and read once is one lost.
+    Counted: "the" printed twice and read once is one lost. A word counts whole, or as part of a
+    run of letters made only of the zone's words, or made of neighbouring words (`prose_words`):
+    "other" read does not give back "the".
     """
-    read = letters(without_commands(text))
     printed = collections.Counter(letters(w[4]) for w in words
                                   if re.fullmatch(r"[a-z]{3,}[,.;:]?", w[4]) and w[3] - w[1] >= 0.85 * body)
-    return [word for word, count in printed.items() for _ in range(count - read.count(word))]
+    read = prose_words(text, {letters(w[4]) for w in words} - {""})
+    return [word for word, count in printed.items() for _ in range(count - read[word])]
 
 
 def faithful_formula(latex, words, body):
@@ -3871,7 +3974,11 @@ def table_markdown(text):
             return ""
         return markdown_table(rows)
     lines = [line.strip() for line in text.splitlines() if line.strip().startswith("|")]
-    return "\n".join(lines) if len(lines) >= 3 else ""
+    # Without its "|---|" line, Markdown does not draw the table: the note would show its pipes as
+    # text. A second one would be a row of dashes in the middle. One set lower than under the first
+    # row (a head cut in two) still gives its rows with formulas, but never replaces the whole table.
+    rules = [i for i, line in enumerate(lines) if TABLE_RULE_RE.fullmatch(line)]
+    return "\n".join(lines) if len(lines) >= 3 and len(rules) == 1 and rules[0] > 0 else ""
 
 
 def table_refusal(native, table, expected=None):
@@ -3882,9 +3989,16 @@ def table_refusal(native, table, expected=None):
     """
     if not table:
         return "unusable"
+    # The shape counts the columns of the first row only: a row with a cell less, or one slid into
+    # the next, would keep it.
+    widths = {len(table_cells(line)) for line in table.splitlines() if not TABLE_RULE_RE.fullmatch(line.strip())}
+    if len(widths) > 1:
+        return "with rows of different lengths"
     if table_shape(table) != table_shape(native):
         (rows, columns), (found_rows, found_columns) = table_shape(native), table_shape(table)
         return f"of a different shape ({found_rows} rows × {found_columns} columns instead of {rows} × {columns})"
+    if not TABLE_RULE_RE.fullmatch(table.splitlines()[1].strip()):
+        return "without its rule under the head"
     expected = collections.Counter(all_words(native)) if expected is None else expected
     missing = sorted((expected - collections.Counter(all_words(table))).elements())
     kind, reason = unfaithful(missing, sum(expected.values()))
@@ -3940,9 +4054,12 @@ def read_tables(pdf_page, page, text, model, ocr):
     in LaTeX. Its reading replaces the PDF's table only if it keeps its shape and its words.
     """
     calls = replaced = 0
+    # Kept aside until every table is read: a call that fails on a later table leaves the page as
+    # read in the PDF, and the words taken off what it must give back would hide words truly missing.
+    notes, spelt_all = [], collections.Counter()
     for zone, native, expected in page.table_boxes.values():
         if text.count(native) != 1:
-            page.notes.append("table with formulas not found in the text: left as read in the PDF")
+            notes.append("table with formulas not found in the text: left as read in the PDF")
             continue
         calls += 1
         answer, truncated = ocr(model, formula_png(pdf_page, zone), TABLE)
@@ -3950,16 +4067,18 @@ def read_tables(pdf_page, page, text, model, ocr):
         refusal = table_refusal(native, table, expected)
         if refusal:
             table, taken, spelt = rows_with_formulas(native, table) if table else (native, 0, None)
-            if taken and page.expected is not None:
-                page.expected -= spelt
             if not taken:
-                page.notes.append(f"table with formulas left as read in the PDF: reading by {model} {refusal}")
+                notes.append(f"table with formulas left as read in the PDF: reading by {model} {refusal}")
                 continue
-            page.notes.append(f"table with formulas partly reread: {taken} row(s) with formulas taken from "
-                              f"the reading by {model}, the others left as read in the PDF; the whole reading "
-                              f"was {refusal}")
+            spelt_all += spelt
+            notes.append(f"table with formulas partly reread: {taken} row(s) with formulas taken from "
+                         f"the reading by {model}, the others left as read in the PDF; the whole reading "
+                         f"was {refusal}")
         text = text.replace(native, halfwidth(table))
         replaced += 1
+    page.notes.extend(notes)
+    if page.expected is not None:
+        page.expected -= spelt_all
     return text, calls, replaced
 
 
@@ -4054,7 +4173,15 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
             elif replaced:
                 page.text, page.reader, page.reason = zoned, model, "tables with formulas, read one by one"
             continue  # otherwise the page stays as read in the PDF, and its notes say why
-        if truncated:
+        if truncated and scan:
+            # Nothing to measure a scan's reading against: a cut one would pass for the whole page,
+            # and a program that trusts the exit code would take it as converted. The part read is
+            # kept, but the page counts as a failed reading (exit 3). The cache keeps the cut answer:
+            # read again, the same model would stop at the same place.
+            page.failed = True
+            page.notes.append(f"answer from {model} truncated: the end of the page is missing, "
+                              "only another model (--scan-model) may read it whole")
+        elif truncated:
             page.notes.append(f"answer from {model} truncated, the end of the page may be missing")
         if scan:
             if text:
@@ -4162,9 +4289,19 @@ def find_title(lines, title, start):
     for i, _ in texts:
         if run_in.match(lines[i]):
             return i, i
-    near = [(similarity(key, text), i) for i, text in texts if 0.7 < len(text) / len(key) < 1.4]
+    # A heading spelt a little differently from its bookmark, or without its number ("Vibration
+    # Concepts and Methods" for "Chapter 1. Vibration Concepts and Methods", Adams). Never one with
+    # a number the numbered bookmark lacks: "Chapter 2" is not "Chapter 1" misspelt but another
+    # heading. The line is replaced only if the bookmark holds each of its words: the check of the
+    # PDF's words is already done, a word lost here goes unseen. Otherwise the bookmark goes above
+    # the line, which stays (an empty range).
+    numbers = collections.Counter(re.findall(r"\d+", title))
+    near = [(similarity(key, text), i) for i, text in texts if 0.7 < len(text) / len(key) < 1.4
+            and not (numbers and collections.Counter(re.findall(r"\d+", lines[i])) - numbers)]
     if near and max(near)[0] >= 0.85:
-        return max(near)[1], max(near)[1] + 1
+        i = max(near)[1]
+        dropped = collections.Counter(all_words(lines[i])) - collections.Counter(all_words(title))
+        return (i, i) if dropped else (i, i + 1)
     return None
 
 
@@ -4331,6 +4468,33 @@ REVIEW_MATH = """<script>window.MathJax = {tex: {inlineMath: [['$', '$']]}};</sc
 <script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>"""
 
 
+def writable_folder(folder, what):
+    """Refuses before any work a folder that cannot be made: a file stands on its path."""
+    for place in (folder, *folder.parents):
+        if place.exists():
+            if not place.is_dir():
+                raise NotADirectoryError(f"{place} is a file: {what} cannot be written in {folder}")
+            return
+
+
+def write_whole(path, content):
+    """Writes a file aside, then puts it in place: a full disk or a stop leaves no file cut short.
+
+    With --overwrite, a note is only ever replaced by a complete one. The file aside is hidden
+    ("."), as Obsidian shows no such file, and is taken away if the writing fails.
+    """
+    partial = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        if isinstance(content, bytes):
+            partial.write_bytes(content)
+        else:
+            partial.write_text(content, encoding="utf-8", newline="\n")
+        partial.replace(path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+
+
 def write_review(doc, pdf, pages, sections, report, files, folder):
     """Writes the report for a program, and the review of the flagged pages for an eye.
 
@@ -4356,15 +4520,14 @@ def write_review(doc, pdf, pages, sections, report, files, folder):
                      "missing_words": page.missing, "added_words": page.added,
                      "files": by_page[page.number]} for page in pages],
     }
-    (folder / "report.json").write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n",
-                                        encoding="utf-8", newline="\n")
+    write_whole(folder / "report.json", json.dumps(data, ensure_ascii=False, indent=1) + "\n")
     escape = html.escape
     body = [f"<h1>Review of {escape(pdf.name)}</h1>",
             '<div class="summary">' + "<br>".join(escape(line) for line in report.lines()[:4])
             + f"<br>{len(flagged)} page(s) to review out of {report.pages}.</div>"]
     for page in flagged:
         name = f"pages/p{page.number:04d}.jpg"
-        (folder / name).write_bytes(doc[page.number - 1].get_pixmap(dpi=REVIEW_DPI).tobytes("jpeg", jpg_quality=75))
+        write_whole(folder / name, doc[page.number - 1].get_pixmap(dpi=REVIEW_DPI).tobytes("jpeg", jpg_quality=75))
         reader = page.reader if page.reader in ("pdf", UNREAD) else f"{page.reader} ({page.reason})"
         body.append(f'<section id="p{page.number}"><h2>p. {page.number} — {escape(reader)}'
                     f' — {escape(", ".join(by_page[page.number]))}</h2>')
@@ -4379,7 +4542,7 @@ def write_review(doc, pdf, pages, sections, report, files, folder):
     page_html = (f'<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
                  f"<title>Review of {escape(pdf.name)}</title><style>{REVIEW_STYLE}</style>\n{REVIEW_MATH}</head>\n"
                  "<body>\n" + "\n".join(body) + "\n</body></html>\n")
-    (folder / "review.html").write_text(page_html, encoding="utf-8", newline="\n")
+    write_whole(folder / "review.html", page_html)
 
 
 # --- conversion --------------------------------------------------------------------
@@ -4397,6 +4560,10 @@ def convert(pdf, out=None, level=1, pages=None, ocr_pages=None, ocr=None, models
     models = models or MODELS
     if out.exists() and not out.is_dir():
         raise NotADirectoryError(f"{out} is a file: the output must be a folder")
+    # Before any work: an output found unwritable at the end would cost every model's reading.
+    writable_folder(out, "the notes")
+    if review:
+        writable_folder(pathlib.Path(review), "the review")
     if out.exists() and any(out.iterdir()) and not overwrite:
         raise FileExistsError(f"{out} exists and is not empty (--overwrite to write over it)")
 
@@ -4571,9 +4738,9 @@ def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, l
         if cited:
             (out / "images").mkdir(exist_ok=True)
         for name in cited:
-            shutil.copyfile(pathlib.Path(tmp) / sources[name], out / "images" / name)
+            write_whole(out / "images" / name, (pathlib.Path(tmp) / sources[name]).read_bytes())
         for filename, text in texts.items():
-            (out / filename).write_text(text, encoding="utf-8", newline="\n")
+            write_whole(out / filename, text)
         if review:
             write_review(doc, pdf, ordered, sections, report, sorted(texts), pathlib.Path(review))
     return report
@@ -4724,7 +4891,7 @@ def main(argv=None):
     if notice:
         print(notice, flush=True)
     if ocr is not None and not args.no_cache:
-        ocr = Cached(ocr, args.cache or cache_folder(), args.api.lower() if args.api else args.ollama,
+        ocr = Cached(ocr, args.cache or cache_folder(), cache_origin(args.api or args.ollama),
                      log=lambda message: print(message, file=sys.stderr, flush=True))
     try:
         report = convert(

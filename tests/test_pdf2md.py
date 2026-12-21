@@ -1,5 +1,7 @@
 """Tests of pdf2md. The test PDF is made here: no real document is needed."""
 import collections
+import json
+import os
 import pathlib
 import re
 import sys
@@ -48,6 +50,24 @@ def read(folder):
 
 # --- pure functions ----------------------------------------------------------------
 
+def test_lost_prose_counts_whole_words_or_runs_made_only_of_the_zone_words():
+    def at_size(text):
+        return [(0, 0, 10, 12, word) for word in text.split()]
+
+    # The audit of 20/12/2026: found as parts of other words, these three were never lost.
+    assert pdf2md.lost_prose(at_size("the cat dog"), "other concatenate hotdog", 12) == ["the", "cat", "dog"]
+    # Math mode prints a sentence's letters one by one, or glued: the zone's words still make it up.
+    sentence = at_size("where it has the value")
+    assert pdf2md.lost_prose(sentence, r"\mathrm {w h e r e i t h a s} t h e value", 12) == []
+    assert pdf2md.lost_prose(sentence, r"\text{whereithas the value}", 12) == []
+    assert pdf2md.lost_prose(sentence, r"\theta = v", 12) == ["where", "has", "the", "value"]
+    # The PDF glues an index to its symbol, LaTeX sets it apart (LS-DYNA, Vol. II, p. 69, 196, 375).
+    symbols = at_size("sij seff pcomp for IFLG2")
+    latex = (r"s _ {i j} = s _ {\mathrm {e f f}} p _ {\mathrm {c o m p}}, \varepsilon _ {x y} ^ {p} "
+             r"\mathrm {f o r}\ \mathrm {I F L G 2}")
+    assert pdf2md.lost_prose(symbols, latex, 12) == []
+
+
 def test_the_versions_of_pymupdf_are_pinned_the_same_in_both_places():
     # pymupdf4llm 2.3 changed the text of OpenStax ch. 2-3 the day after its release (99 lines,
     # 24 more words lost): a new version comes in by decision, after bench/replay.py.
@@ -82,8 +102,18 @@ def test_a_long_bookmark_in_cjk_gives_a_file_the_system_accepts(tmp_path):
 
 def test_parse_pages():
     assert pdf2md.parse_pages("3,1-2,9-12", 10) == [1, 2, 3, 9, 10]
-    assert pdf2md.parse_pages("9-12", 3) == [] and pdf2md.parse_pages("3-1", 3) == []
+    assert pdf2md.parse_pages("9-12", 3) == []
+    with pytest.raises(ValueError, match='reversed page range: "40-1", write "1-40"'):
+        pdf2md.parse_pages("1,40-1", 100)
     assert pdf2md.parse_pages("1-1000000000", 3) == [1, 2, 3]
+    # The audit of 20/12/2026: "1--2" suggested writing "-2-1", "1-0" writing "0-1".
+    for spec, said in (("1--2", 'invalid page range: "1--2", write "7" or "7-12"'),
+                       ("0-1", 'invalid page range: "0-1", pages are counted from 1'),
+                       ("1-0", 'reversed page range: "1-0", write "0-1"'),
+                       ("-3", 'invalid page range: "-3", write "7" or "7-12"')):
+        with pytest.raises(ValueError) as raised:
+            pdf2md.parse_pages(spec, 10)
+        assert str(raised.value) == said, spec
 
 
 def test_mark_headings_finds_demotes_and_inserts():
@@ -100,6 +130,27 @@ def test_mark_headings_finds_demotes_and_inserts():
         text, [(4, "2.1. Loads"), (5, "A very long title that the layout cut in two lines"), (6, "Absent")])
     assert lines == ["fin du paragraphe précédent", 4, "texte", "**Note:**", 5, 6, "| Loads | x |"]
     assert missing == [6]
+
+
+def test_a_bookmark_never_takes_the_place_of_a_heading_with_other_numbers():
+    # The audit of 20/12/2026: "Chapter 2" was replaced by the bookmark "Chapter 1", unreported.
+    for bookmark, printed in (("Chapter 1", "Chapter 2"), ("Chapter 10", "## Chapter 11")):
+        lines, missing = pdf2md.mark_headings(f"intro\n{printed}\ntexte", [(0, bookmark)])
+        assert printed in lines or pdf2md.demote(printed) in lines
+        assert missing == [0]
+
+
+def test_a_bookmark_spelt_differently_keeps_the_words_of_its_heading():
+    # A bookmark that holds every word of the heading takes its place, as an identical one would,
+    # its number included: Adams prints the title of its chapter without "Chapter 1.".
+    lines, missing = pdf2md.mark_headings("## Heat Transfer Basics\ntexte", [(0, "The Heat Transfer Basics")])
+    assert lines == [0, "texte"] and missing == []
+    lines, missing = pdf2md.mark_headings("**_Vibration Concepts and Methods_**\ntexte",
+                                          [(0, "Chapter 1. Vibration Concepts and Methods")])
+    assert lines == [0, "texte"] and missing == []
+    # Otherwise it goes above the heading, which stays, as bold, with the word the bookmark lacks.
+    lines, missing = pdf2md.mark_headings("## Heat Transfer Basics\ntexte", [(0, "Heat Transfert Basics")])
+    assert lines == [0, "**Heat Transfer Basics**", "texte"] and missing == []
 
 
 def test_mark_headings_prefers_the_heading_over_an_identical_text_line():
@@ -335,6 +386,32 @@ def test_page_without_text_goes_to_the_scan_model(converted):
     assert calls == ["qwen3.6:35b"]
     assert third.startswith("# Chapter 3: Gamma") and "Texte lu sur l'image." in third
     assert report.by_model == [(3, "qwen3.6:35b", "page without text")] and report.unread == []
+
+
+def test_a_truncated_scan_reading_is_kept_but_counts_as_failed(tmp_path):
+    # Nothing to measure a scan's reading against: exiting 0 would pass a page cut in half for read.
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    report = pdf2md.convert(pdf, ocr=lambda model, png: ("Début de la page lue.", True), log=lambda message: None)
+    assert report.failed == [3] and report.code == 3 and report.unread == []
+    assert "Début de la page lue." in read(pdf.with_suffix(""))["3 - Chapter 3 Gamma.md"]
+    assert (3, "answer from qwen3.6:35b truncated: the end of the page is missing, only another model "
+               "(--scan-model) may read it whole") in report.notes
+
+
+def test_a_heading_with_another_number_than_its_bookmark_stays_in_the_notes(tmp_path):
+    pdf = tmp_path / "guide.pdf"
+    doc = pymupdf.open()
+    for size in (11, 20):
+        page = doc.new_page()
+        page.insert_text((72, 90), "Chapter 2", fontsize=size)
+        page.insert_text((72, 130), BODY, fontsize=11)
+    doc.set_toc([[1, "Chapter 1", 1], [1, "Chapter 3", 2]])
+    doc.save(pdf)
+    report = pdf2md.convert(pdf, ocr=None, log=lambda message: None)
+    notes = "\n".join(read(pdf.with_suffix("")).values())
+    assert notes.count("Chapter 2") == 2
+    assert report.misplaced == [("Chapter 1", 1), ("Chapter 3", 2)]
 
 
 def test_index_links_every_file_and_reports_the_conversion(converted):
@@ -598,6 +675,44 @@ def test_spans_and_report_lines_group_pages():
     assert "Unread pages: p. 1-2" in lines
 
 
+def test_a_line_whose_numbers_change_recurs_only_if_one_follows_the_page(tmp_path):
+    pdf = tmp_path / "guide.pdf"
+    make_simple_pdf(pdf, [[f"Page {n} of 3", "Release 2024 confidential", f"Step {step} completed", f"Run {n}"]
+                          for n, step in ((1, 4), (2, 7), (3, 9))])
+    doc = pymupdf.open(pdf)
+    repeated = pdf2md.repeated_lines(doc)
+    doc.close()
+    # The page's number, a line as is: a footer. Numbers that do not follow the pages: three lines.
+    assert {"pageof", "releaseconfidential"} <= repeated and "stepcompleted" not in repeated
+    # A number that follows the pages cannot be told from a page number: "Run 1", "Run 2", "Run 3".
+    assert "run" in repeated
+
+
+def test_a_caption_never_counts_as_a_running_line():
+    repeated = {pdf2md.line_key("Figure 1 caption"), pdf2md.line_key("Page 1")}
+    assert not pdf2md.running_line("Figure 2 caption", repeated) and pdf2md.running_line("Page 2", repeated)
+    for caption in ("FIGURE 1.3 Initial growth", "Fig. 2 Shaft", "Table IV Loads", "Tableau 3 : Charges"):
+        assert pdf2md.CAPTION_RE.match(caption), caption
+    for line in ("Table of Contents", "Figures and tables", "Table civil works"):
+        assert not pdf2md.CAPTION_RE.match(line), line
+
+
+def test_numbered_captions_at_the_foot_of_their_pages_are_kept(tmp_path):
+    # The audit of 20/12/2026: "Figure 1 caption" to "Figure 3 caption" shared a key without their
+    # numbers, recurred on three pages, and all three were dropped as a footer, without a note.
+    pdf = tmp_path / "guide.pdf"
+    doc = pymupdf.open()
+    for n in (1, 2, 3):
+        page = doc.new_page()
+        for i, line in enumerate(PARAGRAPH):
+            page.insert_text((72, 90 + 16 * i), line, fontsize=11)
+        page.insert_text((72, 800), f"Figure {n} caption", fontsize=9)
+    doc.save(pdf)
+    pdf2md.convert(pdf, ocr=None, log=lambda message: None)
+    text = text_of(pdf.with_suffix(""))
+    assert all(f"Figure {n} caption" in text for n in (1, 2, 3))
+
+
 def test_footers_of_one_pdf_do_not_follow_into_the_next(tmp_path):
     footer = "Release 2024 - All rights reserved - proprietary information"
     first, second = tmp_path / "premier.pdf", tmp_path / "second.pdf"
@@ -643,11 +758,38 @@ def test_a_model_that_times_out_is_not_asked_again(tmp_path):
     assert len(calls) == 1 and report.unread == [1, 2, 3]
 
 
+def test_an_output_under_a_file_is_refused_before_any_model_reads(tmp_path):
+    # The audit of 20/12/2026: the model was called, then the notes could not be written.
+    pdf = tmp_path / "guide.pdf"
+    make_pdf(pdf)
+    (tmp_path / "fichier").write_text("x")
+    for out, review in ((tmp_path / "fichier" / "sortie", None), (tmp_path / "sortie", tmp_path / "fichier" / "r")):
+        with pytest.raises(NotADirectoryError, match="is a file"):
+            pdf2md.convert(pdf, out, ocr=never_called, review=review, log=lambda message: None)
+    assert not (tmp_path / "sortie").exists()
+
+
+def test_a_file_written_whole_replaces_the_old_one_only_once_complete(tmp_path, monkeypatch):
+    note = tmp_path / "note.md"
+    note.write_text("ancienne version")
+
+    def full_disk(self, *args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(pathlib.Path, "write_text", full_disk)
+    with pytest.raises(OSError):
+        pdf2md.write_whole(note, "nouvelle version")
+    monkeypatch.undo()
+    assert note.read_text() == "ancienne version" and [p.name for p in tmp_path.iterdir()] == ["note.md"]
+    pdf2md.write_whole(note, "nouvelle version")
+    assert note.read_text() == "nouvelle version" and [p.name for p in tmp_path.iterdir()] == ["note.md"]
+
+
 def test_main_gives_clear_messages(tmp_path, capsys, monkeypatch):
     pdf = tmp_path / "guide.pdf"
     make_pdf(pdf)
     assert pdf2md.main([str(pdf), "--pages", "2-abc", "--ocr", "no"]) == 1
-    assert 'invalid page number: "2-abc"' in capsys.readouterr().err
+    assert 'invalid page range: "2-abc", write "7" or "7-12"' in capsys.readouterr().err
     (tmp_path / "fichier.txt").write_text("x")
     assert pdf2md.main([str(pdf), "-o", str(tmp_path / "fichier.txt"), "--ocr", "no"]) == 1
     assert "is a file" in capsys.readouterr().err
@@ -908,6 +1050,23 @@ def test_ask_api_asks_again_when_the_service_is_busy(monkeypatch):
     assert "Authorization" not in received[0][1]  # without a key, no empty header
 
 
+def test_ask_api_does_not_follow_a_redirect_with_the_key():
+    # urllib would follow a 302 to another host with the "Authorization" header: the key would go there.
+    elsewhere, target, reached = serve_api([api_reply("Lu.")])
+    moved = (302, {"Location": target.replace("127.0.0.1", "localhost") + "chat/completions?token=abc"}, {})
+    server, url, received = serve_api([moved])
+    try:
+        with pytest.raises(PermissionError) as raised:
+            pdf2md.ask_api(url, "secret", "modele", b"png", timeout=10)
+    finally:
+        server.shutdown()
+        elsewhere.shutdown()
+    assert len(received) == 1 and reached == []
+    said = str(raised.value)
+    assert said.startswith("HTTP 302: the service redirects to http://localhost:")
+    assert "/v1/chat/completions;" in said and "token" not in said and "secret" not in said
+
+
 def test_ask_api_gives_up_and_says_why(monkeypatch):
     monkeypatch.setattr(pdf2md.time, "sleep", lambda seconds: None)
     for replies, kind, said, calls in [
@@ -1120,6 +1279,20 @@ def test_command_line_keeps_readings_unless_told_not_to(tmp_path, monkeypatch):
     assert len(calls) == 1
     assert pdf2md.main([str(pdf), "-o", str(tmp_path / "c"), "--no-cache"]) == 0
     assert len(calls) == 2
+
+
+def test_the_cache_keeps_no_token_of_the_address_and_only_for_its_owner(tmp_path):
+    cached = pdf2md.Cached(lambda model, png: ("lu", False), tmp_path / "cache", "https://h/v1?key=SECRET#frag")
+    cached("glm-ocr", b"page")
+    [path] = (tmp_path / "cache").glob("*/*.json")
+    assert "SECRET" not in path.read_text(encoding="utf-8") and json.loads(path.read_text())["origin"] == "https://h/v1"
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600 and path.parent.stat().st_mode & 0o777 == 0o700
+    # The key still tells two addresses apart, the case of a path included.
+    other = pdf2md.Cached(lambda model, png: ("lu", False), tmp_path / "cache", "https://h/v1?key=OTHER")
+    assert other.path("glm-ocr", b"page") != cached.path("glm-ocr", b"page")
+    assert pdf2md.cache_origin("HTTPS://Host.example/V1") == "https://host.example/V1"
+    assert pdf2md.cache_origin("Scaleway") == "scaleway"
 
 
 def test_the_cache_keeps_no_password_of_the_address(tmp_path):
@@ -1389,6 +1562,40 @@ def test_a_table_reading_that_changes_shape_or_loses_words_is_refused():
     assert pdf2md.table_refusal(NATIVE_TABLE, READ_TABLE) == ""
 
 
+def test_a_table_reading_with_a_row_a_cell_short_is_refused():
+    # The shape counts the columns of the head: a cell run into its neighbour further down kept it.
+    short = READ_TABLE.replace("| > 0 | 0 |", "> 0 | 0 |")
+    assert pdf2md.table_shape(short) == pdf2md.table_shape(NATIVE_TABLE)
+    assert pdf2md.table_refusal(NATIVE_TABLE, short) == "with rows of different lengths"
+
+
+def test_a_table_reading_that_fails_leaves_the_page_as_it_was():
+    # The audit of 20/12/2026: the first table's rows were taken, the second call failed, and the page
+    # kept the PDF text while the words its LaTeX spelt (Ea, β) were no longer expected nor checked.
+    native = "\n".join(["|VARIABLE|DESCRIPTION|", "|---|---|", "|EA|Young’s Modulus Ea|",
+                         "|BETA|β, decay constant|", "|TR|Constraint code:|", "||EQ.0: Free|"])
+    # Refused whole, as it runs "EQ.0: Free" into the row above: its rows with formulas are taken.
+    read = "\n".join(["| VARIABLE | DESCRIPTION |", "|---|---|", r"| EA | Young’s Modulus $E_a$ |",
+                       r"| BETA | $\beta$, decay constant |", "| TR | Constraint code: EQ.0: Free |"])
+    doc, page = table_page()
+    page.text = f"Avant.\n\n{native}\n\n{NATIVE_TABLE}\n\nAprès."
+    page.table_boxes = {7: ((50.0, 100.0, 400.0, 200.0), native, None),
+                        8: ((50.0, 300.0, 400.0, 400.0), NATIVE_TABLE, None)}
+    page.expected = collections.Counter(pdf2md.all_words(page.text))
+    expected, text = page.expected.copy(), page.text
+    answers = iter([(read, False)])
+
+    def ocr(model, png, kind=False):
+        try:
+            return next(answers)
+        except StopIteration:
+            raise TimeoutError("the model stopped answering") from None
+
+    pdf2md.read_with_models(doc, [page], pdf2md.MODELS, ocr, 150, lambda message: None)
+    assert page.failed and page.text == text and page.expected == expected
+    assert not any("reread" in note for note in page.notes), page.notes
+
+
 def test_the_rows_with_formulas_of_a_refused_table_reading_are_taken_one_by_one():
     native = "\n".join(["|VARIABLE|DESCRIPTION|", "|---|---|", "|EA|Young’s Modulus Ea|",
                          "|BETA|β, decay constant|", "|TR|Constraint code:|", "||EQ.0: Free|",
@@ -1440,6 +1647,13 @@ def test_table_markdown_reads_html_and_markdown_answers():
     assert pdf2md.table_markdown('<table><tr><td colspan="2">a</td></tr><tr><td>b</td><td>c</td></tr></table>') == ""
     assert pdf2md.table_markdown("<table><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table>") == ""
     assert pdf2md.table_markdown("| a | b |\n|---|---|") == ""
+    # Without its rule, or with a second one, Markdown does not draw the table as read.
+    assert pdf2md.table_markdown("| a | b |\n| c | d |\n| e | f |") == ""
+    assert pdf2md.table_markdown("| a | b |\n|---|---|\n| c | d |\n|---|---|\n| e | f |") == ""
+    # Set lower, it is kept for the rows with formulas, but never replaces the whole table.
+    low = "| a | b |\n| c | d |\n|---|---|\n| e | f |"
+    assert pdf2md.table_markdown(low) == low
+    assert pdf2md.table_refusal("| a | b |\n|---|---|\n| c | d |\n| e | f |", low) == "without its rule under the head"
     assert pdf2md.table_shape(NATIVE_TABLE) == pdf2md.table_shape(READ_TABLE) == (3, 3)
     assert pdf2md.table_shape(r"| a \| b | c |") == (1, 2)
 

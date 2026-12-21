@@ -42,7 +42,9 @@ chapter, ready for [Obsidian](https://obsidian.md) or any Markdown tool.
 </picture>
 
 Each formula is cropped and read on its own; its LaTeX replaces the formula in the PDF's
-text, and the text itself never goes through the model. A formula set inside a paragraph in a
+text, and the text around it does not go through the model. Only scanned pages, and a page
+whose formulas cannot be read one by one or that `--ocr-pages` names, are sent to the model
+whole, text included: with `--api`, that text leaves the machine. A formula set inside a paragraph in a
 math font needs no model: its LaTeX is written from the characters and strokes of the PDF.
 
 ## Quick start
@@ -65,6 +67,8 @@ ollama pull qwen3.6:35b    # scanned pages
 ```
 
 ## Usage
+
+The examples write `pdf2md.py` for `uv run pdf2md.py` or `python pdf2md.py`.
 
 ```
 pdf2md.py guide.pdf                          # the whole document, next to the PDF
@@ -95,7 +99,8 @@ pdf2md.py guide.pdf --api openrouter --formula-model thinkingmachines/inkling-2-
 | `--cache DIR`, `--no-cache` | where model readings are kept, or not at all |
 
 Exit code: `0` converted, `1` error, `2` converted with unread pages, `3` converted but readings
-by a model failed (those pages keep the PDF text, `report.json` says which), `130` interrupted.
+by a model failed (those pages keep the PDF text, or the part of a scan read before the answer
+was cut; the report says which, as does `report.json` with `--review`), `130` interrupted.
 
 </details>
 
@@ -170,7 +175,9 @@ guide/
   only if it has as many cells and keeps the words of its row.
 - **Tables merged by the layout** are split along the ruling lines of the page, without a
   model.
-- **Scanned pages** are read whole by the scan model.
+- **Scanned pages** are read whole by the scan model. An answer cut before its end keeps
+  what was read, but the page counts as a failed reading (exit `3`): nothing on a scan
+  measures what is missing. The cut answer is cached; only another model reads it again.
 - A page that has text and is read whole (fallback, `--ocr-pages`) keeps the PDF text if
   the reading loses more than 10 % of the words the PDF carries, or a single number. The
   measure is the PDF's words, not its direct reading, which writes the indices of a formula
@@ -257,7 +264,8 @@ the pages read by a model against the PDF.
 
 ## Formula bench
 
-`bench/bench.py` measures a model on formulas, against references reviewed by hand:
+`bench/bench.py` measures a model on formulas, against references reviewed by hand
+(`python bench/bench.py`, as `python bench/replay.py` below):
 
 ```
 bench/bench.py seed NAME guide.pdf --pages 19,53    # first reading, to review
@@ -267,7 +275,12 @@ bench/bench.py measure NAME --model glm-ocr         # exact formulas, difference
 
 The shipped reference, `openstax-physics-1`, covers 29 formulas from *University Physics
 Volume 1* (OpenStax, CC BY 4.0, https://openstax.org/books/university-physics-volume-1).
-Download the PDF from its `source` into `bench/local/`, which git ignores.
+Download the PDF from its `source` into `bench/local/`, which git ignores; a reference
+refuses a PDF whose SHA-256 is not the one it records.
+
+A new reference is written in `bench/local/`: it holds what the document prints, and most
+documents cannot be published. `seed --public` writes it in `bench/references/`, for a
+document whose license allows it; outside `bench/`, only the PDF's name is recorded.
 
 Each measurement adds a row to [`bench/results.md`](bench/results.md), or to
 `bench/local/results.md` for a reference kept local; `--no-record` leaves the table alone.

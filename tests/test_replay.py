@@ -54,6 +54,15 @@ def test_a_comparison_says_which_counts_pages_and_notes_changed():
     assert replay.show(old, new, 2)[2:] == ["@@ -1 +1 @@", "-before", "+after"]
 
 
+def test_a_comparison_names_the_pages_whose_reading_failed_and_another_pdf():
+    # The audit of 20/12/2026: one page failing in place of another left the count, and the report, alike.
+    old = {**snap("0.1", {}, {"1": "a", "2": "b"}, failed=[1]), "sha256": "1" * 64}
+    new = {**snap("0.2", {}, {"1": "a", "2": "b"}, failed=[2]), "sha256": "2" * 64}
+    lines = replay.compare(old, new)
+    assert "  not the same PDF: its SHA-256 differs" in lines
+    assert lines[-2:] == ["  p. 1; reading failed: yes -> no", "  p. 2; reading failed: no -> yes"]
+
+
 def test_a_replay_of_a_pdf_without_formulas_needs_no_reading(tmp_path):
     pdf = tmp_path / "a.pdf"
     doc = pymupdf.open()

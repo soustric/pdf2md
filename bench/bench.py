@@ -3,7 +3,7 @@
 A word count sees neither a badly closed root nor a lost sign. This bench compares the
 LaTeX a model returns for each formula with a reference reviewed once by a human.
 
-    bench.py seed NAME PDF --pages 19,53           # reads the formulas, writes references/NAME.json
+    bench.py seed NAME PDF --pages 19,53           # reads the formulas, writes local/NAME.json
     bench.py review NAME -o review.html            # each formula next to its reference, to review
     bench.py measure NAME --model glm-ocr          # scores a model: time, exact formulas
     bench.py measure NAME --api scaleway --model mistral-small-3.2-24b-instruct-2506 --formulas page
@@ -13,6 +13,7 @@ reference that is not public.
 
 NAME is a reference name, looked up in bench/references/ then in bench/local/ (git-ignored,
 for references built on documents that cannot be published), or the path of a JSON file.
+A new reference goes to bench/local/; only `seed --public` writes it in bench/references/.
 A reference is corrected by hand in its file, then marked "reviewed": true.
 """
 from __future__ import annotations
@@ -21,6 +22,7 @@ import argparse
 import base64
 import datetime
 import difflib
+import hashlib
 import html
 import json
 import os
@@ -179,15 +181,27 @@ def best_match(reference, blocks):
     return max(blocks, key=lambda block: similarity(reference, block), default="")
 
 
-def reference_path(name, existing=True):
-    """The file of a reference: a path as given, otherwise a name in references/, then in local/."""
+def reference_path(name, existing=True, public=False):
+    """The file of a reference: a path as given, otherwise a name in references/, then in local/.
+
+    A new one goes to local/, which git ignores, unless it is `public`: a reference holds what
+    a document prints, and most documents cannot be published.
+    """
     path = pathlib.Path(name)
     if path.suffix == ".json" or len(path.parts) > 1:
         return path
     candidates = [REFERENCES / f"{name}.json", LOCAL / f"{name}.json"]
     if existing:
         return next((candidate for candidate in candidates if candidate.exists()), candidates[0])
-    return candidates[0]
+    return candidates[0] if public else candidates[1]
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        for block in iter(lambda: file.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def load(name):
@@ -205,6 +219,10 @@ def open_pdf(args, data):
     if not path.exists():
         source = f", download it from {data['source']}" if data.get("source") else ""
         sys.exit(f"Error: no PDF at {path} (--pdf to give its path{source})")
+    # Another edition under the same name puts other formulas in the same zones: every reading
+    # would be scored against formulas it was never shown.
+    if data.get("sha256") and sha256(path) != data["sha256"]:
+        sys.exit(f"Error: {path} is not the PDF of the reference (its SHA-256 differs)")
     return pymupdf.open(path)
 
 
@@ -227,7 +245,7 @@ def reader(args):
 
 
 def seed(args):
-    path = reference_path(args.name, existing=False)
+    path = reference_path(args.name, existing=False, public=args.public)
     if path.exists() and not args.overwrite:
         sys.exit(f"Error: {path} exists (--overwrite to start from scratch, reviews included)")
     ocr, model = reader(args)
@@ -246,8 +264,10 @@ def seed(args):
             formulas.append({"page": number, "box": index, "zone": [round(value, 1) for value in zone],
                              "latex": pdf2md.block_formula(text), "reviewed": False})
     # Inside bench/, the PDF is recorded relative to it, so the reference works in any clone.
+    # Outside, a published reference keeps only its name: a path says whose machine it was.
     pdf = args.pdf.resolve()
-    data = {"pdf": str(pdf.relative_to(BENCH) if pdf.is_relative_to(BENCH) else pdf), "pages": numbers, "seed": model, "formulas": formulas}
+    where = pdf.relative_to(BENCH) if pdf.is_relative_to(BENCH) else pathlib.Path(pdf.name) if args.public else pdf
+    data = {"pdf": where.as_posix(), "sha256": sha256(pdf), "pages": numbers, "seed": model, "formulas": formulas}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8", newline="\n")
     print(f"{len(formulas)} formulas written to {path}: to review, then to mark \"reviewed\"")
@@ -297,7 +317,7 @@ def measure(args):
     if not args.no_cache:
         # A reading with reasoning is kept apart: the cache key does not know about it.
         folder = pathlib.Path(args.cache or pdf2md.cache_folder()) / ("think" if args.think else "")
-        ocr = pdf2md.Cached(ocr, folder, args.api.lower() if args.api else args.ollama)
+        ocr = pdf2md.Cached(ocr, folder, pdf2md.cache_origin(args.api or args.ollama))
     doc = open_pdf(args, data)
     pages = native_pages(doc, data["pages"])
     by_page = {}
@@ -314,8 +334,12 @@ def measure(args):
             text = pdf2md.clean_model_output(ocr(model, png)[0])
             missing, total = pdf2md.lost_words(pages[number].text, text)
             lost, words = lost + len(missing), words + total
-            blocks = BLOCK_RE.findall(text)
-            readings = [best_match(f["latex"], blocks) for f in formulas]
+            # A block answers one reference only: the closest one for two formulas would score twice.
+            blocks, readings = BLOCK_RE.findall(text), []
+            for formula in formulas:
+                readings.append(best_match(formula["latex"], blocks))
+                if readings[-1] in blocks:
+                    blocks.remove(readings[-1])
         spent = time.monotonic() - started
         seconds += spent
         calls += len(formulas) if args.formulas == "zones" else 1
@@ -413,6 +437,9 @@ def main(argv=None):
     command.add_argument("pdf", type=pathlib.Path)
     command.add_argument("--pages", required=True)
     command.add_argument("--overwrite", action="store_true")
+    command.add_argument("--public", action="store_true",
+                         help="writes a new reference in bench/references/, published with the code, "
+                              "rather than in bench/local/: only for a document that may be published")
     model_options(command)
     command.set_defaults(run=seed)
 

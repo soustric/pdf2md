@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import collections
 import difflib
+import hashlib
 import json
 import os
 import pathlib
@@ -87,7 +88,8 @@ def snapshot(pdf, pages, ocr, models):
     for page, note in report.notes:
         notes[str(page)].append(note)
     return {
-        "pdf": pathlib.Path(pdf).name, "pages": pages, "version": pdf2md.__version__,
+        "pdf": pathlib.Path(pdf).name, "sha256": hashlib.sha256(pathlib.Path(pdf).read_bytes()).hexdigest(),
+        "pages": pages, "version": pdf2md.__version__,
         "seconds": round(time.monotonic() - started), "hits": ocr.hits, "missed": ocr.missed,
         "bookmarks": report.bookmarks, "misplaced": [[title, page] for title, page in report.misplaced],
         "readers": {str(page): model for page, model, _ in report.by_model},
@@ -112,6 +114,9 @@ def compare(old, new):
     out = [f"{old['version']} -> {new['version']}, pages {new['pages']}"]
     if old["pages"] != new["pages"] or old["pdf"] != new["pdf"]:
         out.append(f"  not the same pages: {old['pdf']} {old['pages']} against {new['pdf']} {new['pages']}")
+    # Two editions of a manual share a name: compared, every page would seem to change.
+    if old.get("sha256") and new.get("sha256") and old["sha256"] != new["sha256"]:
+        out.append("  not the same PDF: its SHA-256 differs")
     before, after = summary(old), summary(new)
     for name in sorted(before.keys() | after.keys(), key=lambda name: -max(before[name], after[name])):
         sign = " " if before[name] == after[name] else "*"
@@ -119,12 +124,18 @@ def compare(old, new):
     changed = sorted((int(page) for page in old["text"].keys() | new["text"].keys()
                       if old["text"].get(page) != new["text"].get(page)))
     out.append(f"  text changed on {len(changed)} page(s)" + (": " + pdf2md.spans(changed) if changed else ""))
-    for page in sorted({*old["notes"], *new["notes"], *old["readers"], *new["readers"]}, key=int):
+    # The count of failed pages can stay the same while other pages fail: they are named.
+    failed = (set(map(str, old["failed"])), set(map(str, new["failed"])))
+    for page in sorted({*old["notes"], *new["notes"], *old["readers"], *new["readers"], *failed[0], *failed[1]},
+                       key=int):
         gone = [note for note in old["notes"].get(page, []) if note not in new["notes"].get(page, [])]
         came = [note for note in new["notes"].get(page, []) if note not in old["notes"].get(page, [])]
         reader = (old["readers"].get(page, "pdf"), new["readers"].get(page, "pdf"))
-        if gone or came or reader[0] != reader[1]:
-            out.append(f"  p. {page}" + (f": read by {reader[0]} -> {reader[1]}" if reader[0] != reader[1] else ""))
+        fails = (page in failed[0], page in failed[1])
+        if gone or came or reader[0] != reader[1] or fails[0] != fails[1]:
+            out.append(f"  p. {page}" + (f": read by {reader[0]} -> {reader[1]}" if reader[0] != reader[1] else "")
+                       + (f"; reading failed: {'yes' if fails[0] else 'no'} -> {'yes' if fails[1] else 'no'}"
+                          if fails[0] != fails[1] else ""))
             out += [f"    - {note}" for note in gone] + [f"    + {note}" for note in came]
     return out
 
@@ -157,7 +168,7 @@ def main(argv=None):
     if args.api and not only:
         parser.error("with --api, name the model with --formula-model or --scan-model")
     models = {role: given[role] or only or pdf2md.MODELS[role] for role in pdf2md.MODELS}
-    ocr = CacheOnly(args.cache or pdf2md.cache_folder(), args.api.lower() if args.api else args.ollama)
+    ocr = CacheOnly(args.cache or pdf2md.cache_folder(), pdf2md.cache_origin(args.api or args.ollama))
     new = snapshot(args.pdf, args.pages, ocr, models)
     print(f"pdf2md {new['version']}, {new['pdf']} p. {new['pages']}: {new['seconds']} s, "
           f"{new['hits']} readings from the cache, {new['missed']} missed")

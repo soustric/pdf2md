@@ -43,7 +43,9 @@ raison d'un fichier par chapitre, prêt pour [Obsidian](https://obsidian.md) ou 
 </picture>
 
 Chaque formule est découpée et lue à part, puis son LaTeX prend sa place dans le texte du
-PDF. Le texte, lui, ne passe jamais par le modèle. Une formule composée dans un paragraphe en
+PDF. Le texte qui l'entoure ne passe pas par le modèle. Seules les pages scannées, et une page
+dont les formules ne peuvent être lues une à une ou que nomme `--ocr-pages`, sont envoyées
+entières au modèle, texte compris : avec `--api`, ce texte quitte la machine. Une formule composée dans un paragraphe en
 police mathématique se passe de modèle : son LaTeX est écrit d'après les caractères et les
 traits du PDF.
 
@@ -67,6 +69,8 @@ ollama pull qwen3.6:35b    # pages scannées
 ```
 
 ## Utilisation
+
+Les exemples écrivent `pdf2md.py` pour `uv run pdf2md.py` ou `python pdf2md.py`.
 
 ```
 pdf2md.py guide.pdf                          # tout le document, à côté du PDF
@@ -97,8 +101,9 @@ pdf2md.py guide.pdf --api openrouter --formula-model thinkingmachines/inkling-2-
 | `--cache DIR`, `--no-cache` | où garder les lectures des modèles, ou ne pas les garder |
 
 Codes de retour : `0` converti, `1` erreur, `2` converti avec des pages non lues, `3` converti
-mais des lectures par un modèle ont échoué (ces pages gardent le texte du PDF, `report.json` dit
-lesquelles), `130` interrompu.
+mais des lectures par un modèle ont échoué (ces pages gardent le texte du PDF, ou la partie d'un
+scan lue avant que la réponse soit coupée ; le compte rendu dit lesquelles, comme `report.json`
+avec `--review`), `130` interrompu.
 
 </details>
 
@@ -177,7 +182,10 @@ guide/
   si elle a autant de cellules et garde les mots de sa ligne.
 - **Les tableaux que la mise en page a réunis** sont séparés d'après les filets de la page,
   sans modèle.
-- **Les pages scannées** sont lues entières par le modèle des scans.
+- **Les pages scannées** sont lues entières par le modèle des scans. Une réponse coupée avant
+  sa fin garde ce qui a été lu, mais la page compte comme une lecture en échec (code `3`) :
+  rien sur un scan ne mesure ce qui manque. La réponse coupée est gardée en cache ; seul un
+  autre modèle la relit.
 - Une page qui a du texte et qu'un modèle lit en entier (en repli, ou avec `--ocr-pages`)
   garde le texte du PDF si la lecture perd plus de 10 % des mots que porte le PDF, ou un seul
   nombre. La mesure se fait sur les mots du PDF, et non sur sa lecture directe, qui écrit les
@@ -270,7 +278,7 @@ manquante : relisez en regard du PDF les pages lues par un modèle.
 ## Banc des formules
 
 `bench/bench.py` mesure un modèle sur les formules, en le comparant à des références relues
-à la main :
+à la main (`python bench/bench.py`, comme `python bench/replay.py` plus bas) :
 
 ```
 bench/bench.py seed NOM guide.pdf --pages 19,53    # première lecture, à relire
@@ -281,7 +289,12 @@ bench/bench.py measure NOM --model glm-ocr         # formules exactes, écarts, 
 La référence fournie, `openstax-physics-1`, compte 29 formules tirées de *University Physics
 Volume 1* (OpenStax, CC BY 4.0, https://openstax.org/books/university-physics-volume-1).
 Téléchargez le PDF à l'adresse indiquée dans sa `source`, et placez-le dans `bench/local/`,
-que git ignore.
+que git ignore ; une référence refuse un PDF dont le SHA-256 n'est pas celui qu'elle enregistre.
+
+Une nouvelle référence s'écrit dans `bench/local/` : elle contient ce que le document imprime,
+et la plupart des documents ne peuvent être publiés. `seed --public` l'écrit dans
+`bench/references/`, pour un document dont la licence le permet ; hors de `bench/`, seul le nom
+du PDF est enregistré.
 
 Chaque mesure ajoute une ligne à [`bench/results.md`](bench/results.md), ou à
 `bench/local/results.md` pour une référence gardée en local ; `--no-record` laisse le tableau
