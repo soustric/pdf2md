@@ -5,6 +5,7 @@ import os
 import pathlib
 import re
 import sys
+import types
 import urllib.error
 from unittest.mock import ANY
 
@@ -46,6 +47,100 @@ def make_pdf(path, toc=True):
 
 def read(folder):
     return {p.name: p.read_text(encoding="utf-8") for p in sorted(folder.glob("*.md"))}
+
+
+def raw_span(text, font="TeXGyrePagellaMath-Regul", x=None, y=100, block=0, line=0, flags=0, gap=0):
+    """A span description for `RawPage`; no font file is needed by these tests."""
+    return {"text": text, "font": font, "x": x, "y": y, "block": block, "line": line,
+            "flags": flags, "gap": gap}
+
+
+class RawPage:
+    """A page double whose words, text and rawdict share characters and spans."""
+
+    def __init__(self, spans):
+        self.number = 0
+        self.parent = types.SimpleNamespace()
+        self.rect = pymupdf.Rect(0, 0, 600, 800)
+        self.rawdict_calls = 0
+        grouped, next_x = {}, {}
+        for spec in spans:
+            key = spec["block"], spec["line"]
+            x = spec["x"] if spec["x"] is not None else next_x.get(key, 72)
+            y = spec["y"]
+            chars = []
+            for i, char in enumerate(spec["text"]):
+                x0 = x + 6 * i
+                chars.append({"c": char, "bbox": (x0, y - 10, x0 + 6, y + 2), "origin": (x0, y)})
+            span = {"font": spec["font"], "flags": spec["flags"], "size": 10, "char_flags": 0,
+                    "chars": chars, "origin": (x, y),
+                    "bbox": (x, y - 10, x + 6 * len(chars), y + 2)}
+            grouped.setdefault(key, []).append(span)
+            next_x[key] = x + 6 * len(chars) + spec["gap"]
+        block_numbers = sorted({block for block, _ in grouped})
+        self.blocks = []
+        for block in block_numbers:
+            lines = []
+            for line in sorted(line for b, line in grouped if b == block):
+                spans = grouped[block, line]
+                lines.append({"dir": (1, 0), "spans": spans,
+                              "bbox": (min(s["bbox"][0] for s in spans), min(s["bbox"][1] for s in spans),
+                                       max(s["bbox"][2] for s in spans), max(s["bbox"][3] for s in spans))})
+            self.blocks.append({"type": 0, "lines": lines,
+                                "bbox": (min(line["bbox"][0] for line in lines), min(line["bbox"][1] for line in lines),
+                                         max(line["bbox"][2] for line in lines), max(line["bbox"][3] for line in lines))})
+        self.words = []
+        for b, block in enumerate(self.blocks):
+            for l, line in enumerate(block["lines"]):
+                chars = [(char, span) for span in line["spans"] for char in span["chars"]]
+                words, current = [], []
+                for char, span in chars + [({"c": " "}, None)]:
+                    if char["c"].isspace():
+                        if current:
+                            words.append(current)
+                        current = []
+                    else:
+                        current.append((char, span))
+                for number, word in enumerate(words):
+                    box = (min(char["bbox"][0] for char, _ in word), min(char["bbox"][1] for char, _ in word),
+                           max(char["bbox"][2] for char, _ in word), max(char["bbox"][3] for char, _ in word))
+                    self.words.append((*box, "".join(char["c"] for char, _ in word), b, l, number))
+
+    def get_text(self, kind="text", flags=None, clip=None):
+        if kind == "rawdict":
+            self.rawdict_calls += 1
+            return {"blocks": self.blocks}
+        if kind == "words":
+            if clip is None:
+                return self.words
+            return [word for word in self.words if pdf2md.in_boxes(word, [tuple(clip)])]
+        if kind == "blocks":
+            return [(*block["bbox"],
+                     "\n".join("".join(char["c"] for span in line["spans"] for char in span["chars"])
+                               for line in block["lines"]), b, 0)
+                    for b, block in enumerate(self.blocks)]
+        if kind == "text":
+            return "\n".join("".join(char["c"] for span in line["spans"] for char in span["chars"])
+                             for block in self.blocks for line in block["lines"])
+        raise ValueError(kind)
+
+    def get_drawings(self):
+        return []
+
+
+class RawDoc(list):
+    def get_toc(self):
+        return []
+
+
+def raw_doc(*pages):
+    """Attach fake pages to their document, as PyMuPDF does, with unique page numbers."""
+    doc = RawDoc()
+    for number, page in enumerate(pages):
+        page.number = number
+        page.parent = doc
+        doc.append(page)
+    return doc
 
 
 # --- pure functions ----------------------------------------------------------------
@@ -510,8 +605,26 @@ def make_simple_pdf(path, pages, toc=None):
     doc.save(path)
 
 
+def make_margin_pdf(path, pages, margin=1, y=800, size=9, x=72):
+    """A PDF with ordinary body lines and one or more lines in the physical bottom margin."""
+    doc = pymupdf.open()
+    for lines in pages:
+        page = doc.new_page()
+        split = len(lines) - margin
+        for i, line in enumerate(lines[:split]):
+            page.insert_text((72, 90 + 16 * i), line, fontsize=11)
+        for i, line in enumerate(lines[split:]):
+            page.insert_text((x, y + 20 * i), line, fontsize=size)
+    doc.save(path)
+
+
 def text_of(folder):
     return "\n".join(read(folder).values())
+
+
+def body_text(folder):
+    """The converted notes, without the entry note that quotes the conversion report."""
+    return "\n".join(text for name, text in read(folder).items() if name != f"{folder.name}.md")
 
 
 def never_called(model, png):
@@ -532,11 +645,38 @@ def test_a_lone_line_is_kept(tmp_path):
 def test_a_repeated_footer_is_not_brought_back(tmp_path):
     footer = "Release 2024 - All rights reserved - proprietary information"
     pdf = tmp_path / "pied.pdf"
-    make_simple_pdf(pdf, [PARAGRAPH + [footer, "1"], [footer, "2"], PARAGRAPH + [footer, "3"],
-                          PARAGRAPH + [footer, "4"]])
-    report = pdf2md.convert(pdf, tmp_path / "sortie", log=lambda message: None)
+    # Exact recurrence keeps the baseline behavior; no new geometric threshold applies here.
+    make_margin_pdf(pdf, [PARAGRAPH + [footer, "1"], [footer, "2"], PARAGRAPH + [footer, "3"],
+                          PARAGRAPH + [footer, "4"]], margin=2)
+    out = tmp_path / "sortie"
+    report = pdf2md.convert(pdf, out, log=lambda message: None)
     # Page 2 has only the footer and its number: nothing to take back.
     assert not any("text taken back" in note for _, note in report.notes)
+    assert footer not in body_text(out)
+    assert any(line["text"] == footer and line["action"] == "dropped" for line in report.margin_lines)
+
+
+def test_exact_recurrence_needs_neither_a_share_nor_a_fixed_position(tmp_path):
+    pdf = tmp_path / "exact.pdf"
+    footer = "Exact footer despite alternating positions"
+    doc = pymupdf.open()
+    for number in range(1, 7):
+        page = doc.new_page()
+        for i, line in enumerate(PARAGRAPH):
+            page.insert_text((72, 90 + 16 * i), line, fontsize=11)
+        if number % 2 == 0:  # three occurrences out of six pages: below the rejected 60 % threshold
+            page.insert_text((72 if number % 4 == 0 else 400, 800 if number % 4 == 0 else 760),
+                             footer, fontsize=9)
+    doc.save(pdf)
+    doc.close()
+    doc = pymupdf.open(pdf)
+    repeated = pdf2md.repeated_lines(doc)
+    doc.close()
+    assert pdf2md.line_key(footer) in repeated
+    assert repeated.reasons[pdf2md.line_key(footer)] == "exactly repeated line"
+    report = pdf2md.convert(pdf, tmp_path / "out", ocr=None, log=lambda message: None)
+    dropped = [line for line in report.margin_lines if line["text"] == footer]
+    assert len(dropped) == 3 and all(line["action"] == "dropped" for line in dropped)
 
 
 def test_a_short_page_keeps_its_text_and_is_not_sent_to_a_model(tmp_path):
@@ -679,17 +819,19 @@ def test_spans_and_report_lines_group_pages():
     assert "Unread pages: p. 1-2" in lines
 
 
-def test_a_line_whose_numbers_change_recurs_only_if_one_follows_the_page(tmp_path):
+def test_changing_numbers_need_folio_evidence_not_just_a_page_offset(tmp_path):
     pdf = tmp_path / "guide.pdf"
     make_simple_pdf(pdf, [[f"Page {n} of 3", "Release 2024 confidential", f"Step {step} completed", f"Run {n}"]
                           for n, step in ((1, 4), (2, 7), (3, 9))])
     doc = pymupdf.open(pdf)
     repeated = pdf2md.repeated_lines(doc)
     doc.close()
-    # The page's number, a line as is: a footer. Numbers that do not follow the pages: three lines.
+    # Exact recurrence and an explicit page label are enough here; an arbitrary changing number is not.
     assert {"pageof", "releaseconfidential"} <= repeated and "stepcompleted" not in repeated
-    # A number that follows the pages cannot be told from a page number: "Run 1", "Run 2", "Run 3".
-    assert "run" in repeated
+    # The page-offset rule is restored without a keyword blacklist: Run follows the
+    # page and is dropped, but flagged for review like any other numbered line.
+    assert "run" in repeated and repeated.reasons["run"] == "page-following number"
+    assert pdf2md.margin_decision("Run 1", repeated) == (True, "page-following number", True)
 
 
 def test_a_caption_never_counts_as_a_running_line():
@@ -717,10 +859,137 @@ def test_numbered_captions_at_the_foot_of_their_pages_are_kept(tmp_path):
     assert all(f"Figure {n} caption" in text for n in (1, 2, 3))
 
 
+def test_non_linear_explicit_folios_are_dropped_and_audited_without_note_flood(tmp_path):
+    pdf = tmp_path / "folios.pdf"
+    labels = [f"Page {n}" for n in (1, 2, 1, 2)]
+    doc = pymupdf.open()
+    for label, x, y in zip(labels, (72, 400, 72, 400), (800, 780, 800, 780)):
+        page = doc.new_page()
+        for i, line in enumerate(PARAGRAPH):
+            page.insert_text((72, 90 + 16 * i), line, fontsize=11)
+        page.insert_text((x, y), label, fontsize=9)  # alternating positions remain valid margin evidence
+    doc.save(pdf)
+    doc.close()
+    out, review = tmp_path / "out", tmp_path / "review"
+    report = pdf2md.convert(pdf, out, ocr=None, review=review, log=lambda message: None)
+    text = body_text(out)
+    assert all(label not in text for label in labels)
+    dropped = [line for line in report.margin_lines if line["action"] == "dropped"]
+    assert [line["text"] for line in dropped] == labels
+    assert not any("ambiguous margin line" in note for _, note in report.notes)
+    # One grouped report line represents all four folios; report.json still has every occurrence.
+    assert len([line for line in report.lines() if line.startswith("Margin lines dropped")]) == 1
+    data = json.loads((review / "report.json").read_text(encoding="utf-8"))
+    assert len(data["margin_lines"]) == 4
+    assert "Margin lines dropped" in (review / "review.html").read_text(encoding="utf-8")
+
+
+def test_page_following_lines_are_dropped_and_flagged_without_keyword_special_cases(tmp_path):
+    for word in ("Run", "Caption", "Schematic"):
+        pdf = tmp_path / f"{word.lower()}.pdf"
+        labels = [f"{word} {n}" + (" caption" if word == "Run" else "") for n in (1, 2, 3)]
+        make_margin_pdf(pdf, [PARAGRAPH + [label] for label in labels])
+        out = tmp_path / f"{word.lower()}-out"
+        report = pdf2md.convert(pdf, out, ocr=None, log=lambda message: None)
+        text = body_text(out)
+        assert all(label not in text for label in labels)
+        assert len(report.margin_lines) == 3
+        assert all(line["action"] == "dropped" and line["ambiguous"] for line in report.margin_lines)
+        assert all(line["reason"] == "page-following number" for line in report.margin_lines)
+        assert not any("ambiguous margin line kept" in note for _, note in report.notes)
+        assert len([line for line in report.lines() if line.startswith("Margin lines dropped")]) == 1
+
+
+def test_page_following_offset_rule_is_restored_for_real_footers(tmp_path):
+    families = (
+        [f"Rotor Guide 2-{n}" for n in range(5, 10)],
+        [f"Release 2024 R1 - All rights reserved. {n}" for n in range(41, 46)],
+    )
+    for index, labels in enumerate(families):
+        pdf = tmp_path / f"footer-{index}.pdf"
+        make_margin_pdf(pdf, [PARAGRAPH + [label] for label in labels], y=810)
+        doc = pymupdf.open(pdf)
+        repeated = pdf2md.repeated_lines(doc)
+        doc.close()
+        assert all(pdf2md.running_line(label, repeated) for label in labels)
+        out = tmp_path / f"out-{index}"
+        review = tmp_path / f"review-{index}"
+        report = pdf2md.convert(pdf, out, ocr=None, review=review, log=lambda message: None)
+        assert all(label not in body_text(out) for label in labels)
+        assert all(line["action"] == "dropped" and line["ambiguous"] for line in report.margin_lines)
+        data = json.loads((review / "report.json").read_text(encoding="utf-8"))
+        assert len(data["margin_lines"]) == 5
+        assert set(data["flagged_pages"]) == {1, 2, 3, 4, 5}
+
+
+def test_short_documents_keep_repeated_and_unique_ambiguous_margin_lines(tmp_path):
+    pdf = tmp_path / "short.pdf"
+    make_margin_pdf(pdf, [PARAGRAPH + ["Confidential"], PARAGRAPH + ["Confidential"]])
+    out = tmp_path / "short-out"
+    report = pdf2md.convert(pdf, out, ocr=None, log=lambda message: None)
+    assert "Confidential" in body_text(out)
+    assert len(report.margin_lines) == 2
+    assert all(line["action"] == "kept" and line["ambiguous"] for line in report.margin_lines)
+    assert not any("ambiguous margin line kept" in note for _, note in report.notes)
+    assert len([line for line in report.lines() if line.startswith("Ambiguous margin lines kept")]) == 1
+
+    unique = tmp_path / "unique.pdf"
+    make_margin_pdf(unique, [PARAGRAPH + ["A unique draft note"]])
+    unique_out, unique_review = tmp_path / "unique-out", tmp_path / "unique-review"
+    unique_report = pdf2md.convert(unique, unique_out, ocr=None, review=unique_review, log=lambda message: None)
+    assert "A unique draft note" in body_text(unique_out)
+    assert unique_report.margin_lines[0]["ambiguous"]
+    assert not any("ambiguous margin line kept" in note for _, note in unique_report.notes)
+    data = json.loads((unique_review / "report.json").read_text(encoding="utf-8"))
+    assert data["flagged_pages"] == [1]
+    assert data["margin_lines"][0]["action"] == "kept"
+    review = (unique_review / "review.html").read_text(encoding="utf-8")
+    assert "margin kept" in review and "A unique draft note" in review
+
+
+def test_bare_page_numbers_keep_baseline_behavior_and_are_grouped(tmp_path):
+    pdf = tmp_path / "numbers.pdf"
+    make_margin_pdf(pdf, [PARAGRAPH + [str(n)] for n in (1, 2, 1, 2)])
+    out = tmp_path / "out"
+    report = pdf2md.convert(pdf, out, ocr=None, log=lambda message: None)
+    # As in 0.9.42, a bare folio does not need a new geometric proof. The audit is grouped.
+    assert [line["action"] for line in report.margin_lines] == ["dropped"] * 4
+    assert all(line["reason"] == "page number" for line in report.margin_lines)
+    assert not any("ambiguous margin line kept" in note for _, note in report.notes)
+    assert len([line for line in report.lines() if line.startswith("Margin lines dropped (page number)")]) == 1
+
+
+def test_page_offset_rule_does_not_require_identical_coordinates(tmp_path):
+    pdf = tmp_path / "geometry.pdf"
+    doc = pymupdf.open()
+    for n, y in ((1, 800), (2, 400), (3, 800)):
+        page = doc.new_page()
+        for i, line in enumerate(PARAGRAPH):
+            page.insert_text((72, 90 + 16 * i), line, fontsize=11)
+        page.insert_text((72, y), f"Page {n}", fontsize=9)
+    doc.save(pdf)
+    doc.close()
+    doc = pymupdf.open(pdf)
+    repeated = pdf2md.repeated_lines(doc)
+    doc.close()
+    assert "page" in repeated and repeated.reasons["page"] == "page-following number"
+    assert all(pdf2md.running_line(f"Page {n}", repeated) for n in (1, 2, 3))
+    out = tmp_path / "out"
+    report = pdf2md.convert(pdf, out, ocr=None, log=lambda message: None)
+    assert all(f"Page {n}" not in body_text(out) for n in (1, 2, 3))
+    # Only occurrences handled as layout margins are audited; the body occurrence
+    # follows the same running rule but is not a margin decision.
+    assert report.margin_lines
+    assert all(line["action"] == "dropped" and line["reason"] == "page-following number"
+               and not line["ambiguous"] for line in report.margin_lines)
+    assert not any("ambiguous margin line kept" in note for _, note in report.notes)
+
+
 def test_footers_of_one_pdf_do_not_follow_into_the_next(tmp_path):
     footer = "Release 2024 - All rights reserved - proprietary information"
     first, second = tmp_path / "premier.pdf", tmp_path / "second.pdf"
-    make_simple_pdf(first, [PARAGRAPH + [footer], PARAGRAPH + [footer], PARAGRAPH + [footer], [footer]])
+    # Keep the true-footer fixture in its physical zone; exact recurrence itself needs no geometry.
+    make_margin_pdf(first, [PARAGRAPH + [footer], PARAGRAPH + [footer], PARAGRAPH + [footer], [footer]])
     make_simple_pdf(second, [PARAGRAPH, [footer], PARAGRAPH])
     # Directly: a closed document often leaves its address to the next one.
     doc = pymupdf.open(first)
@@ -976,13 +1245,195 @@ def test_model_reading_announces_its_pages_and_what_remains(tmp_path):
 
 def test_repair_math_restores_symbols_cut_by_pymupdf():
     cut = "".join(chr(ord(c) - 0x10000) for c in "𝑝𝜎𝜀")
-    assert pdf2md.repair_math(f"triaxiality {cut[0]}/{cut[1]}vm, strain {cut[2]}") == "triaxiality p/σvm, strain ε"
+    math = {"font": "STIXGeneral-Italic", "flags": pymupdf.TEXT_FONT_ITALIC}
+    assert pdf2md.repair_math(f"triaxiality {cut[0]}/{cut[1]}vm, strain {cut[2]}", math) == (
+        "triaxiality p/σvm, strain ε")
     assert pdf2md.repair_math("𝑇𝑅") == "TR"
 
 
 def test_repair_math_leaves_korean_text_alone():
     korean = "한국어 " + chr(0xD45D)
     assert pdf2md.repair_math(korean) == korean
+
+
+def test_repair_math_leaves_high_hangul_alone_without_positive_math_context():
+    for char in (chr(0xD400), chr(0xD45D), chr(0xD7A3)):
+        ambiguous = []
+        assert pdf2md.repair_math(char, ambiguous=ambiguous) == char
+        assert ambiguous == [char]
+
+
+def test_document_context_repairs_only_compatible_codepoints():
+    cut = chr(0xD45D)
+    math_page = RawPage([raw_span(cut)])
+    math_doc = raw_doc(math_page)
+    assert pdf2md.page_math_context(math_page).decisions[cut] is True
+    assert pdf2md.repair_page_text(math_page, cut) == "p"
+    converted = pdf2md.Page(1)
+    pdf2md.report_ambiguity(converted, math_page)
+    assert converted.notes == []
+
+    korean_page = RawPage([raw_span(cut, font="NotoSansCJK")])
+    korean_doc = raw_doc(korean_page)
+    assert pdf2md.page_math_context(korean_page).decisions[cut] is False
+    assert pdf2md.repair_page_text(korean_page, cut) == cut
+    converted = pdf2md.Page(1)
+    pdf2md.report_ambiguity(converted, korean_page)
+    assert converted.notes == []
+
+    unknown_page = RawPage([raw_span(cut, font="UnknownFont")])
+    unknown_doc = raw_doc(unknown_page)
+    assert pdf2md.page_math_context(unknown_page).decisions[cut] is None
+    assert pdf2md.repair_page_text(unknown_page, cut) == cut
+    converted = pdf2md.Page(1)
+    pdf2md.report_ambiguity(converted, unknown_page)
+    assert len(converted.notes) == 1 and "ambiguous" in converted.notes[0]
+
+    conflict_page = RawPage([raw_span(cut), raw_span(cut, font="NotoSansCJK", gap=10)])
+    conflict_doc = raw_doc(conflict_page)
+    assert pdf2md.page_math_context(conflict_page).decisions[cut] is None
+    assert pdf2md.repair_page_text(conflict_page, cut) == cut
+    converted = pdf2md.Page(1)
+    pdf2md.report_ambiguity(converted, conflict_page)
+    pdf2md.report_ambiguity(converted, conflict_page)
+    assert len(converted.notes) == 1 and "ambiguous" in converted.notes[0]
+
+
+def test_document_context_rejects_order_and_provenance_guesses():
+    cut = chr(0xD45D)
+    # Raw extraction and geometric order disagree. No ordered-span guess is allowed:
+    # the shared codepoint has conflicting contexts and both occurrences stay intact.
+    page = RawPage([raw_span(cut, x=90, font="STIXGeneral"),
+                    raw_span(cut, x=72, font="NotoSansCJK")])
+    doc = raw_doc(page)
+    chunk = {"text": cut * 2, "page_boxes": []}
+    chunk["text"] = pdf2md.repair_page_text(page, chunk["text"], cut_only=True)
+    assert chunk["text"] == cut * 2
+    converted = pdf2md.Page(1)
+    pdf2md.report_ambiguity(converted, page)
+    assert len(converted.notes) == 1 and "ambiguous" in converted.notes[0]
+
+    # A math glyph in a box does not prove that flattened text came from that glyph.
+    # With no exact word match and conflicting document contexts, the table is ambiguous.
+    page = RawPage([raw_span(cut, font="NotoSansCJK", y=500), raw_span(cut, font="STIXGeneral")])
+    doc = raw_doc(page)
+    page.words = []  # the layout omitted the words: no exact raw-word provenance remains
+    assert pdf2md.table_math_evidence(page, cut, (70, 88, 100, 104)) is None
+    converted = pdf2md.Page(1)
+    pdf2md.report_ambiguity(converted, page)
+    assert len(converted.notes) == 1 and "ambiguous" in converted.notes[0]
+
+
+def test_table_global_ambiguity_overrides_an_exact_local_math_match():
+    cut = chr(0xD45D)
+    page = RawPage([
+        raw_span(cut, font="NotoSansCJK", x=300, block=0),
+        raw_span("H " + cut, font="STIXGeneral", x=72, block=1),
+    ])
+    doc = raw_doc(page)
+    bbox = (70, 88, 110, 104)
+    assert pdf2md.page_math_context(page).decisions[cut] is None
+    assert pdf2md.table_math_evidence(page, cut, bbox) is None
+    converted = pdf2md.Page(1)
+    pdf2md.report_ambiguity(converted, page)
+    assert len(converted.notes) == 1 and "ambiguous" in converted.notes[0]
+
+
+def test_table_existing_math_does_not_hide_an_ambiguous_cut_character():
+    resolved = chr(0xD45D + 0x10000)
+    ambiguous = chr(0xD44E)
+    page = RawPage([raw_span(resolved), raw_span(ambiguous, font="UnknownFont")])
+    doc = raw_doc(page)
+    raw = f"|{resolved}{ambiguous}|"
+    assert pdf2md.MATH_RE.search(raw) and pdf2md.CUT_MATH_RE.search(raw)
+    assert pdf2md.table_math_evidence(page, raw, (70, 88, 300, 104)) is None
+
+
+def test_ambiguity_report_and_exact_word_repairs_are_lazy():
+    page = RawPage([raw_span("ordinary prose")])
+    doc = raw_doc(page)
+    converted = pdf2md.Page(1)
+    pdf2md.report_ambiguity(converted, page)
+    assert converted.notes == [] and page.rawdict_calls == 0
+    assert "_pdf2md_page_math_context" not in doc.__dict__
+
+    cut = chr(0xD45D)
+    page = RawPage([raw_span(cut)])
+    doc = raw_doc(page)
+    repaired = pdf2md.repair_words(page, page.words)
+    assert repaired[0][4] == "p"
+    assert page.rawdict_calls == 1
+    assert "_pdf2md_page_math_context" not in doc.__dict__
+
+
+def test_glyph_context_preserves_unknown_and_korean_priority():
+    cut = chr(0xD45D)
+
+    def glyph(font):
+        return pdf2md.Glyph({"c": cut, "bbox": (0, 0, 1, 1), "origin": (0, 1)},
+                            {"size": 10, "font": font, "flags": 0}, (0, 0, 0, 0))
+
+    unknown = glyph("UnknownCustom")
+    assert pdf2md._math_context(unknown) is None
+    ambiguous = []
+    assert pdf2md.plain_letter(cut, unknown, ambiguous) == (cut, None, False)
+    assert ambiguous == [cut]
+
+    both = glyph("NotoSansCJK Math")
+    assert pdf2md._math_context(both) is False
+    assert pdf2md._math_context({"font": "NotoSansCJK Math", "flags": 0}) is False
+    assert pdf2md.plain_letter(cut, both) == (cut, None, False)
+
+
+def test_production_word_checks_use_document_context():
+    cut = chr(0xD45D)
+    page = RawPage([raw_span(cut)])
+    doc = raw_doc(page)
+    bbox = (70, 88, 100, 104)
+    assert pdf2md.box_words(page, bbox) == collections.Counter({"p": 1})
+    assert pdf2md.carried_words(page)["p"] == 1
+
+    cut_xi = chr(ord("𝜉") - 0x10000)
+    page = RawPage([raw_span(f"G∗= {cut_xi}G 1")])
+    doc = raw_doc(page)
+    words, digits, total, symbols = pdf2md.formula_losses(page, (70, 88, 300, 104), r"G ^ {*} = 1")
+    assert words == [] and digits == {} and total == 1
+    assert symbols == {"ξ": 1}
+
+
+def test_production_chunk_and_table_use_document_context():
+    cut = chr(0xD45D)
+    page = RawPage([raw_span(cut)])
+    doc = raw_doc(page)
+    chunk = {"text": f"|{cut}|", "page_boxes": []}
+    chunk["text"] = pdf2md.repair_page_text(page, chunk["text"], cut_only=True)
+    assert pdf2md.repair_math(chunk["text"]) == "|p|"
+    assert pdf2md.table_math_evidence(page, f"|{cut}|", (70, 88, 100, 104)) is True
+
+    korean_page = RawPage([raw_span(cut, font="NotoSansCJK")])
+    raw_doc(korean_page)
+    assert pdf2md.table_math_evidence(korean_page, f"|{cut}|", (70, 88, 100, 104)) is False
+
+    unknown_page = RawPage([raw_span(cut, font="UnknownFont")])
+    raw_doc(unknown_page)
+    assert pdf2md.table_math_evidence(unknown_page, f"|{cut}|", (70, 88, 100, 104)) is None
+    converted = pdf2md.Page(1)
+    pdf2md.report_ambiguity(converted, unknown_page)
+    assert len(converted.notes) == 1 and "ambiguous" in converted.notes[0]
+
+
+def test_marked_words_cache_is_kept_and_reporting_is_deduplicated():
+    cut = chr(0xD45D)
+    page = RawPage([raw_span(cut, font="UnknownFont")])
+    doc = raw_doc(page)
+    first = pdf2md.marked_words(page)
+    second = pdf2md.marked_words(page)
+    assert first == second
+    assert page.rawdict_calls == 2  # marked_words and glued_tokens, once each; the second call is cached
+    converted = pdf2md.Page(1)
+    pdf2md.report_ambiguity(converted, page)
+    pdf2md.report_ambiguity(converted, page)
+    assert len(converted.notes) == 1
 
 
 def test_all_words_matches_ligatures_and_math_letters():
@@ -1725,6 +2176,267 @@ def test_a_table_reading_that_changes_a_number_is_refused():
     assert pdf2md.table_refusal(native, native.replace("A3 (Mbar)", "$A_3$ (Mbar)")) == ""
 
 
+def test_a_table_reading_that_permutates_rows_or_cells_is_refused():
+    for rows in (["NAME", "NOTE"], ["A", "alpha"], ["B", "beta"]), (["NAME", "VALUE"], ["A", "1"], ["B", "2"]):
+        header, first, second = rows
+        native = pdf2md.markdown_table(rows)
+        readings = [
+            pdf2md.markdown_table([header, second, first]),
+            pdf2md.markdown_table([header, [first[1], first[0]], second]),
+            pdf2md.markdown_table([[header[1], header[0]], [first[1], first[0]], [second[1], second[0]]]),
+        ]
+        for reading in readings:
+            assert collections.Counter(pdf2md.all_words(native)) == collections.Counter(pdf2md.all_words(reading))
+            assert "permuted" in pdf2md.table_refusal(native, reading)
+
+
+def test_a_table_reading_with_duplicate_or_empty_rows_and_keys_is_aligned_conservatively():
+    for key in ("A", ""):
+        rows = [["KEY", "VALUE"], [key, "x"], [key, "y"]]
+        native = pdf2md.markdown_table(rows)
+        swapped = pdf2md.markdown_table([rows[0], rows[2], rows[1]])
+        assert "permuted" in pdf2md.table_refusal(native, swapped)
+        assert pdf2md.table_refusal(native, native) == ""
+    rows = [["KEY", "VALUE"], ["", ""], ["A", "x"]]
+    native = pdf2md.markdown_table(rows)
+    swapped = pdf2md.markdown_table([rows[0], rows[2], rows[1]])
+    assert "permuted" in pdf2md.table_refusal(native, swapped)
+    duplicate = pdf2md.markdown_table([["KEY", "VALUE"], ["A", "x"], ["A", "x"]])
+    assert pdf2md.table_refusal(duplicate, duplicate) == ""
+    assert pdf2md.table_cells("||x|") == ["", "x"]
+    assert pdf2md.table_cells("|A|x||") == ["A", "x", ""]
+
+
+def test_a_table_alignment_preserves_formula_and_number_notation_changes():
+    native = pdf2md.markdown_table([["NAME", "FORMULA", "VALUE"], ["A", "x<sup>2</sup>", "16.688"],
+                                    ["B", "y", "4.4774"]])
+    read = pdf2md.markdown_table([["NAME", "FORMULA", "VALUE"], ["A", "$x^2$", "$16.688$"],
+                                  ["B", "y", "4.4774"]])
+    assert pdf2md.table_refusal(native, read) == ""
+    duplicate_native = pdf2md.markdown_table([["K", "V1", "V2"], ["A", "x", "x"], ["A", "y", "y"]])
+    duplicate_read = pdf2md.markdown_table([["K", "V1", "V2"], ["A", "$x$", "$x$"], ["A", "$y$", "$y$"]])
+    assert pdf2md.table_refusal(duplicate_native, duplicate_read) == ""
+    lines = READ_TABLE.splitlines()
+    permuted = "\n".join([lines[0], lines[1], lines[3], lines[2]])
+    assert "permuted" in pdf2md.table_refusal(NATIVE_TABLE, permuted)
+
+
+def test_a_table_reading_rejects_added_prose_and_unsupported_commands():
+    def refusal(native_cell, read_cell):
+        native = pdf2md.markdown_table([["K", "V"], ["A", native_cell]])
+        read = pdf2md.markdown_table([["K", "V"], ["A", read_cell]])
+        return pdf2md.table_refusal(native, read)
+
+    for word in ("hallucinated", "invented"):
+        assert "incompatible cell content or notation" in refusal("$x$", f"$x$ {word}")
+    for native_cell, read_cell in (("$x$", r"$\mathrm{x}$"), ("α", r"$\alpha$"),
+                                   ("a<br>b", r"$\frac{a}{b}$"), ("A3", "$A_3$"),
+                                   ("√x", r"$\sqrt{x}$")):
+        assert refusal(native_cell, read_cell) == "", (native_cell, read_cell)
+    for read_cell in (r"$\unknown{x}$", r"$\sqrt{x}$", r"$\operatorname{x}$"):
+        assert "incompatible cell content or notation" in refusal("$x$", read_cell)
+
+
+def test_a_table_reading_that_changes_operators_is_refused():
+    for native_cell, read_cell in (("$x+1$", "$x-1$"), ("$x=1$", r"$x\neq1$"),
+                                   ("$x<1$", r"$x\leq1$"), ("x+1", "x-1"), ("x=1", "x≠1")):
+        native = pdf2md.markdown_table([["K", "V"], ["A", native_cell]])
+        read = pdf2md.markdown_table([["K", "V"], ["A", read_cell]])
+        assert "incompatible cell content or notation" in pdf2md.table_refusal(native, read)
+    for native_cell, read_cell in (("$x-1$", "$x−1$"), ("$x=1$", r"$x\eq1$"),
+                                   (r"$x\neq1$", "$x≠1$"), (r"$x\leq1$", r"$x\le1$")):
+        native = pdf2md.markdown_table([["K", "V"], ["A", native_cell]])
+        read = pdf2md.markdown_table([["K", "V"], ["A", read_cell]])
+        assert pdf2md.table_refusal(native, read) == ""
+
+
+def test_table_cells_allow_only_demonstrated_notation_repairs():
+    # Invented cells, each with a spelling glm-ocr gave to a real one: spaces lost around a sign or
+    # a full stop, full-width signs, a word cut at the end of a line, indices, accents, dots.
+    pairs = [
+        ("a space lost before a bracket", "Kirby’s stiffness (used for thin rings and pads only)",
+         "Kirby's stiffness(used for thin rings and pads only)"),
+        ("a full-width greater-than", "Highest density of the fresh oil.  The film is full for densities > RTOP.",
+         "Highest density of the fresh oil.The film is full for densities＞RTOP."),
+        ("a full-width less-than", "Lowest density of the fresh oil.  The film is full for densities < RLOW.",
+         "Lowest density of the fresh oil.The film is full for densities＜RLOW."),
+        ("a power and a range", "Wear parameterD(10<sup>−20 </sup>< D≤1)",
+         "Wear parameter $ D $ ($ 10^{-20}＜D≤1 $)"),
+        ("a prime", "Groove parameter, 0 < β′ < 1", "Groove parameter,0＜β'＜1"),
+        ("a word cut before a letter set as a formula", "Table number of the swelling of a brush in its own bris-<br>tle b-direction against the oil heat.  If zero, the<br>swelling in the bristle b-direction stays the same<br>and is SWELB. If SWELB = 0.0 as well, TABA and SWELA<br>give the swelling in the bristle b-direction.",
+         "Table number of the swelling of a brush in its own bristle $b$-direction against the oil heat. If zero, the swelling in the bristle $b$-direction stays the same and is SWELB. If SWELB=0.0 as well, TABA and SWELA give the swelling in the bristle $b$-direction."),
+        ("a comma lost after an index", "Table for γa, factor of oil loss in the a-direc-<br>tion.  Enter γa against the state of wear β.",
+         r"Table for $\gamma_{a}$ factor of oil loss in the a-direction. Enter $\gamma_{a}$ against the state of wear $\beta$"),
+        ("a comma lost before a cut word", "Table number for the slow film sag.  If TABK is given, num-<br>bers Ki, and βki come from a least squares fit.  See Figure<br>B76-1 for a sag curve.",
+         r"Table number for the slow film sag. If TABK is given numbers $K_{i}$, and $\beta_{ki}$ come from a least squares fit. See Figure B76-1 for a sag curve."),
+        ("a long cell without its spaces", "Table number of the side sag curve, without<br>the last side load.  If TAB2 is given, numbers Gi<br>and βi come from a least squares fit.  See Fig-<br>ure B76-1 for a sag curve.  The height of the<br>curve is the side load divided by 2 times the<br>held side travel, or, for a ring,<br>the mean load divided by 3 times the mean travel.",
+         r"Table number of the side sag curve, without the last side load.If TAB2 is given,numbers $ G_{i} $ and $\beta_{i}$ come from a least squares fit.See Figure B76-1 for a sag curve.The height of the curve is the side load divided by2 times the held side travel,or,for a ring,the mean load divided by3 times the mean travel."),
+        ("a hat and degrees", "σ̂εso, highest film load at 0<sup>o</sup>K (force/area)",
+         r"$\hat{\sigma}_{\varepsilon\mathrm{so}}$ ，highest film load at $0^{\circ}\mathrm{K}$ （force/area）"),
+        ("a list with dots", "εv1, εv2, …, εvN", r"$\varepsilon_{v1},\varepsilon_{v2},\dots,\varepsilon_{vN}$"),
+        ("a logarithm and underscores", "Film travel, ln(V). The first travel entry, EV1, must be<br>0.0 or positive when the table reaches the suction side with<br>the next entries_shrinking_all_along.",
+         r"Film travel, $\ln(V)$. The first travel entry, EV1, must be 0.0 or positive when the table reaches the suction side with the next entries shrinking all along."),
+        ("three dots for an ellipsis", "Pad numbers i= 1, … ,NPD.", "Pad numbersi=1,...,NPD."),
+    ]
+    for case, native, read in pairs:
+        assert pdf2md.table_cell_compatible(native, read), case
+
+    # A real hyphen at a line break is not a dehyphenation licence.
+    assert pdf2md.table_cell_compatible("bc-<br>plane", "bc-plane")
+
+    # The prose apostrophe repair is local to its word: a real prime elsewhere in the
+    # same cell remains visible, whether it is kept or lost.
+    native = r"Young’s modulus and $x^{\prime}$"
+    assert pdf2md.table_cell_compatible(native, r"Young's modulus and $x'$")
+    assert not pdf2md.table_cell_compatible(native, r"Young's modulus and $x$")
+
+    # OpenStax p. 533: the rendered table prints bars over omega and v. The native
+    # superscript en dash is their flattened writing, not a minus to discard.
+    assert pdf2md.table_cell_compatible(
+        "_θ_f =_θ_0+ _ω_<sup>–</sup> _t_", r"$\theta_{\mathrm{f}}=\theta_{0}+\bar{\omega}t$")
+    assert pdf2md.table_cell_compatible(
+        "_x_= _x_0+ _v_<sup>–</sup> _t_", r"$x=x_{0}+\bar{v}t$")
+    assert not pdf2md.table_cell_compatible("x<sup>–</sup>", "$x$")
+    assert not pdf2md.table_cell_compatible("x<sup>−</sup>", r"$\bar{x}$")
+    assert not pdf2md.table_cell_compatible("x<sup>-</sup>", r"$\bar{x}$")
+
+
+def test_content_alterations_of_a_table_cell_remain_incompatible():
+    # Invented cells with alterations glm-ocr made: words in another language, a Greek nu read as a "v".
+    pairs = [
+        ("words in another language", "Film travel, ln(V), where V is the relative gap.  The first<br>travel entry, EV1, must be 0.0 or positive when the table reaches<br>the suction side with the next entries_shrinking_all_along.",
+         "Film travel，ln(V)，where V是相对 gap.The first travel entry，EV1，must be0.0orpositivewhen the table reaches the suction side with the next entries shrinking all along."),
+        ("a conjunction in another language", "Lean in degrees of a probe around the c-axis, read<br>in MODE = 0 (rings only) and MODE = 3 (every probe).<br>A probe line may bring its own lean; see *PRO-",
+         "Lean in degrees of a probe around the c-axis, read in MODE=0(rings only)和MODE=3(every probe).A probe line may bring its own lean;see*PRO-"),
+        ("nu glued to its comma", "Kirby’s ratio,ν", "Kirby's ratio,v"),
+        ("nu before a full stop", "Kirby’s ratio, ν.", "Kirby's ratio,v"),
+        ("nu after a straight apostrophe", "Kirby's ratio, ν", "Kirby's ratio,v"),
+    ]
+    for case, native_cell, read_cell in pairs:
+        native = pdf2md.markdown_table([["KEY", "DESCRIPTION"], ["A", native_cell]])
+        read = pdf2md.markdown_table([["KEY", "DESCRIPTION"], ["A", read_cell]])
+        expected = collections.Counter(pdf2md.all_words("KEY DESCRIPTION A " + native_cell))
+        assert not pdf2md.table_cell_compatible(native_cell, read_cell), case
+        assert pdf2md.table_structure_refusal(native, read, expected) == (
+            "with incompatible cell content or notation"), case
+        assert pdf2md.table_refusal(native, read, expected), case
+
+
+def test_clipped_headers_need_pdf_evidence_through_read_tables():
+    cases = [
+        ("ARIABLE", "C3", "Number for oil inertia losses", "Number for oil inertia losses"),
+        ("RIABLE", "C3", "Number for oil inertia losses", "Number for oil inertia losses"),
+        ("ARIABLE", "PR", "Kirby’s ratio, ν", "Kirby's ratio，ν"),
+    ]
+    for clipped, key, native_cell, read_cell in cases:
+        native = "\n".join([f"|{clipped}|DESCRIPTION|", "|---|---|", f"|{key}|{native_cell}|"])
+        read = "\n".join(["|VARIABLE|DESCRIPTION|", "|---|---|", f"|{key}|{read_cell}|"])
+        # This counter is deliberately built from the printed PDF words, not from the
+        # clipped native Markdown: VARIABLE is present, ARIABLE/RIABLE is absent.
+        pdf_words = f"VARIABLE DESCRIPTION {key} {native_cell}"
+        expected = collections.Counter(pdf2md.all_words(pdf_words))
+        assert pdf2md.table_refusal(native, read, expected) == ""
+
+        doc = pymupdf.open()
+        doc.new_page()
+        page = pdf2md.Page(1, f"Avant.\n\n{native}\n\nAprès.", reason="tables with formulas",
+                           table_boxes={7: ((50.0, 100.0, 400.0, 200.0), native, expected)},
+                           expected=expected.copy())
+        text, calls, replaced = pdf2md.read_tables(
+            doc[0], page, page.text, "glm-ocr", lambda model, png, kind=False: (read, False))
+        assert (calls, replaced) == (1, 1)
+        assert pdf2md.halfwidth(read) in text and page.notes == []
+
+        # Without the PDF counter, the same formal suffix match is not enough evidence.
+        assert pdf2md.table_structure_refusal(native, read) == "with incompatible cell content or notation"
+
+    body = "\n".join(["|C3|Number for oil inertia losses|",
+                      "|STF|k, stiffness number if a pad touches its stop|"])
+    native = "\n".join(["|ARIABLE|DESCRIPTION|", "|---|---|", body])
+    expected = collections.Counter(pdf2md.all_words(
+        "ARIABLE DESCRIPTION C3 Number for oil inertia losses "
+        "STF k, stiffness number if a pad touches its stop"))
+    for heading in ("XVARIABLE", "VARIABLES", "VARIABLE"):
+        read = "\n".join([f"|{heading}|DESCRIPTION|", "|---|---|", body])
+        assert pdf2md.table_structure_refusal(native, read, expected) == (
+            "with incompatible cell content or notation")
+        assert pdf2md.table_refusal(native, read, expected) == "with incompatible cell content or notation"
+
+    # The same completion outside the header is never licensed by the header rule.
+    native_body = pdf2md.markdown_table([["KEY", "DESCRIPTION"], ["ARIABLE", "x"]])
+    read_body = pdf2md.markdown_table([["KEY", "DESCRIPTION"], ["VARIABLE", "x"]])
+    expected_body = collections.Counter(pdf2md.all_words("KEY DESCRIPTION ARIABLE x"))
+    assert pdf2md.table_structure_refusal(native_body, read_body, expected_body) == (
+        "with incompatible cell content or notation")
+
+
+def test_rows_with_formulas_refuses_permutations_but_keeps_safe_rows():
+    rows = [["KEY", "DESCRIPTION", "VALUE"], ["EA", "Young’s Modulus Ea", "1"],
+            ["BETA", "β, decay constant", "2"]]
+    native = pdf2md.markdown_table(rows)
+    read_rows = [["KEY", "DESCRIPTION", "VALUE"], ["EA", "Young’s Modulus $E_a$", "1"],
+                 ["BETA", "$\\beta$, decay constant", "2"]]
+    read = pdf2md.markdown_table(read_rows)
+    assert pdf2md.rows_with_formulas(native, read)[1] == 2
+    swapped = pdf2md.markdown_table([read_rows[0], read_rows[2], read_rows[1]])
+    assert pdf2md.rows_with_formulas(native, swapped) == (native, 0, collections.Counter())
+    cell_swapped = pdf2md.markdown_table([read_rows[0], ["EA", "1", "Young’s Modulus $E_a$"], read_rows[2]])
+    assert pdf2md.rows_with_formulas(native, cell_swapped) == (native, 0, collections.Counter())
+    for key in ("A", ""):
+        duplicate_native = pdf2md.markdown_table([["KEY", "DESCRIPTION"], [key, "x"], [key, "y"], ["B", "z"]])
+        duplicate_read = pdf2md.markdown_table([["KEY", "DESCRIPTION"], [key, "$y$"], [key, "$x$"], ["B", "$z$"]])
+        assert pdf2md.rows_with_formulas(duplicate_native, duplicate_read) == (
+            duplicate_native, 0, collections.Counter())
+
+
+def test_rows_with_formulas_recovers_a_row_when_merged_rows_leave_one_common_key():
+    native = "\n".join(["| | DESCRIPTION |", "|---|---|", "| EA | Young’s Modulus Ea |",
+                        "| TR | Constraint code: |", "| | EQ.0: Free |"])
+    read = "\n".join(["| | DESCRIPTION |", "|---|---|", r"| EA | Young’s Modulus $E_a$ |",
+                      "| | Constraint code: EQ.0: Free |"])
+    assert not pdf2md.table_row_permutation(native, read)
+    merged, taken, _ = pdf2md.rows_with_formulas(native, read)
+    assert taken == 1
+    assert r"| EA | Young’s Modulus $E_a$ |" in merged
+    assert "| TR | Constraint code: |" in merged and "| | EQ.0: Free |" in merged
+
+
+def test_rows_with_formulas_rejects_bad_cells_but_recovers_other_rows():
+    native = pdf2md.markdown_table([["K", "V"], ["A", "$x+1$"], ["B", "$y$"], ["", "merged"]])
+    for bad_cell in ("$x-1$", "$x+1$ hallucinated"):
+        read = pdf2md.markdown_table([["K", "V"], ["A", bad_cell], ["B", "$y$"]])
+        merged, taken, _ = pdf2md.rows_with_formulas(native, read)
+        assert taken == 1
+        assert native.splitlines()[2] in merged and bad_cell not in merged
+        assert native.splitlines()[3] in merged and "|B|$y$|" in merged
+
+
+def test_a_permuted_table_reading_leaves_the_page_with_a_note():
+    doc, page = table_page()
+    lines = READ_TABLE.splitlines()
+    answer = "\n".join([lines[0], lines[1], lines[3], lines[2]])
+    pdf2md.read_with_models(doc, [page], pdf2md.MODELS, lambda model, png, kind=False: (answer, False),
+                            150, lambda message: None)
+    assert page.reader == "pdf" and NATIVE_TABLE in page.text
+    assert len(page.notes) == 1 and "permuted" in page.notes[0]
+
+
+def test_an_ambiguous_table_alignment_keeps_the_pdf_with_a_note():
+    # Repeated keys and cells become formulas in another order: no unique alignment remains.
+    rows = [["K", "V"], ["A", "x"], ["A", "y"], ["A", "x"], ["A", "y"]]
+    native = pdf2md.markdown_table(rows)
+    read = pdf2md.markdown_table([["K", "V"], ["A", "$y$"], ["A", "$x$"],
+                                  ["A", "$y$"], ["A", "$x$"]])
+    assert pdf2md.table_refusal(native, read) == "with an ambiguous row/column alignment"
+    doc, page = table_page()
+    page.text = f"Avant.\n\n{native}\n\nAprès."
+    page.table_boxes = {7: ((50.0, 100.0, 400.0, 200.0), native, None)}
+    pdf2md.read_with_models(doc, [page], pdf2md.MODELS, lambda model, png, kind=False: (read, False),
+                            150, lambda message: None)
+    assert page.reader == "pdf" and native in page.text
+    assert len(page.notes) == 1 and "ambiguous" in page.notes[0]
+
+
 def test_a_page_reading_that_loses_a_number_is_rejected():
     words = " ".join(f"mot{chr(97 + i)}" for i in range(26))
     for answer, kept in ((f"{words} vaut 16.688 Mbar", True), (f"{words} vaut 1.6688 Mbar", False)):
@@ -1948,7 +2660,7 @@ def test_a_formula_reading_that_lacks_what_the_pdf_prints_is_noted():
 def test_a_formula_reading_that_lacks_a_symbol_the_pdf_prints_is_noted():
     # Seen on 2026-12-08 in an LS-DYNA manual, the PDF's text as PyMuPDF gives it (planes cut).
     def lacking(printed, latex):
-        return dict(pdf2md.formula_symbols(pdf2md.repair_math(printed)) - pdf2md.read_symbols(latex))
+        return dict(pdf2md.formula_symbols(pdf2md.repair_math(printed, True)) - pdf2md.read_symbols(latex))
 
     assert lacking("G∗= 휉G", r"G ^ {*} = \zeta G") == {"ξ": 1}
     assert lacking("휂̇ = g0 휈푝", r"\dot {\eta} = g _ {0} v ^ {p}") == {"ν": 1}
@@ -3067,7 +3779,11 @@ def test_the_repairs_of_the_text_leave_a_formula_as_it_is():
 
 
 def test_a_letter_of_a_math_alphabet_is_a_plain_letter_with_its_style():
-    assert pdf2md.plain_letter(chr(0xD44E)) == ("a", None, True)  # MuPDF cuts it from its plane
+    cut = chr(0xD44E)
+    math = pdf2md.Glyph({"c": cut, "bbox": (0, 0, 1, 1), "origin": (0, 1)},
+                        {"size": 10, "font": "STIXGeneral-Italic", "flags": pymupdf.TEXT_FONT_ITALIC},
+                        (0, 0, 0, 0))
+    assert pdf2md.plain_letter(cut, math) == ("a", None, True)  # MuPDF cuts it from its plane
     assert pdf2md.plain_letter("ℰ") == ("E", r"\mathcal", False)
     assert pdf2md.plain_letter("𝑭") == ("F", "bold", True) and pdf2md.plain_letter("ℝ") == ("R", r"\mathbb", False)
     assert pdf2md.plain_letter("θ") == ("θ", None, False)
@@ -3209,3 +3925,552 @@ def test_an_upright_letter_against_a_symbol_is_the_formulas_and_a_wide_gap_ends_
                    ("=", 152.0, 157.0, "MT-Symbol"), ("0", 160.0, 164.0, "WarnockPro"),
                    ("F", 171.9, 176.6, "WarnockPro-It"), ("=", 179.0, 184.0, "MT-Symbol"))
     assert [[a.base.c for a in part] for part in pdf2md.split_gaps(labels)] == [["k", "δ", "=", "0"], ["F", "="]]
+
+
+# --- tables with formulas and their readings: invented text, defects of real ones --------
+
+# The entries of an invented bearing bench, not a manual's: only the shape of each table and what
+# glm-ocr did to it (rows merged or split, spaces lost, words in another language, a nu read as a
+# "v") come from real readings. A manual's own text must not enter this file: the project is public.
+
+
+def markdown(*lines):
+    return "\n".join(lines)
+
+
+def line_starting(table, prefix):
+    return next(line for line in table.splitlines() if line.startswith(prefix))
+
+
+CHANNELS_NATIVE = markdown(
+    "|Channel Number #|Meaning|",
+    "|---|---|",
+    "|NC + 5|Weighting factor for bearing drift (taken<br>from TABWF)|",
+    "|NC + 6|Exponent for load fading FADX|",
+    "|NC + 7|Computed film height, hf|",
+    "|NC + 8|Wobble index W|",
+    "|NC + 9|Final wear parameter Q for pad size PADSZ|",
+    "|NC + 10|Final wear threshold QCRIT for pad size<br>PADSZ|",
+    "|NC + 11|Smoothed load ratio:|",
+    "||ζk+1<br>sm =<br>1<br>Qk+1<br>(Qk× ζk<br>sm + (Qk+1 −Qk) × ζk+1)|",
+    "|NC + 12|Tilt angle value T (only stored if TABTL<br>points to a grid)|",
+    "|NC + 13|Other wear value:Q<sup>1/WEAREXP</sup>|",
+    "|NC + 14|Smoothed tilt angle:<br>|",
+    "||Tk+1<br>sm =<br>1<br>Qk+1<br>(Qk× Tk<br>sm + (Qk+1 −Qk) × Tk+1)|",
+    "|NC + 15|PADSTOP flag (set to -1 when the middle probe<br>reaches HCRIT/QCRIT)|",
+    "|NC + 16|Number of probes/rings (NPROBE > 0/< 0) that must<br>trip before a pad is retired|",
+    "|NC + 17|Wear depth tied to the nominal pad size<br>(only if PADSZ < 0)|",
+    "|NC + 18|Net wear value (load reduction factor)|",
+    "|NC + 19|Channel for the 3D grid TABTL (only if<br>NCHAN ≠ 0)|",
+    "|NC + 20|Random offset on bearing drift (only with the SCATTERED switch)|",
+)
+CHANNELS_READ = markdown(
+    "|Channel Number #|Meaning|",
+    "|---|---|",
+    "|NC+5|Weighting factor for bearing drift (taken from TABWF)|",
+    "|NC+6|Exponent for load fading FADX|",
+    "|NC+7|Computed film height $h_{f}$|",
+    "|NC+8|Wobble index $W$|",
+    "|NC+9|Final wear parameter $Q$ for pad size PADSZ|",
+    "|NC+10|Final wear threshold QCRIT for pad size PADSZ|",
+    r"|NC+11|Smoothed load ratio： $\zeta_{k+1}^{\mathrm{sm}}=\frac{1}{Q_{k+1}}\left(Q_{k}\times\zeta_{k}^{\mathrm{sm}}+(Q_{k+1}-Q_{k})\times\zeta_{k+1}\right)$|",
+    "|NC+12|Tilt angle value $T$ (only stored if TABTL points to a grid)|",
+    "|NC+13|Other wear value： $Q^{1/WEAREXP}$|",
+    r"|NC+14|Smoothed tilt angle： $T_{k+1}^{\mathrm{sm}}=\frac{1}{Q_{k+1}}\left(Q_{k}\times T_{k}^{\mathrm{sm}}+(Q_{k+1}-Q_{k})\times T_{k+1}\right)$|",
+    "|NC+15|PADSTOP flag (set to-1 when the middle probe reaches HCRIT/QCRIT)|",
+    "|NC+16|Number of probes/rings (NPROBE＞0/＜0) that must trip before a pad is retired|",
+    "|NC+17|Wear depth tied to the nominal pad size (only if PADSZ＜0)|",
+    "|NC+18|Net wear value (load reduction factor)|",
+    "|NC+19|Channel for the 3D grid TABTL (only if NCHAN≠0)|",
+    "|NC+20|Random offset on bearing drift (only with the SCAT-TERED switch)|",
+)
+
+LIMITS_NATIVE = markdown(
+    "|ENTRY|MEANING|",
+    "|---|---|",
+    "|GID|Group of pads this wear rule looks after.  Give a<br>number or a name already in use (see *PADS).|",
+    "|SKIP|The skip mark (0.0 suits most benches).  A limit of *PAD_ADD_WEAR<br>that holds this mark is left aside, and<br>its test never runs.  A blank limit is left aside too.<br>For instance, to let a pad run dry, pick an odd mark<br>such as 1234, put 0.0 in HMIN, and 1234 in the other limits<br>of *PAD_ADD_WEAR.|",
+    "|QTOP|Highest load of a pad, Qmax.  An entry of exactly zero<br>stops this test, as the first benches did.|",
+    "|HMIN|Lowest film of a pad, hmin.  An entry of exactly zero<br>stops this test, as the first benches did.|",
+    "|DRIFT|Highest mean drift of a pad:|",
+    "||χrms = ∑<sup>√3</sup><br>5<br>χkl<br>midχkl<br>mid<br>kl<br>.|",
+)
+LIMITS_READ = markdown(
+    "|ENTRY|MEANING|",
+    "|---|---|",
+    "|GID|Group of pads this wear rule looks after. Give a number or a name already in use(see*PADS).|",
+    "|SKIP|The skip mark(0.0suits most benches).A limitof*PAD_ADD_WEARthat holds this mark is left aside,and its test never runs.A blank limit is left aside too.For instance,to let a pad run dry,pick an odd mark such as1234,put0.0inHMIN,and1234in the other limitsof*PAD_ADD_WEAR.|",
+    "|QTOP|Highest load of a pad,Qmax.An entry of exactly zero stops this test,as the first benches did.|",
+    "|HMIN|Lowest film of a pad,hmin.An entry of exactly zero stops this test,as the first benches did.|",
+    r"|DRIFT|Highest mean drift of a pad: $ \chi_{\mathrm{rms}}=\sum_{kl}\sqrt{\frac{3}{5}\chi_{kl}^{\mathrm{mid}}\chi_{kl}^{\mathrm{mid}}}. $|",
+)
+
+SEALS_NATIVE = markdown(
+    "|ENTRY|MEANING|",
+    "|---|---|",
+    "|GAMA|Groove shape exponent, γ|",
+    "|R|Land, groove width ratio|",
+    "|D|Runout rule exponent|",
+    "|W|Runout rule factor|",
+    "|Z0|Starting point of the groove on the H1 axis, Z0|",
+    "|C|Floating ring factor, c̅|",
+    "|N|Floating ring setting|",
+    "|SHOW|Keep the following signal for the bench screen, where it is<br>listed as “total ring leakage:”<br>EQ.1: leakage setting, κ|",
+    "||EQ.2: land -H1 axis offset, Z(κ)|",
+    "||EQ.3: mean leakage speed ων<br>p|",
+    "||EQ.4:first groove depth, H1|",
+    "||EQ.5: second groove depth,√H2|",
+    "||EQ.6: spare|",
+    "||EQ.7: spare|",
+    "||EQ.8: seal pass number|",
+    "||EQ.9: number of sweeps|",
+    "|STYPE|Seal flag:|",
+    "||EQ.1: brushes (their gap may close)|",
+    "||EQ.2: labyrinth and honeycomb (gap doesn’t close)|",
+    "|QUICK|Sweep flag:<br>EQ.0: quick (set number of sweeps)<br>EQ.1: fully swept|",
+    "||With the quick sweep, the leakage may sit a little<br>off its curve; in return, the bench ends its run much<br>sooner.|",
+    "|HOFF|Gap Cut Off, HOFF < 0 (positive when closing).|",
+)
+SEALS_READ = markdown(
+    "|ENTRY|MEANING|",
+    "|---|---|",
+    "|GAMA|Groove shape exponent，γ|",
+    "|R|Land，groove width ratio|",
+    "|D|Runout rule exponent|",
+    "|W|Runout rule factor|",
+    r"|Z0|Starting point of the groove on the $H_{1}$ axis，$Z_{0}$|",
+    r"|C|Floating ring factor，$\bar{c}$|",
+    "|N|Floating ring setting|",
+    "|SHOW|Keep the following signal for the bench screen，where it is listed as“total ring leakage”|",
+    r"||EQ.1: leakage setting，$\kappa$|",
+    r"||EQ.2: land-H1 axis offset，$Z(\kappa)$|",
+    r"||EQ.3: mean leakage speed $\omega_{\nu}^{p}$|",
+    r"||EQ.4: first groove depth，$H_{1}$|",
+    r"||EQ.5: second groove depth，$\sqrt{H_{2}}$|",
+    "||EQ.6: spare|",
+    "||EQ.7: spare|",
+    "||EQ.8: seal pass number|",
+    "||EQ.9: number of sweeps|",
+    "|STYPE|Seal flag：|",
+    "||EQ.1: brushes(their gap may close)|",
+    "||EQ.2: labyrinth and honeycomb(gap doesn't close)|",
+    "|QUICK|Sweep flag：|",
+    "||EQ.0: quick(set number of sweeps)|",
+    "||EQ.1: fully swept|",
+    "||With the quick sweep，the leakage may sit a little off its curve；in return，the bench ends its run much sooner。|",
+    "|HOFF|Gap Cut Off，HOFF＜0(positive when closing)。|",
+)
+
+PROBES_NATIVE = markdown(
+    "|Channel Number #|Meaning|",
+    "|---|---|",
+    "|2|If MODE = 7 or any S-value is given as a table of the shaft<br>speed: averaged load-equivalent speed (see Note 1)|",
+    "|3|cos α, where α is the tilt angle between the probe holder and the casing flange|",
+    "|4|−sin α, where α is given in the line of channel number<br>#3|",
+    "|6|Filtered sweep rate|",
+    "|7|Present film gap|",
+    "|8|Present gap slope|",
+    "|9|Probe offset term α11|",
+    "|10|Probe offset term α22|",
+    "|11|Probe offset term α12|",
+    "|24|Oil heat if OILFLAG = 1|",
+    "|29|Predrift (see Note 8)|",
+)
+PROBES_READ = markdown(
+    "|通道编号#|Meaning|",
+    "|---|---|",
+    "|2|IfMODE=7或anyS-value是定义as a table of the shaft speed: averaged load-equivalent speed(seeNote1)|",
+    "|3|cosα,whereα是tilt angle between the probe holder和the casing flange|",
+    "|4|$-sinα$,whereα是定义in the line of channel number#3|",
+    "|6|Filtered sweep rate|",
+    "|7|Present film gap|",
+    "|8|Present gap slope|",
+    r"|9|Probe offset term $ \alpha_{11} $|",
+    r"|10|Probe offset term $ \alpha_{22} $|",
+    r"|11|Probe offset term $ \alpha_{12} $|",
+    "|24|Oil heat ifOILFLAG=1|",
+    "|29|Predrift(seeNote8)|",
+)
+
+AXES_NATIVE = markdown(
+    "|ENTRY|MEANING<br>EQ.4: Swap probe axes b and c once GAMA has turned them<br>Figure B2-2 shows where the bench reads SWAP on its<br>way to the last probe axes.  A GAMA found on *PROBE_RING{OPTION}_wins, and it turns the probe in every MODE.  Without it, MODE = 3 takes the GAMA<br>of Line 5.  In the remaining modes, SWAP alone moves the axes, and no GAMA turn is made.|",
+    "|---|---|",
+    "|FOLLOW|Probe a-axis follow flag (ring probes only)<br>EQ.0: a-axis turns with its ring (default)<br>EQ.1: a-axis follows the wear too|",
+    "|XP, YP, ZP|Place of the point p in MODE = 1 and 4.|",
+    "|A1, A2, A3|(a1, a2, a3)are the parts of arrow a in MODE = 2.|",
+    "|D1, D2, D3|(d1, d2, d3)are the parts of arrow d in MODE = 2.|",
+    "|V1, V2, V3|(v1, v2, v3)are the parts of arrow v in MODE = 3 and 4.|",
+    "|GAMA|Probe turn in degrees in MODE = 0 (rings and wide rings<br>only) and MODE = 3.   A probe line may bring its own GAMA,<br>see *PROBE_RING_GAMA. *PROBE_WRING_GAMA, and *PROBE_BLOCK_ORTHO.|",
+    "|TABC|Table of the film load against travel on the c-<br>axis.  Travel means λc−1 where λc is the length ratio on<br>the c-axis.|",
+    "|TABAB|Table of the ab film drag against ab-travel<br>in the ab-plane.  Travel means the sin(γab) where γab is the<br>lean angle.|",
+    "|TABBC|Table of the bc film drag against bc-travel<br>in the bc-plane.  Travel means the sin(γbc)where γbc is the<br>lean angle.|",
+    "|TABCA|Table of the ca film drag against ca-travel<br>in the ca-plane.  Travel means the sin(γca) where γca is the<br>lean angle.|",
+)
+AXES_READ = markdown(
+    "|ENTRY|MEANING|",
+    "|---|---|",
+    "||EQ.4: Swap probe axes b and c once GAMA has turned them|",
+    "||Figure B2-2 shows where the bench reads SWAP on its way to the last probe axes. A GAMA found on *PROBE-RING_OPTION* wins, and it turns the probe in every MODE. Without it, MODE=3 takes the GAMA of Line 5. In the remaining modes, SWAP alone moves the axes, and no GAMA turn is made.|",
+    "|FOLLOW|Probe a-axis follow flag (ring probes only)|",
+    "||EQ.0: a-axis turns with its ring (default)|",
+    "||EQ.1: a-axis follows the wear too|",
+    "|XP, YP, ZP|Place of the point p in MODE=1 and 4.|",
+    "|A1,A2,A3|(a1,a2,a3) are the parts of arrow a in MODE=2.|",
+    "|D1,D2,D3|(d1,d2,d3) are the parts of arrow d in MODE=2.|",
+    "|V1,V2,V3|(v1,v2,v3) are the parts of arrow v in MODE=3 and 4.|",
+    "|GAMA|Probe turn in degrees in MODE=0 (rings and wide rings only) and MODE=3. A probe line may bring its own GAMA, see *PROBE_RING_GAMA*. *PROBE_WRING_GAMA*, and *PROBE_BLOCK_ORTHO.|",
+    r"|TABC|Table of the film load against travel on the c-axis. Travel means $\lambda_{c}-1$ where $\lambda_{c}$ is the length ratio on the c-axis.|",
+    r"|TABAB|Table of the ab film drag against ab-travel in the ab-plane. Travel means the $\sin(\gamma_{ab})$ where $\gamma_{ab}$ is the lean angle.|",
+    r"|TABBC|Table of the bc film drag against bc-travel in the bc-plane. Travel means the $\sin(\gamma_{bc})$ where $\gamma_{bc}$ is the lean angle.|",
+    r"|TABCA|Table of the ca film drag against ca-travel in the ca-plane. Travel means the $\sin(\gamma_{ca})$ where $\gamma_{ca}$ is the lean angle.|",
+)
+
+OIL_NATIVE = markdown(
+    "|ENTRY|MEANING|",
+    "|---|---|",
+    "|RHOKV|ρkv, oil density times film volume|",
+    "|TSTART|Tini, oil temperature of the idle bench in degrees K|",
+    "|ALPHA|α, mixing number (most benches sit between 0 and 2)|",
+    "|OMG0|ωo, number that scales the sweep rate in the formula ofΘo(time<sup>-1</sup>)|",
+)
+OIL_READ = markdown(
+    "|ENTRY|MEANING|",
+    "|---|---|",
+    r"|RHOKV|$\rho k_{v}$，oil density times film volume|",
+    r"|TSTART|$T_{\mathrm{ini}}$，oil temperature of the idle bench in degrees K|",
+    r"|ALPHA|$\alpha$，mixing number（most benches sit between0和2）|",
+    r"|OMG0|$\omega_{0}$，number that scales the sweep rate in the formula of$\Theta_{0}$（time$^{-1}$）|",
+)
+RATES_NATIVE = markdown(
+    "|ENTRY|MEANING|",
+    "|---|---|",
+    "|AINVI|1 ⁄ ai , film number|",
+    "|BINVI|1 ⁄ bi , film number|",
+    "|WDOTS|ω̇o,s, nominal sweep-rate (time-1)|",
+    "|G0S|g0,s, scaled starting effort for a pad/oil contact|",
+    "|AINVS|1 ⁄ as , film number|",
+    "|BINVS|1 ⁄ bs , film number|",
+)
+RATES_READ = markdown(
+    "|ENTRY|MEANING|",
+    "|---|---|",
+    "|AINVI|1/ai，film number|",
+    "|BINVI|1/bi，film number|",
+    r"|WDOTS|$\dot{\omega}_{o,s}$，nominal sweep-rate(time-1)|",
+    "|G0S|g0,s，scaled starting effort for a pad/oil contact|",
+    "|AINVS|1/as，film number|",
+    "|BINVS|1/bs，film number|",
+)
+
+PROTECTED_TABLES = [
+    ("words in another language", markdown(
+        "|ENTRY|MEANING|",
+        "|---|---|",
+        "|TBC|Table that holds the film function C.  Its formula is in the Notes.  The travel column of TBC and TBT must_grow_all_along.  A table may reach the suction side.|",
+        "|TBT|Table that holds the film function T.  Its formula is in the Notes.|",
+        "|εV1, εV2, …, εVN|Film travel, ln(V), where V is the relative gap.  The first<br>travel entry, EV1, must be 0.0 or positive when the table reaches<br>the suction side with the next entries_shrinking_all_along.|",
+        "|C1, C2, …, CN|Entries of the film function C (load per pad).|",
+        "|T1, T2, …, TN|Entries of the film function T (plain number).|",
+    ), markdown(
+        "|ENTRY|MEANING|",
+        "|---|---|",
+        "|TBC|Table that holds the film function C. Its formula is in the Notes. The travel column of TBC and TBT must grow all along. A table may reach the suction side.|",
+        "|TBT|Table that holds the film function T. Its formula is in the Notes.|",
+        r"|$\varepsilon_{V1},\varepsilon_{V2},\dots,\varepsilon_{VN}$|Film travel，ln(V)，where V是相对 gap.The first travel entry，EV1，must be0.0orpositivewhen the table reaches the suction side with the next entries shrinking all along.|",
+        r"|$C_{1},C_{2},\dots,C_{N}$|Entries of the film functionC（load per pad）.|",
+        r"|$T_{1},T_{2},\dots,T_{N}$|Entries of the film functionT（plain number）.|",
+    )),
+    ("lone letters glued to a word", markdown(
+        "|ENTRY|MEANING|",
+        "|---|---|",
+        "|E0|ε0, travel at the first contact or b in Stribeck (see the notes<br>below)|",
+        "|N|n, wear exponent for the pad face or c in Stribeck|",
+        "|ESR0|εSR0, in the power rule of the sweep|",
+        "|M|m, exponent for the sweep rate|",
+        "|WEAR|Wear choice:|",
+        "||LT.0.0: Its opposite is the number of a table|",
+        "||EQ.1.0: Power rule|",
+        "||EQ.2.0: Stribeck|",
+        "|A|Film shape exponent|",
+    ), markdown(
+        "|ENTRY|MEANING|",
+        "|---|---|",
+        "|E0|ε0，travel at the first contact orb in Stribeck(see the notes below)|",
+        "|N|n，wear exponent for the pad face orc in Stribeck|",
+        "|ESR0|εSR0，in the power rule of the sweep|",
+        "|M|m，exponent for the sweep rate|",
+        "|WEAR|Wear choice： LT.0.0：Its opposite is the number of a table EQ.1.0：Power rule EQ.2.0：Stribeck|",
+        "|A|Film shape exponent|",
+    )),
+    ("nu read as v, short table", markdown(
+        "|ENTRY|MEANING|",
+        "|---|---|",
+        "|GID|Pad group. Its number or name must be ﬁxed and ﬁnal (see *PADS).|",
+        "|RO|Oil density|",
+        "|E|Kirby’s stiffness, E|",
+        "|PR|Kirby’s ratio,ν|",
+        "|K|k, film coeﬃcient or a in Stribeck (see the notes below)|",
+    ), markdown(
+        "|ENTRY|MEANING|",
+        "|---|---|",
+        "|GID|Pad group. Its number or name must be fixed and final(see*PADS)|",
+        "|RO|Oil density|",
+        "|E|Kirby's stiffness,E|",
+        "|PR|Kirby's ratio,v|",
+        "|K|k,film coefficient ora in Stribeck(see the notes below)|",
+    )),
+    ("nu read as v, long table", markdown(
+        "|ENTRY|MEANING|",
+        "|---|---|",
+        "|GID|Pad group. Its number or name must be ﬁxed and ﬁnal (see *PADS).|",
+        "|RO|Oil density.|",
+        "|E|Kirby’s stiffness, E.|",
+        "|PR|Kirby’s ratio, ν.|",
+        "|TBHXX|Table of film load vs. film travel and sweep rate on the chosen side (XX is one of 00, 45, or 90). The Notes below ﬁx its layout. TBH00 must be ﬁlled. An empty table copies TBH00.|",
+        "|TBHBI|Table of double load vs. double travel and sweep rate, its layout is in the Notes below. Left empty, it is ﬁlled from TBH00 and the ﬁrst S-values, to stay near the plain 3-pad bench.|",
+        "|TBHSH|Table of side load vs. side travel and sweep rate, its layout is in the Notes below. Left empty, it is dropped, to stay near the plain 3pad bench.|",
+        "|ROUND|Rounding switch for the corners of the pad outline. Set to 1 to round them.|",
+        "|TFLG|Table reading ﬂag: EQ.0.0: Loads in tables TBHXX follow travel and sweep rate (default). EQ.1.0: Loads in tables TBHXX follow travel and channel #12. A GRID_3D brings travel, sweep rate, and channel #12 together. Channel #12 is a free user-|",
+    ), markdown(
+        "|ENTRY|MEANING|",
+        "|---|---|",
+        "|GID|Pad group. Its number or name must be fixed and final(see*PADS)|",
+        "|RO|Oil density|",
+        "|E|Kirby's stiffness,E|",
+        "|PR|Kirby's ratio,v|",
+        "|TBHXX|Table of film load vs. film travel and sweep rate on the chosen side(XXis one of00,45,or90).The Notes below fix its layout.TBH00must be filled.An empty table copiesTBH00|",
+        "|TBHBI|Table of double load vs.double travel and sweep rate,its layout is in the Notes below.Left empty,it is filled fromTBH00and the firstS-values,to stay near the plain3-pad bench.|",
+        "|TBHSH|Table of side load vs.side travel and sweep rate,its layout is in the Notes below.Left empty,it is dropped,to stay near the plain3-pad bench.|",
+        "|ROUND|Rounding switch for the corners of the pad outline.Set to1to round them.|",
+        "|TFLG|Table reading flag:EQ.0.0:Loads in tablesTBHXXfollow travel and sweep rate(default).EQ.1.0:Loads in tablesTBHXXfollow travel and channel#12.A GRID_3Dbrings travel,sweep rate,and channel#12together.Channel#12is a free user-|",
+    )),
+    ("a conjunction in another language", markdown(
+        "|ENTRY|MEANING|",
+        "|---|---|",
+        "|XK|Oil stiffness|",
+        "|XLAM|Length ratio of a brush once its bristles are taut|",
+        "|FANG|Lean in degrees of a probe around the c-axis, read<br>in MODE = 0 (rings only) and MODE = 3 (every probe).<br>A probe line may bring its own lean; see *PRO-|",
+    ), markdown(
+        "|ENTRY|MEANING|",
+        "|---|---|",
+        "|XK|Oil stiffness|",
+        "|XLAM|Length ratio of a brush once its bristles are taut|",
+        "|FANG|Lean in degrees of a probe around the c-axis, read in MODE=0(rings only)和MODE=3(every probe).A probe line may bring its own lean;see*PRO-|",
+    )),
+    ("nu read as v among other letters", markdown(
+        "|ENTRY|MEANING|",
+        "|---|---|",
+        "|GID|Pad group.  Its number or name must be fixed and final (see *PADS).|",
+        "|RO|Oil density|",
+        "|E|Kirby's stiffness, E|",
+        "|PR|Kirby's ratio, ν|",
+        "|PLIMIT|Pull limit, fn|",
+        "|SLIMIT|Side limit, fs|",
+        "|CRUMB|Crumbling effort, gc|",
+        "|KEEP|Side grip left, β|",
+        "|THICK|Oil thickness, η|",
+        "|FRA_BR|Share of bristles in the ring|",
+        "|E_BR|Kirby's stiffness of the bristles|",
+        "|YS_BR|Bending limit of the bristles|",
+    ), markdown(
+        "|ENTRY|MEANING|",
+        "|---|---|",
+        "|GID|Pad group. Its number or name must be fixed and final(see*PADS)|",
+        "|RO|Oil density|",
+        "|E|Kirby's stiffness,E|",
+        "|PR|Kirby's ratio,v|",
+        "|PLIMIT|Pull limit,fn|",
+        "|SLIMIT|Side limit,fS|",
+        "|CRUMB|Crumbling effort,gc|",
+        "|KEEP|Side grip left,β|",
+        "|THICK|Oil thickness,η|",
+        "|FRA_BR|Share of bristles in the ring|",
+        "|E_BR|Kirby's stiffness of the bristles|",
+        "|YS_BR|Bending limit of the bristles|",
+    )),
+]
+
+
+def test_native_continuations_are_replaced_once_without_flattened_duplicates():
+    merged, taken, _ = pdf2md.rows_with_formulas(CHANNELS_NATIVE, CHANNELS_READ)
+    lines = merged.splitlines()
+    assert taken == 7
+    assert len(lines) == len(CHANNELS_NATIVE.splitlines()) - 2
+    for prefix in ("|NC+11|", "|NC+14|"):
+        assert sum(line.startswith(prefix) for line in lines) == 1
+    for native_line in (
+        line_starting(CHANNELS_NATIVE, "|NC + 11|"),
+        line_starting(CHANNELS_NATIVE, "||ζk+1"),
+        line_starting(CHANNELS_NATIVE, "|NC + 14|"),
+        line_starting(CHANNELS_NATIVE, "||Tk+1"),
+    ):
+        assert native_line not in lines
+    assert merged.count(r"\zeta_{k+1}^{\mathrm{sm}}") == 1
+    assert merged.count(r"T_{k+1}^{\mathrm{sm}}") == 1
+
+
+def test_native_continuations_reject_prose_numbers_operators_and_duplicate_keys():
+    native11 = line_starting(CHANNELS_NATIVE, "|NC + 11|")
+    continuation = line_starting(CHANNELS_NATIVE, "||ζk+1")
+    read11 = line_starting(CHANNELS_READ, "|NC+11|")
+    read12 = line_starting(CHANNELS_READ, "|NC+12|")
+    native12 = line_starting(CHANNELS_NATIVE, "|NC + 12|")
+    mutations = [
+        (CHANNELS_NATIVE, CHANNELS_READ.replace(read11, read11.replace("ratio：", "ratio：added "), 1), 6),
+        (CHANNELS_NATIVE, CHANNELS_READ.replace(read11, read11.replace(r"\frac{1}{Q_{k+1}}", r"\frac{1}{Q_{k+2}}", 1), 1), 6),
+        (CHANNELS_NATIVE, CHANNELS_READ.replace(read11, read11.replace(r"\times", r"\div", 1), 1), 6),
+        (CHANNELS_NATIVE.replace(native12, native12.replace("NC + 12", "NC + 11"), 1), CHANNELS_READ, 5),
+        (CHANNELS_NATIVE, CHANNELS_READ.replace(read12, read12.replace("NC+12", "NC+11"), 1), 5),
+    ]
+    for native, read, expected_taken in mutations:
+        merged, taken, _ = pdf2md.rows_with_formulas(native, read)
+        lines = merged.splitlines()
+        assert taken == expected_taken
+        assert native11 in lines and continuation in lines
+        assert not any(line.startswith("|NC+11|") for line in lines)
+        assert sum(line.startswith("|NC+14|") for line in lines) == 1
+
+    lines = CHANNELS_READ.splitlines()
+    first = next(index for index, line in enumerate(lines) if line.startswith("|NC+11|"))
+    second = next(index for index, line in enumerate(lines) if line.startswith("|NC+12|"))
+    lines[first], lines[second] = lines[second], lines[first]
+    permuted = markdown(*lines)
+    assert pdf2md.table_row_permutation(CHANNELS_NATIVE, permuted)
+    assert pdf2md.rows_with_formulas(CHANNELS_NATIVE, permuted) == (
+        CHANNELS_NATIVE, 0, collections.Counter())
+
+
+def test_failed_continuation_merge_cannot_duplicate_formula_through_second_cell_key():
+    native = markdown(
+        "|K|V|",
+        "|---|---|",
+        "|A|value x|",
+        "||+ y|",
+    )
+    merged_read = r"|A|value $z+y$|"
+    separate_read = r"||$+ y$|"
+    read = markdown("|K|V|", "|---|---|", merged_read, separate_read)
+    native_cells = pdf2md.table_cells(line_starting(native, "|A|"))
+    continuation_cells = pdf2md.table_cells(line_starting(native, "||+ y|"))
+    merged_cells = pdf2md.table_cells(merged_read)
+    separate_cells = pdf2md.table_cells(separate_read)
+    combined = native_cells[1] + " " + continuation_cells[1]
+
+    # The merged row alters x to z, so both the combined and ordinary comparisons fail.
+    # The separate continuation is faithful and matches only through its second-cell key.
+    assert not pdf2md.table_cell_compatible(combined, merged_cells[1])
+    assert not pdf2md.table_cell_compatible(native_cells[1], merged_cells[1])
+    assert pdf2md.table_cell_compatible(continuation_cells[1], separate_cells[1])
+    merged, taken, _ = pdf2md.rows_with_formulas(native, read)
+    assert taken == 1
+    assert merged == markdown("|K|V|", "|---|---|", "|A|value x|", separate_read)
+    assert merged.count(r"$+ y$") == 1
+    assert r"$z+y$" not in merged
+
+
+def test_the_unresolved_sum_limit_continuation_remains_refused():
+    assert pdf2md.rows_with_formulas(LIMITS_NATIVE, LIMITS_READ) == (
+        LIMITS_NATIVE, 0, collections.Counter())
+
+
+def test_blank_first_cells_use_a_unique_normalized_second_cell_key():
+    merged, taken, _ = pdf2md.rows_with_formulas(SEALS_NATIVE, SEALS_READ)
+    native_eq4 = line_starting(SEALS_NATIVE, "||EQ.4:")
+    read_eq4 = line_starting(SEALS_READ, "||EQ.4:")
+    assert taken == 3
+    assert read_eq4 in merged.splitlines() and native_eq4 not in merged.splitlines()
+    assert line_starting(SEALS_READ, "|Z0|") in merged.splitlines()
+    assert line_starting(SEALS_READ, "|C|") in merged.splitlines()
+
+
+def test_blank_first_cell_key_rejects_duplicates_prose_and_an_altered_index():
+    native_eq4 = line_starting(SEALS_NATIVE, "||EQ.4:")
+    read_eq4 = line_starting(SEALS_READ, "||EQ.4:")
+    native_eq5 = line_starting(SEALS_NATIVE, "||EQ.5:")
+    read_eq5 = line_starting(SEALS_READ, "||EQ.5:")
+    mutations = [
+        (SEALS_NATIVE, SEALS_READ.replace(read_eq4, read_eq4.replace("first groove", "first added groove"), 1)),
+        (SEALS_NATIVE, SEALS_READ.replace(read_eq4, read_eq4.replace(r"$H_{1}$", r"$H_{2}$"), 1)),
+        (SEALS_NATIVE.replace(native_eq5, native_eq4, 1), SEALS_READ),
+        (SEALS_NATIVE, SEALS_READ.replace(read_eq5, read_eq4, 1)),
+    ]
+    for native, read in mutations:
+        merged, taken, _ = pdf2md.rows_with_formulas(native, read)
+        assert taken == 2
+        assert native_eq4 in merged.splitlines()
+        assert read_eq4 not in merged.splitlines()
+        assert not any(line.startswith("||EQ.4: ") for line in merged.splitlines())
+
+
+def test_spatial_guard_allows_safe_rows_but_not_incompatible_cells():
+    assert pdf2md.table_structure_refusal(PROBES_NATIVE, PROBES_READ) == (
+        "with incompatible cell content or notation")
+    merged, taken, _ = pdf2md.rows_with_formulas(PROBES_NATIVE, PROBES_READ)
+    assert taken == 3
+    for prefix in ("|9|", "|10|", "|11|"):
+        assert line_starting(PROBES_READ, prefix) in merged.splitlines()
+        assert line_starting(PROBES_NATIVE, prefix) not in merged.splitlines()
+    for prefix in ("|2|", "|3|", "|4|"):
+        assert line_starting(PROBES_NATIVE, prefix) in merged.splitlines()
+        assert line_starting(PROBES_READ, prefix) not in merged.splitlines()
+
+    native = pdf2md.markdown_table([["K", "V"], ["A", "$x+1$"], ["B", "$y$"]])
+    read = pdf2md.markdown_table([["K", "V"], ["A", "$x-1$"], ["B", "$y$"]])
+    assert pdf2md.table_structure_refusal(native, read) == "with incompatible cell content or notation"
+    merged, taken, _ = pdf2md.rows_with_formulas(native, read)
+    assert taken == 1
+    assert "|A|$x+1$|" in merged.splitlines() and "|B|$y$|" in merged.splitlines()
+    assert "|A|$x-1$|" not in merged.splitlines()
+
+
+def test_one_faithful_row_is_recovered_without_changing_the_altered_ones():
+    assert pdf2md.table_structure_refusal(OIL_NATIVE, OIL_READ) == (
+        "with incompatible cell content or notation")
+    merged, taken, _ = pdf2md.rows_with_formulas(OIL_NATIVE, OIL_READ)
+    assert taken == 1
+    assert line_starting(OIL_READ, "|RHOKV|") in merged.splitlines()
+    for prefix in ("|TSTART|", "|ALPHA|", "|OMG0|"):
+        assert line_starting(OIL_NATIVE, prefix) in merged.splitlines()
+        assert line_starting(OIL_READ, prefix) not in merged.splitlines()
+
+    top_merged, top_taken, _ = pdf2md.rows_with_formulas(RATES_NATIVE, RATES_READ)
+    assert top_taken == 1
+    assert line_starting(RATES_READ, "|WDOTS|") in top_merged.splitlines()
+
+
+def test_sin_rows_are_recovered_and_the_whole_table_shape_is_still_refused():
+    assert pdf2md.table_refusal(AXES_NATIVE, AXES_READ) == (
+        "of a different shape (15 rows × 2 columns instead of 11 × 2)")
+    merged, taken, _ = pdf2md.rows_with_formulas(AXES_NATIVE, AXES_READ)
+    assert taken == 4
+    for prefix in ("|TABC|", "|TABAB|", "|TABBC|", "|TABCA|"):
+        assert line_starting(AXES_READ, prefix) in merged.splitlines()
+        assert line_starting(AXES_NATIVE, prefix) not in merged.splitlines()
+    assert pdf2md.table_cell_words(r"$\sin(\gamma_{ab})$", canonical=False) == ["sin", "γ", "ab"]
+    assert pdf2md.table_cell_compatible("sin(γab)", r"$\sin(\gamma_{ab})$")
+
+
+def test_sin_rows_reject_cos_omitted_sin_and_altered_indices():
+    native_ab = line_starting(AXES_NATIVE, "|TABAB|")
+    read_ab = line_starting(AXES_READ, "|TABAB|")
+    bad_rows = [
+        read_ab.replace(r"\sin", r"\cos"),
+        read_ab.replace(r"\sin", ""),
+        read_ab.replace(r"\gamma_{ab}", r"\gamma_{cd}"),
+    ]
+    for bad_row in bad_rows:
+        assert not pdf2md.table_cell_compatible(
+            line_starting(AXES_NATIVE, "|TABAB|").split("|")[2], bad_row.split("|")[2])
+        merged, taken, _ = pdf2md.rows_with_formulas(
+            AXES_NATIVE, AXES_READ.replace(read_ab, bad_row, 1))
+        assert taken == 3
+        assert native_ab in merged.splitlines()
+        assert read_ab not in merged.splitlines() and bad_row not in merged.splitlines()
+
+
+def test_altered_table_readings_have_zero_fallback_rows():
+    assert len(PROTECTED_TABLES) == 6
+    for case, native, read in PROTECTED_TABLES:
+        assert pdf2md.table_refusal(native, read), case
+        assert pdf2md.rows_with_formulas(native, read) == (
+            native, 0, collections.Counter()), case

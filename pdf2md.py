@@ -44,7 +44,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.42"
+__version__ = "0.9.46"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -76,6 +76,9 @@ QUOTA_RE = re.compile(r"usage limit|quota|insufficient", re.I)  # a 429 that no 
 CACHE_VERSION = 1
 # Layout boxes whose text is not expected in the conversion.
 SKIPPED_BOXES = {"page-header", "page-footer", "picture", "formula"}
+# Only ambiguous, explicitly numbered folios need this geometric hint. Exact recurrence keeps
+# the proven 0.9.42 behavior, including headers whose position alternates between pages.
+MARGIN_EDGE = 0.20  # share of the page height considered a header or footer zone
 
 # Prompt specific to a model, recognised by the start of its name.
 PROMPTS = {"glm-ocr": "Text Recognition:"}
@@ -91,6 +94,37 @@ DEFAULT_TABLE_PROMPT = (
 )
 TABLE = "table"  # third argument of the reader for a lone table; True for a lone formula
 TABLE_RULE_RE = re.compile(r"\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?")  # the "|---|---|" line
+# Style and spacing commands do not change a cell's mathematical content. Other known commands
+# are normalized to symbols below and checked separately; unknown commands are refused.
+TABLE_STYLE_COMMANDS = frozenset(
+    "left right middle mathrm mathbf mathit mathsf mathtt mathcal mathbb mathfrak text textbf "
+    "textit emph displaystyle limits nolimits hspace vspace quad qquad boldsymbol bm boldmath "
+    "textrm textup textsf texttt textnormal textstyle scriptstyle scriptsize small large bf rm it sf mathop".split())
+TABLE_FRACTION_COMMANDS = frozenset("frac dfrac tfrac".split())
+TABLE_LATEX_OPERATOR_SYMBOLS = {
+    "neq": "≠", "ne": "≠", "eq": "=", "leq": "≤", "le": "≤", "geq": "≥", "ge": "≥",
+    "pm": "±", "mp": "∓", "times": "×", "cdot": "·", "div": "÷", "sqrt": "√",
+    "infty": "∞", "sum": "∑", "int": "∫", "vec": "→", "overrightarrow": "→",
+    "hat": "̂", "widehat": "̂", "tilde": "̃", "widetilde": "̃",
+    "dot": "˙", "ddot": "˙˙", "bar": "¯", "overline": "¯", "partial": "∂", "prime": "′",
+    "circ": "∘", "dots": "…", "ldots": "…", "cdots": "…", "ln": "ln", "sin": "sin",
+}
+TABLE_LATEX_OPERATOR_RE = re.compile(
+    r"(?<!\\)\\(" + "|".join(sorted(TABLE_LATEX_OPERATOR_SYMBOLS, key=len, reverse=True)) + r")(?![A-Za-z])", re.I)
+TABLE_LATEX_IGNORED_RE = re.compile(
+    r"(?<!\\)\\(?:" + "|".join(sorted(TABLE_STYLE_COMMANDS | TABLE_FRACTION_COMMANDS | {"operatorname"},
+                                       key=len, reverse=True)) + r")(?![A-Za-z])", re.I)
+TABLE_LATEX_COMMAND_RE = re.compile(r"(?<!\\)\\([A-Za-z]+)(?![A-Za-z])")
+TABLE_EXTRA_SYMBOLS = frozenset("=≠<>≤≥±∓×·÷√∞∑∫→̂̃∘…")
+TABLE_FORMULA_RE = re.compile(r"\$|</?(?:sup|sub)\b", re.I)
+# These are comparison-only repairs: the accepted Markdown keeps the model's own notation.
+TABLE_HYPHENATION_RE = re.compile(r"([A-Za-z]{2,})-\s*<br\s*/?>\s*([A-Za-z]+)", re.I)
+TABLE_DEGREE_O_RE = re.compile(r"(?<=\d)\s*<sup>\s*o\s*</sup>")
+TABLE_DOTS_RE = re.compile(r"(?<!\.)\.\.\.(?!\.)")
+TABLE_BAR_DASH_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?P<base>[A-Za-z\u0370-\u03FF])_?<sup>\s*–\s*</sup>", re.I)
+TABLE_PROSE_APOSTROPHE_RE = re.compile(r"[A-Za-z]+(?:[’'][A-Za-z]+)+")
+TABLE_CANONICAL_COMMANDS = frozenset("circ dots ldots cdots ln".split())
 # Cutting out a formula. Measured on 03/12/2026 with glm-ocr on 23 formulas of the LS-DYNA manual:
 # at 200 dpi and a 3-point margin, four mistakes the whole page does not make ("V" for
 # "∇", a broken "\times", added bars); at 300 dpi and 12 points, only one.
@@ -165,11 +199,14 @@ MATH_GREEK_RE = re.compile(r"[\u0370-\u03FF]\s*(?:" + _OPERATOR + r"|<br>)|" + _
 INLINE_MATH_RE = re.compile(r"(?<!\\)\\\((.+?)(?<!\\)\\\)", re.S)
 BLOCK_MATH_RE = re.compile(r"(?<!\\)\\\[(.+?)(?<!\\)\\\]", re.S)
 # PyMuPDF renders a mathematical symbol (U+1D400 to U+1D7FF) stripped of its plane: "𝑝" (U+1D45D)
-# becomes "푝" (U+D45D), a Korean syllable. Seen in the LS-DYNA manuals.
+# becomes "푝" (U+D45D), a Korean syllable. The cut range overlaps real Hangul, so a character
+# in it is not, by itself, evidence of mathematics.
 CUT_MATH_RE = re.compile("[\uD400-\uD7FF]")
+CUT_PLANE = range(0xD400, 0xD800)
 MATH_RE = re.compile("[\U0001D400-\U0001D7FF]")
-# Real Korean text also uses the rest of Hangul: its presence forbids the repair.
-HANGUL_RE = re.compile("[\u1100-\u11FF\u3130-\u318F\uAC00-\uD3FF]")
+# A named Korean text font is negative evidence. Unknown font names remain ambiguous: a subset
+# or a custom math font may not say « Math ».
+KOREAN_FONT_RE = re.compile(r"CJK|Korean|Hangul|Nanum|Batang|Gulim|Dotum|Gungseo|Myungjo|Baekmuk", re.I)
 
 
 @dataclasses.dataclass
@@ -194,6 +231,8 @@ class Page:
     added: list = dataclasses.field(default_factory=list)  # words of a model's whole reading the page does not carry
     failed: bool = False  # a model should have read it and did not answer
     ocr_layer: bool = False  # its text is the invisible OCR layer of a scan, not the PDF's own
+    # Every margin decision, including certain drops: margin boxes are outside the word check.
+    margin_lines: list = dataclasses.field(default_factory=list)
 
 
 @dataclasses.dataclass
@@ -218,6 +257,7 @@ class Report:
     failed: list = dataclasses.field(default_factory=list)  # pages whose reading by a model failed
     notes: list = dataclasses.field(default_factory=list)  # (page, message)
     reread: list = dataclasses.field(default_factory=list)  # pages a reading of the whole page may mend
+    margin_lines: list = dataclasses.field(default_factory=list)  # every dropped or ambiguous margin line
 
     @property
     def code(self):
@@ -249,6 +289,7 @@ class Report:
                 f"{model} ({reason}) p. {spans(pages)}" for (model, reason), pages in groups.items()))
         if self.unread:
             out.append(f"Unread pages: p. {spans(self.unread)}")
+        out += margin_summary(self.margin_lines)
         out += [f"p. {page}: {message}" for page, message in self.notes]
         if self.reread:
             out.append(f"Pages that lose {REREAD_WORDS} PDF words of three letters or more, for a model to read whole: "
@@ -345,18 +386,91 @@ def relink_images(text, slug, sources):
     return RAW_IMAGE_RE.sub(replace, text)
 
 
-def repair_math(text):
-    """Makes the PDF's mathematical symbols readable: "푝" and "𝑝" become "p".
+def _context_value(context, name, default=None):
+    """A value from a raw span or from the derived context carried by a Glyph."""
+    if isinstance(context, dict):
+        return context.get(name, default)
+    return getattr(context, name, default)
 
-    The plain letter reads on any device and is found by a search; mathematical
-    italics bring nothing to a note.
+
+def _math_context(context):
+    """Whether a span certainly is mathematical, certainly is not, or is ambiguous."""
+    if context is None:
+        return None
+    if isinstance(context, bool):
+        return context
+    if isinstance(context, str):
+        if KOREAN_FONT_RE.search(context):
+            return False
+        return True if MATH_FONT_RE.search(context) else None
+    font = _context_value(context, "font", "") or ""
+    # The font name is more specific than the derived boolean on a Glyph. In particular,
+    # an unknown font must stay unknown instead of becoming a certain non-math context.
+    if KOREAN_FONT_RE.search(font):
+        return False
+    if MATH_FONT_RE.search(font):
+        return True
+    explicit = _context_value(context, "math")
+    if explicit is True or explicit is False:
+        return explicit
+    # Italic and bold flags alone are not positive evidence: Korean text can have them too.
+    return None
+
+
+def _math_restoration(c):
+    """The assigned mathematical character restored from a cut-plane codepoint, if any."""
+    if ord(c) not in CUT_PLANE:
+        return None
+    restored = chr(ord(c) + 0x10000)
+    return restored if unicodedata.name(restored, "").startswith("MATHEMATICAL ") else None
+
+
+def _cut_math(c, context=None):
+    """Return (character to use, whether its context is unresolved) for one character."""
+    restored = _math_restoration(c)
+    if ord(c) not in CUT_PLANE:
+        return c, False
+    decision = _math_context(context)
+    if restored is not None and decision is True:
+        return restored, False
+    # A known non-math font needs no warning. Unknown, conflicting, and unassigned
+    # restorations stay as printed and are reported by the document context.
+    return c, decision is not False and (decision is None or restored is None)
+
+
+def _context_at(context, index, char):
+    """The span context for one character; a callable allows mixed-span text."""
+    return context(index, char) if callable(context) else context
+
+
+def _repair_cut_text(text, context=None, ambiguous=None):
+    """Repair only cut-plane characters, leaving every other character untouched."""
+    if not CUT_MATH_RE.search(text):
+        return text
+    repaired = []
+    for index, char in enumerate(text):
+        if ord(char) not in CUT_PLANE:
+            repaired.append(char)
+            continue
+        c, unknown = _cut_math(char, _context_at(context, index, char))
+        if unknown and ambiguous is not None:
+            ambiguous.append(char)
+        repaired.append(c)
+    return "".join(repaired)
+
+
+def repair_math(text, context=None, ambiguous=None):
+    """Make mathematical symbols readable without guessing at real Hangul.
+
+    Existing mathematical-plane characters always normalize through NFKC. A cut-plane
+    character is restored only with positive mathematical context; otherwise it stays
+    as printed and can be collected through `ambiguous`.
     """
-    if CUT_MATH_RE.search(text) and not HANGUL_RE.search(text):
-        text = CUT_MATH_RE.sub(lambda m: chr(ord(m.group()) + 0x10000), text)
+    text = _repair_cut_text(text, context, ambiguous)
     return MATH_RE.sub(lambda m: unicodedata.normalize("NFKC", m.group()), text)
 
 
-def all_words(text):
+def all_words(text, context=None, ambiguous=None):
     """Words of a text, image links and figure text excluded.
 
     Every check goes through this one split, so that the PDF's text, the direct
@@ -364,7 +478,7 @@ def all_words(text):
     """
     text = PICTURE_TEXT_RE.sub(" ", IMAGE_RE.sub(" ", text))
     # NFKC: a PDF ligature ("ﬁ") counts as the letters the direct reading writes ("fi").
-    text = unicodedata.normalize("NFKC", repair_math(text))
+    text = unicodedata.normalize("NFKC", repair_math(text, context, ambiguous))
     text = POWER_RE.sub(lambda match: match.group(1) + "".join(group or "" for group in match.groups()[1:]), text)
     text = LATEX_GREEK_RE.sub(lambda match: GREEK[match.group(1).lower()], text)
     # Each Greek letter is a word: the PDF sticks the symbol to its subscript ("ρref"), the
@@ -414,6 +528,184 @@ def word_boundary(before, after):
 def char_key(char):
     """Where a character stands, the same in every extraction of the page: its text and origin."""
     return char["c"], round(char["origin"][0], 2), round(char["origin"][1], 2)
+
+
+def _raw_word_lines(pdf_page):
+    """Raw lines containing a cut-plane character, keyed as `get_text("words")` keys them."""
+    try:
+        cache = pdf_page.parent.__dict__.setdefault("_pdf2md_cut_lines", {})
+        number = pdf_page.number
+    except (AttributeError, TypeError):
+        cache, number = {}, None
+    if number in cache:
+        return cache[number]
+    try:
+        raw = pdf_page.get_text("rawdict", flags=pymupdf.TEXTFLAGS_WORDS)
+    except TypeError:  # small fake pages in tests may not accept flags
+        try:
+            raw = pdf_page.get_text("rawdict")
+        except (AttributeError, TypeError, ValueError):
+            raw = None
+    except (AttributeError, ValueError):
+        raw = None
+    lines = {}
+    if isinstance(raw, dict):
+        for b, block in enumerate(raw.get("blocks", [])):
+            for l, line in enumerate(block.get("lines", [])):
+                chars = [(char, span) for span in line["spans"] for char in span["chars"]]
+                if any(ord(char["c"]) in CUT_PLANE for char, _ in chars):
+                    lines[b, l] = chars
+    if number is not None:
+        cache[number] = lines
+    return lines
+
+
+def _raw_word_records(line):
+    """Split a raw line into words, retaining each character's span."""
+    words, current = [], []
+    for char, span in line + [({"c": " "}, None)]:
+        if char["c"].isspace():
+            if current:
+                words.append(current)
+            current = []
+        else:
+            current.append((char, span))
+    return words
+
+
+class PageMathContext:
+    """The compatible math decision for each cut codepoint on the current page.
+
+    A codepoint is repaired only when every occurrence on the page has the same
+    positive math context. A conflict or an unknown font makes it ambiguous on that
+    page: flattened text then keeps the character instead of guessing its provenance.
+    """
+
+    def __init__(self, pdf_page):
+        decisions = collections.defaultdict(set)
+        for chars in _raw_word_lines(pdf_page).values():
+            for char, span in chars:
+                decisions[char["c"]].add(_math_context(span))
+        self.decisions = {char: next(iter(found)) if len(found) == 1 else None
+                          for char, found in decisions.items()}
+
+    def __call__(self, index, char):
+        return self.decisions.get(char)
+
+    def ambiguous_in(self, text):
+        """The distinct cut characters that cannot be repaired safely in `text`."""
+        found = []
+        for char in text:
+            if ord(char) not in CUT_PLANE:
+                continue
+            decision = self.decisions.get(char)
+            if decision is not False and (decision is None or _math_restoration(char) is None):
+                found.append(char)
+        return list(dict.fromkeys(found))
+
+    def note(self, text):
+        return ambiguous_note(self.ambiguous_in(text))
+
+
+def page_math_context(pdf_page):
+    """The cached current-page context, computed only when a cut character needs it."""
+    try:
+        cache = pdf_page.parent.__dict__.setdefault("_pdf2md_page_math_context", {})
+        number = pdf_page.number
+    except (AttributeError, TypeError):
+        return PageMathContext(pdf_page)
+    if number not in cache:
+        cache[number] = PageMathContext(pdf_page)
+    return cache[number]
+
+
+def repair_page_text(pdf_page, text, cut_only=False):
+    """Repair flattened text with the current-page context, never by guessed provenance."""
+    if not CUT_MATH_RE.search(text):
+        return text if cut_only else repair_math(text)
+    repair = _repair_cut_text if cut_only else repair_math
+    return repair(text, page_math_context(pdf_page))
+
+
+def repair_words(pdf_page, words):
+    """Repair PDF words from an exact raw-word match or the current-page context."""
+    words = list(words)
+    if not any(CUT_MATH_RE.search(word[4]) or MATH_RE.search(word[4]) for word in words):
+        return words
+    needs_context = any(CUT_MATH_RE.search(word[4]) for word in words)
+    context = None
+    lines = _raw_word_lines(pdf_page) if needs_context else {}
+    out = []
+    for word in words:
+        text = word[4]
+        if not CUT_MATH_RE.search(text):
+            out.append((*word[:4], repair_math(text), *word[5:]))
+            continue
+        if len(word) > 7 and (word[5], word[6]) in lines:
+            raw_words = _raw_word_records(lines[word[5], word[6]])
+            number = word[7]
+            if (number < len(raw_words)
+                    and "".join(char["c"] for char, _ in raw_words[number]) == text
+                    and all(_char_in_box(char, word[:4]) for char, _ in raw_words[number])):
+                spans = iter(span for char, span in raw_words[number] if ord(char["c"]) in CUT_PLANE)
+
+                def span_context(index, char, spans=spans):
+                    return next(spans, None)
+
+                out.append((*word[:4], repair_math(text, span_context), *word[5:]))
+                continue
+        # No exact raw-word match: only a context compatible across the current page
+        # can authorize a repair. Otherwise the character stays and is reported.
+        if context is None:
+            context = page_math_context(pdf_page)
+        out.append((*word[:4], repair_math(text, context), *word[5:]))
+    return out
+
+
+def _char_in_box(char, bbox):
+    """Whether a raw character's middle lies in a PDF rectangle."""
+    x0, y0, x1, y1 = char["bbox"]
+    x, y = (x0 + x1) / 2, (y0 + y1) / 2
+    a, b, c, d = bbox
+    return a <= x < c and b <= y < d
+
+
+def ambiguous_note(characters):
+    """The report line for cut-plane characters whose context stayed ambiguous."""
+    unique = list(dict.fromkeys(characters))
+    if not unique:
+        return ""
+    return (f"ambiguous Hangul/math characters kept as printed ({len(unique)} distinct): "
+            + " ".join(unique[:12]) + (" …" if len(unique) > 12 else ""))
+
+
+def report_ambiguity(page, pdf_page):
+    """Add the document context's ambiguity note once to a converted page."""
+    text = pdf_page.get_text("text")
+    if not CUT_MATH_RE.search(text):
+        return
+    note = page_math_context(pdf_page).note(text)
+    if note and note not in page.notes:
+        page.notes.append(note)
+
+
+def table_math_evidence(pdf_page, raw, bbox):
+    """Whether a table carries math: True, False, or None for real ambiguity."""
+    if not CUT_MATH_RE.search(raw):
+        return True if MATH_RE.search(raw) or MATH_GREEK_RE.search(raw) else False
+    context = page_math_context(pdf_page)
+    # A local exact match or an existing plane character must not hide another
+    # unresolved codepoint in the same table. Global ambiguity wins first.
+    if context.ambiguous_in(raw):
+        return None
+    words = [word for word in pdf_page.get_text("words") if in_boxes(word, [bbox])]
+    repaired = repair_words(pdf_page, words)
+    if any(new[4] != old[4] for new, old in zip(repaired, words)):
+        return True
+    if MATH_RE.search(raw) or MATH_GREEK_RE.search(raw):
+        return True
+    decisions = [context.decisions.get(char) for char in raw if ord(char) in CUT_PLANE]
+    return True if any(decision is True for decision in decisions) else False
 
 
 def glued_tokens(pdf_page):
@@ -675,12 +967,13 @@ def unlift(text, lifted):
     return "".join(out) + text[last:]
 
 
-def page_words(page):
-    """The page's words as `get_text("words")` gives them, glued words cut apart."""
+def page_words(page, repair=False):
+    """The page's words, glued words cut apart and cut math repaired from its context."""
+    words = page.get_text("words")
     glued = glued_words(page)
-    if not glued:
-        return page.get_text("words")
-    return [(*word[:4], glued.get(word[4], word[4]), *word[5:]) for word in page.get_text("words")]
+    if glued:
+        words = [(*word[:4], glued.get(word[4], word[4]), *word[5:]) for word in words]
+    return repair_words(page, words) if repair else words
 
 
 def marked_words(page, taken=frozenset()):
@@ -705,21 +998,14 @@ def marked_words(page, taken=frozenset()):
         return cache[page.number]
     blocks = page.get_text("rawdict", flags=pymupdf.TEXTFLAGS_WORDS)["blocks"]
     out = []
-    for word in page_words(page):
+    for word in page_words(page, repair=False):
         text, block, line, number = word[4], word[5], word[6], word[7]
         try:
             chars = [(char, span) for span in blocks[block]["lines"][line]["spans"] for char in span["chars"]]
         except (IndexError, KeyError):
             out.append(word)
             continue
-        words, current = [], []
-        for char, span in chars + [({"c": " "}, None)]:
-            if char["c"].isspace():
-                if current:
-                    words.append(current)
-                current = []
-            else:
-                current.append((char, span))
+        words = _raw_word_records(chars)
         if number >= len(words) or "".join(char["c"] for char, _ in words[number]) != text:
             out.append(word)  # cut apart by `glued_words`, or not the same characters: as it is
             continue
@@ -780,7 +1066,7 @@ def pdf_words(page, kept, glued_in=(), taken=frozenset()):
         else:
             text += " " + word
         previous, previous_box = (block, line), (x0, y0, x1, y1)
-    return collections.Counter(all_words(text))
+    return collections.Counter(all_words(repair_page_text(page, text)))
 
 
 def box_words(page, bbox):
@@ -1259,7 +1545,7 @@ def separate_tables(page, chunk):
         raw, parts = text[start:end], split_table(page, box)
         if parts:
             expected = box_words(page, box["bbox"])
-            lost = [sorted((expected - collections.Counter(all_words(repair_math(candidate)))).elements())
+            lost = [sorted((expected - collections.Counter(all_words(repair_page_text(page, candidate)))).elements())
                     for candidate in (raw, "\n".join(markdown for _, markdown in parts))]
             numbers = [sum(word.isdigit() for word in missing) for missing in lost]
             if len(lost[1]) > len(lost[0]) or numbers[1] > numbers[0]:
@@ -1274,7 +1560,7 @@ def separate_tables(page, chunk):
             whole = join_cut_words(raw, collections.Counter(w[4] for w in words))
             mended = mend_table(whole, known)
             if mended != whole:
-                lost = [sum((expected - collections.Counter(all_words(repair_math(candidate)))).values())
+                lost = [sum((expected - collections.Counter(all_words(repair_page_text(page, candidate)))).values())
                         for candidate in (whole, mended)]
                 if lost[1] < lost[0]:
                     whole = mended
@@ -1312,53 +1598,128 @@ def is_page_number(key):
 # on the next pages differ only by their numbers, as "Page 2", "Page 3" do. Never let go as a running
 # line, whatever the pages that follow it. The word is matched in any case, the Roman number only in capitals.
 CAPTION_RE = re.compile(r"^\W*(?i:fig(?:ure)?|table|tab|tableau|tabelle|abb(?:ildung)?)\.?\s*(?:\d|[IVXLC]+\b)")
+PAGE_LINE_RE = re.compile(r"^\s*(?:page|p\.?)\s+\d+(?:\s*(?:of|sur|/)\s*\d+)?\s*$", re.I)
 
 
-def running_line(line, repeated):
-    """Whether a line is a header or footer of `repeated_lines`, or a page number."""
-    key = line_key(line)
-    return is_page_number(key) or key in repeated and not CAPTION_RE.match(line)
+class RunningLines(set):
+    """Baseline running keys, with reasons and ambiguous numbered lines kept aside."""
+
+    def __init__(self, placements, seen):
+        self.reasons, self.ambiguous = {}, {}
+        running = set()
+        for key, counts in seen.items():
+            exact = any(mark[0] == "as is" and count >= 3 for mark, count in counts.items())
+            following = any(mark[0] == "page" and count >= 3 for mark, count in counts.items())
+            if exact or following:
+                running.add(key)
+                self.reasons[key] = "exactly repeated line" if exact else "page-following number"
+        for key, occurrences in placements.items():
+            if key in running:
+                continue
+            # Position is only a hint for an explicit folio whose numbers do not follow the PDF
+            # pages. It is deliberately not a global position, font, or frequency threshold.
+            pages = {page for page, side, text in occurrences
+                     if side != "body" and PAGE_LINE_RE.match(text)}
+            if len(pages) >= 3:
+                running.add(key)
+                self.reasons[key] = "explicit page folio in margin"
+                continue
+            texts = [text for _, _, text in occurrences]
+            if len({norm(text) for text in texts}) > 1 or any(re.search(r"\d", text) for text in texts):
+                if any(CAPTION_RE.match(text) for text in texts):
+                    reason = "caption-like line"
+                else:
+                    reason = "changing numbers without enough folio evidence"
+                self.ambiguous[key] = reason
+        super().__init__(running)
 
 
 def repeated_lines(doc):
-    """Lines that recur on at least three pages of the PDF: headers and footers.
-
-    Keyed without their numbers (`line_key`), as a footer carries the page's. A line counts if it
-    recurs as is, or if one of its numbers follows the page's, the same offset away on three pages:
-    "Page 12 of 300", "2-45" in a chapter. Three captions whose numbers change otherwise ("Figure 4",
-    "Figure 7", "Figure 9") are three captions, not a footer.
-    """
+    """Restore page-following numbers and explicit, non-linear margin folios."""
     seen = collections.defaultdict(collections.Counter)
+    placements = collections.defaultdict(list)
     for index, pdf_page in enumerate(doc):
         marks = collections.defaultdict(set)
         for line in pdf_page.get_text().split("\n"):
-            numbers = [int(number) for number in re.findall(r"\d+", line)]
-            marks[line_key(line)] |= {("as is", tuple(numbers))} | {
-                ("page", position, number - index) for position, number in enumerate(numbers)}
+            numbers = tuple(int(number) for number in re.findall(r"\d+", line))
+            marks[line_key(line)].add(("as is", numbers))
+            marks[line_key(line)].update(
+                ("page", position, number - index) for position, number in enumerate(numbers))
         for key, found in marks.items():
             seen[key].update(found)
-    return {key for key, counts in seen.items() if max(counts.values()) >= 3}
+        rect = pdf_page.rect
+        height = rect.height or 1
+        for block in pdf_page.get_text("dict")["blocks"]:
+            for line in block.get("lines", []):
+                text = " ".join("".join(span.get("text", "") for span in line.get("spans", [])).split())
+                if not text:
+                    continue
+                y = ((line["bbox"][1] + line["bbox"][3]) / 2 - rect.y0) / height
+                side = "header" if y <= MARGIN_EDGE else "footer" if y >= 1 - MARGIN_EDGE else "body"
+                placements[line_key(text)].append((index + 1, side, text))
+    return RunningLines(placements, seen)
+
+
+def margin_decision(line, repeated):
+    """Return (drop, reason, ambiguous) for one line in a layout margin or a rescued block."""
+    if CAPTION_RE.match(line):
+        return False, "caption-like line", False
+    key = line_key(line)
+    if is_page_number(key):
+        return True, "page number", False
+    if key in repeated:
+        reason = repeated.reasons.get(key, "repeated margin line") if isinstance(repeated, RunningLines) \
+            else "repeated margin line"
+        # No keyword blacklist: any numbered line removed by the page-offset rule is
+        # flagged for review, whether it is a folio, a caption, or something else.
+        ambiguous = reason == "page-following number" and bool(re.search(r"\d", line)) \
+            and not PAGE_LINE_RE.match(line)
+        return True, reason, ambiguous
+    if isinstance(repeated, RunningLines) and key in repeated.ambiguous:
+        return False, repeated.ambiguous[key], True
+    return False, "no running-line evidence", True
+
+
+def running_line(line, repeated):
+    """Whether a line is a running header or footer, using the conservative decision above."""
+    return margin_decision(line, repeated)[0]
+
+
+def record_margin(page, line, action, reason, box, ambiguous=False):
+    """Record occurrences for report.json; Markdown gets only grouped summaries."""
+    page.margin_lines.append({"page": page.number, "text": line, "key": line_key(line),
+                              "action": action, "reason": reason, "box": box, "ambiguous": ambiguous})
 
 
 def rescue_text(page, pdf_page, boxes, repeated):
-    """Takes back as is the text of a page the layout emptied.
-
-    pymupdf4llm takes the lone line of a page (a part heading, "Part II") for a
-    footer, and discards it. A page that has nothing else would thus lose all its
-    text, and silently, since the word check discards the same box. Real headers
-    and footers, those that repeat from page to page, stay discarded, as do page
-    numbers.
-    """
+    """Take back text the layout emptied, and audit every line the running rules drop."""
     figures = [pymupdf.Rect(box["bbox"]) for box in boxes if box["class"] in {"picture", "formula"}]
     kept = []
+    rect = pdf_page.rect
+    height = rect.height or 1
     for block in pdf_page.get_text("blocks"):
         if block[6] != 0 or any(rect.contains(pymupdf.Rect(block[:4])) for rect in figures):
             continue
         lines = [" ".join(line.split()) for line in block[4].split("\n")]
-        lines = [line for line in lines if not running_line(line, repeated)]
-        if lines:
-            kept.append(" ".join(lines))
-    text = repair_math("\n\n".join(kept))
+        x, y = (block[0] + block[2]) / 2, (block[1] + block[3]) / 2
+        in_margin = (y - rect.y0) / height <= MARGIN_EDGE or (y - rect.y0) / height >= 1 - MARGIN_EDGE
+        in_margin = in_margin or any(
+            box["class"] in {"page-header", "page-footer"}
+            and box["bbox"][0] <= x < box["bbox"][2] and box["bbox"][1] <= y < box["bbox"][3]
+            for box in boxes)
+        kept_lines = []
+        for line in lines:
+            drop, reason, ambiguous = margin_decision(line, repeated)
+            if drop:
+                record_margin(page, line, "dropped", reason, "rescued margin" if in_margin else "rescued text",
+                              ambiguous)
+                continue
+            kept_lines.append(line)
+            if in_margin:
+                record_margin(page, line, "kept", reason, "rescued margin", ambiguous)
+        if kept_lines:
+            kept.append(" ".join(kept_lines))
+    text = repair_page_text(pdf_page, "\n\n".join(kept))
     if not text:
         return
     page.text = "\n\n".join(part for part in (page.text.strip(), text) if part)
@@ -1423,22 +1784,21 @@ def restore_underscores(text, pairs):
     return text
 
 
-def margin_text(pdf_page, boxes, repeated, body, titles=frozenset()):
-    """Text of the page's header and footer boxes that is not a running header or footer.
-
-    The layout takes for a footer whatever ends a page: on 18/12/2026 the captions of two figures
-    set at the foot of their page (Adams, Rotating Machinery Vibration) were dropped, and
-    silently, since the word check skips the same boxes. A box is let go only if each of its
-    lines recurs on at least three pages, is a page number, is already in the page's text `body`,
-    or ends a bookmark's title of `titles` (keys of `line_key`): a running header names the current
-    section, and a section of one or two pages does not make it recur. Returns the text to put
-    above the page's text and the text to put below it.
-    """
-
+def margin_text(pdf_page, boxes, repeated, body, titles=frozenset(), page=None):
+    """Keep 0.9.42's box-level decisions and add an occurrence-level margin audit."""
     def running(line):
         key = line_key(line)
-        return (running_line(line, repeated) or norm(line) in known
-                or len(key) >= 8 and not CAPTION_RE.match(line) and any(title.endswith(key) for title in titles))
+        return (margin_decision(line, repeated)[0] or norm(line) in known
+                or len(key) >= 8 and not CAPTION_RE.match(line)
+                and any(title.endswith(key) for title in titles))
+
+    def detail(line):
+        drop, reason, _ = margin_decision(line, repeated)
+        if drop:
+            return reason
+        if norm(line) in known:
+            return "already present in the page text"
+        return "running bookmark title"
 
     words = page_words(pdf_page)
     known = norm(body)
@@ -1447,16 +1807,52 @@ def margin_text(pdf_page, boxes, repeated, body, titles=frozenset()):
         if box["class"] not in {"page-header", "page-footer"}:
             continue
         a, b, c, d = box["bbox"]
-        lines = {}
+        grouped = {}
         for x0, y0, x1, y1, word, block, line, _ in words:
             if a <= (x0 + x1) / 2 < c and b <= (y0 + y1) / 2 < d:
-                lines.setdefault((block, line), []).append(word)
-        lines = [" ".join(line) for line in lines.values()]
-        # A long running title wraps: its lines are only known together.
-        if running(" ".join(lines)) or all(running(line) for line in lines):
+                grouped.setdefault((block, line), []).append(word)
+        lines = [" ".join(line) for line in grouped.values()]
+        if not lines:
             continue
-        (above if box["class"] == "page-header" else below).append(repair_math(" ".join(lines)))
+        # A long running title wraps: its lines are only known together. As in 0.9.42, a mixed
+        # box is kept whole rather than risking the loss of its ambiguous line.
+        if running(" ".join(lines)) or all(running(line) for line in lines):
+            if page is not None:
+                for line in lines:
+                    record_margin(page, line, "dropped", detail(line), box["class"],
+                                  margin_decision(line, repeated)[2])
+            continue
+        if page is not None:
+            for line in lines:
+                drop, reason, ambiguous = margin_decision(line, repeated)
+                if not drop and norm(line) in known:
+                    reason, ambiguous = "already present in the page text", False
+                elif not drop and running(line):
+                    reason, ambiguous = "running bookmark title", False
+                elif drop:
+                    reason, ambiguous = "mixed margin box", True
+                record_margin(page, line, "kept", reason, box["class"], ambiguous)
+        (above if box["class"] == "page-header" else below).append(
+            repair_page_text(pdf_page, " ".join(lines)))
     return "\n\n".join(above), "\n\n".join(below)
+
+
+def margin_summary(records):
+    """Group common decisions by reason, never by page; report.json keeps every occurrence."""
+    groups = collections.defaultdict(list)
+    for record in records:
+        if record["action"] == "dropped" or record.get("ambiguous"):
+            groups[record["action"], record["reason"]].append(record)
+    out = []
+    for (action, reason), items in sorted(groups.items()):
+        examples = list(dict.fromkeys(item["text"] for item in items))[:3]
+        detail = ", ".join(json.dumps(text, ensure_ascii=False) for text in examples)
+        if len({item["text"] for item in items}) > len(examples):
+            detail += ", …"
+        label = "Margin lines dropped" if action == "dropped" else "Ambiguous margin lines kept"
+        out.append(f"{label} ({reason}): {len(items)} line(s) on p. "
+                   f"{spans({item['page'] for item in items})}; {detail}")
+    return out
 
 
 # --- inline formulas ---------------------------------------------------------------
@@ -1514,8 +1910,6 @@ SCRIPT_SIZE = 0.88
 SCRIPT_SHIFT = 0.1
 # What may stand between the parts of a formula: digits, brackets, operators.
 MATH_NEUTRAL = frozenset("0123456789.,;:()[]{}|'/") | frozenset(MATH_RELATIONS)
-# Letters a math font lost the plane of: "푭" for "𝑭" (LS-DYNA manuals); see repair_math.
-CUT_PLANE = range(0xD400, 0xD800)
 MATH_STYLES = (("DOUBLE-STRUCK", r"\mathbb"), ("FRAKTUR", r"\mathfrak"), ("BLACK-LETTER", r"\mathfrak"),
                ("SCRIPT", r"\mathcal"), ("BOLD", "bold"))
 # The classes of box whose text runs as a paragraph: rendered again with their formulas.
@@ -1534,7 +1928,7 @@ class Glyph:
         self.bold = bool(span["flags"] & pymupdf.TEXT_FONT_BOLD) or "Bold" in span["font"]
         self.italic = (bool(span["flags"] & pymupdf.TEXT_FONT_ITALIC) or "Italic" in span["font"]
                        or "Oblique" in span["font"])
-        self.math = bool(MATH_FONT_RE.search(span["font"]))
+        self.math = _math_context(span)
         self.key = key  # (block, line, span, char): where to take it out of the page
         self.pieces = ()  # the other pieces of a tall delimiter
         self.after = after  # the next character of its span
@@ -1917,11 +2311,12 @@ def box_rows(blocks, rect, strokes):
     return out
 
 
-def plain_letter(c):
+def plain_letter(c, context=None, ambiguous=None):
     """A mathematical letter or digit as its plain character, its style and whether it is italic:
-    "𝑎" is an italic "a", "ℰ" a calligraphic "E"."""
-    if ord(c) in CUT_PLANE:
-        c = chr(ord(c) + 0x10000)
+    "𝑎" is an italic "a", "ℰ" a calligraphic "E". Cut-plane characters need positive context."""
+    c, unknown = _cut_math(c, context)
+    if unknown and ambiguous is not None:
+        ambiguous.append(c)
     if (0x1D400 <= ord(c) <= 0x1D7FF or 0x2100 <= ord(c) <= 0x214F or c in "µΩ∆") and c not in MATH_SYMBOLS:
         name = unicodedata.name(c, "")
         plain = {"µ": "μ", "Ω": "Ω", "∆": "Δ"}.get(c) or unicodedata.normalize("NFKC", c)
@@ -2133,9 +2528,9 @@ def formula_runs(atoms):
             # Only what the text cannot say is rebuilt: digits, or a Greek letter alone, read as well
             # in the PDF's characters ("37°", "10 μm").
             if any(a.kind in ("frac", "sqrt") or a.accent or a.sub or a.sup
-                   or a.kind == "glyph" and is_math(a) and (plain_letter(a.base.c)[0].isascii()
-                                                            and plain_letter(a.base.c)[0].isalpha()
-                                                            or plain_letter(a.base.c)[1] is not None)
+                   or a.kind == "glyph" and is_math(a) and (plain_letter(a.base.c, a.base)[0].isascii()
+                                                            and plain_letter(a.base.c, a.base)[0].isalpha()
+                                                            or plain_letter(a.base.c, a.base)[1] is not None)
                    for a in part):
                 out.append(part)
     return out
@@ -2164,7 +2559,8 @@ def latex_of(atoms, nested=False):
             # Two letters or numbers the PDF sets apart: "trace E", "det F" (z-mat), "5 2" where a
             # radical stood between them.
             apart = (last is not None and following is not None and last.kind == following.kind == "glyph"
-                     and plain_letter(last.base.c)[0].isalnum() and plain_letter(following.base.c)[0].isalnum())
+                     and plain_letter(last.base.c, last.base)[0].isalnum()
+                     and plain_letter(following.base.c, following.base)[0].isalnum())
             if previous == "number" and unit or apart or previous == "unit" and following is not None and not (
                     following.kind == "glyph" and following.base.c in MATH_RELATIONS):
                 pieces.append(r"\ ")  # "0.25 m", "5.00 N · m": math mode would glue them
@@ -2184,7 +2580,7 @@ def latex_of(atoms, nested=False):
             i += 1
         else:
             g = atom.base
-            c, style, italic = plain_letter(g.c)
+            c, style, italic = plain_letter(g.c, g)
             j = word_at(atoms, i) if not atom.accent else i - 1
             if j >= i:
                 word = spaced_word(atoms, i, j)
@@ -2504,7 +2900,7 @@ def inline_formulas(pdf_page, chunk):
     return text, boxes, frozenset(taken)
 
 
-def mended(text, glued, rules, lifted=None):
+def mended(text, glued, rules, lifted=None, pdf_page=None):
     """The repairs of a page's direct reading, the same for its text and for the tables set apart from it.
 
     `read_tables` finds a table in the page's text by its exact text: kept without a repair the
@@ -2519,7 +2915,8 @@ def mended(text, glued, rules, lifted=None):
         return f"\x00{len(formulas) - 1}\x00"
 
     text = unlift(INLINE_FORMULA_RE.sub(set_aside, text), lifted)
-    text = join_code_blocks(LEADERS_RE.sub(" … ", STRUCK_ROOT_RE.sub("√", repair_math(text))))
+    repaired = repair_page_text(pdf_page, text) if pdf_page is not None else repair_math(text)
+    text = join_code_blocks(LEADERS_RE.sub(" … ", STRUCK_ROOT_RE.sub("√", repaired)))
     text = restore_underscores(respace(text, glued), rules)
     return re.sub("\x00(\\d+)\x00", lambda match: formulas[int(match.group(1))], text)
 
@@ -2547,7 +2944,7 @@ def read_native(doc, numbers, image_dir, slug, dpi, log):
             text, tables = separate_tables(doc[number - 1], {**chunk, "text": text, "page_boxes": boxes})
             glued, rules = glued_words(doc[number - 1], taken), drawn_underscores(doc[number - 1])
             lifted = lifted_runs(doc[number - 1])
-            page = Page(number, relink_images(mended(text, glued, rules, lifted), slug, sources))
+            page = Page(number, relink_images(mended(text, glued, rules, lifted, doc[number - 1]), slug, sources))
             page.expected = source_words(doc[number - 1], chunk["page_boxes"], taken)
             page.formula_boxes = {box["index"]: formula_zone(box, chunk["page_boxes"], doc[number - 1].rect)
                                   for box in chunk["page_boxes"] if box["class"] == "formula"}
@@ -2569,19 +2966,25 @@ def read_native(doc, numbers, image_dir, slug, dpi, log):
                 # flattens its fractions. A table of words, it already gets right. A model reads
                 # a table of values (MMPDS) with merged cells, which are refused: eleven tables of
                 # sixty pages, read for nothing because "ω" names the density.
-                if repair_math(raw) != raw or MATH_GREEK_RE.search(raw):
-                    page.table_boxes[key] = (zone, relink_images(mended(raw, glued, rules, lifted), slug, sources).strip(),
+                evidence = table_math_evidence(doc[number - 1], raw, bbox)
+                if evidence is True:
+                    page.table_boxes[key] = (zone, relink_images(
+                        mended(raw, glued, rules, lifted, doc[number - 1]), slug, sources).strip(),
                                              box_words(doc[number - 1], bbox))
+                elif evidence is None:
+                    page.notes.append("table with ambiguous Hangul/math characters kept as PDF text; "
+                                      "not sent for formula reading without positive math context")
             margins = any(box["class"] in {"page-header", "page-footer"} for box in chunk["page_boxes"])
             if repeated is None and (margins or not all_words(page.text)):
                 repeated = repeated_lines(doc)
             if not all_words(page.text):
                 rescue_text(page, doc[number - 1], chunk["page_boxes"], repeated)
             elif margins:
-                above, below = margin_text(doc[number - 1], chunk["page_boxes"], repeated, page.text, titles)
+                above, below = margin_text(doc[number - 1], chunk["page_boxes"], repeated, page.text, titles, page)
                 if above or below:
                     page.text = "\n\n".join(part for part in (above, page.text.strip(), below) if part)
                     page.expected += collections.Counter(all_words(f"{above} {below}"))
+            report_ambiguity(page, doc[number - 1])
             pages[number] = page
         log(f"  direct reading: {min(start + BATCH, len(numbers))}/{len(numbers)} pages")
     return pages, sources
@@ -2656,7 +3059,7 @@ def formula_parts(pdf_page, bbox, zone):
         if sentence:
             if pending:
                 parts.append(("formula", (zone[0], top, zone[2], band_top)))
-            parts.append(("text", repair_math(" ".join(w[4] for w in members))))
+            parts.append(("text", repair_page_text(pdf_page, " ".join(w[4] for w in members))))
             top, pending = band_bottom, False
         else:
             pending = True
@@ -2693,7 +3096,7 @@ def given_parts(pdf_page, bbox, zone, text_boxes):
         parts.append(("formula", (zone[0], top, zone[2], (y0 + min(bottom, (y0 + y1) / 2)) / 2 if bottom > y0 else y0)))
         # In the PDF's order: the lines of a paragraph overlap too much for bands.
         line = sorted((w for w in page_words if in_boxes(w, [box])), key=lambda w: w[5:8])
-        parts.append(("given", repair_math(" ".join(w[4] for w in line))))
+        parts.append(("given", repair_page_text(pdf_page, " ".join(w[4] for w in line))))
         below = min((w[1] for w in formula if (w[1] + w[3]) / 2 > y1), default=y1)
         top = (y1 + max(below, (y0 + y1) / 2)) / 2 if below < y1 else y1
         last = y1
@@ -3047,8 +3450,10 @@ def carried_words(pdf_page):
     Each in every form the PDF gives it: as written, glued words cut apart, a word hyphenated
     at the end of a line joined back. A reading may give any of them.
     """
-    return (collections.Counter(all_words(" ".join(word[4] for word in pdf_page.get_text("words"))))
-            | collections.Counter(all_words(" ".join(word[4] for word in page_words(pdf_page))))
+    raw = " ".join(word[4] for word in pdf_page.get_text("words"))
+    glued = " ".join(word[4] for word in page_words(pdf_page))
+    return (collections.Counter(all_words(repair_page_text(pdf_page, raw)))
+            | collections.Counter(all_words(repair_page_text(pdf_page, glued)))
             | pdf_words(pdf_page, lambda x, y: True))
 
 
@@ -3114,7 +3519,7 @@ def running_lines(pdf_page, missing):
     lines = text_lines(pdf_page.get_text("words"))
     lacking, out = collections.Counter(missing), collections.Counter()
     for _, line in lines[:1] + lines[-1:]:
-        words = collections.Counter(all_words(" ".join(word[4] for word in line)))
+        words = collections.Counter(all_words(repair_page_text(pdf_page, " ".join(word[4] for word in line))))
         if words and not words - lacking:
             out |= words
     return out
@@ -3553,7 +3958,7 @@ def formula_losses(pdf_page, zone, latex, given=()):
     """
     printed = " ".join(word[4] for word in pdf_page.get_text("words")
                        if in_boxes(word, [zone]) and not in_boxes(word, given))
-    symbols = formula_symbols(repair_math(printed)) - read_symbols(latex)
+    symbols = formula_symbols(repair_page_text(pdf_page, printed)) - read_symbols(latex)
     printed = unicodedata.normalize("NFKC", printed)  # "diﬀerential" is not "di" and "erential"
     read = re.sub(r"[^A-Za-z0-9]", "", latex).lower()
     # Read with and without its commands: \mathrm {T M A X} _ {\mathrm {U B C}} reads "TMAXUBC" too.
@@ -3574,7 +3979,7 @@ def line_above(pdf_page, zone, count=6):
         return ""
     bottom = max(word[3] for word in above)
     line = sorted((word for word in above if word[3] > bottom - 4), key=lambda word: word[0])
-    return " ".join(repair_math(word[4]) for word in line[-count:])
+    return " ".join(repair_page_text(pdf_page, word[4]) for word in line[-count:])
 
 
 def losses_note(model, words, digits, total, symbols, context=""):
@@ -3598,7 +4003,8 @@ def losses_note(model, words, digits, total, symbols, context=""):
 
 def zone_words(pdf_page, zone):
     """The PDF's words in a zone, in the PDF's order, mathematical letters repaired: (x0, y0, x1, y1, word)."""
-    return [(*word[:4], repair_math(word[4])) for word in pdf_page.get_text("words") if in_boxes(word, [zone])]
+    return [(*word[:4], repair_page_text(pdf_page, word[4]))
+            for word in pdf_page.get_text("words") if in_boxes(word, [zone])]
 
 
 def body_height(pdf_page):
@@ -3927,6 +4333,8 @@ def read_formulas(page, pngs, model, ocr, pdf_page=None):
     if placed is not None:
         # A page whose formulas find no place is read whole: the notes of these readings would not hold.
         page.notes.extend(notes)
+    if pdf_page is not None:
+        report_ambiguity(page, pdf_page)
     return placed, calls
 
 
@@ -3958,7 +4366,308 @@ class TableReader(html.parser.HTMLParser):
 
 
 def table_cells(line):
-    return re.split(r"(?<!\\)\|", line.strip().strip("|"))
+    # Remove one outer delimiter, not every pipe: consecutive pipes are empty cells.
+    text = line.strip()
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|") and not text.endswith(r"\|"):
+        text = text[:-1]
+    return re.split(r"(?<!\\)\|", text)
+
+
+def table_rows(markdown):
+    """The cells of each row, without the Markdown rule."""
+    return [[cell.strip() for cell in table_cells(line)] for line in markdown.splitlines()
+            if line.strip().startswith("|") and not TABLE_RULE_RE.fullmatch(line.strip())]
+
+
+def table_words(markdown, canonical=False):
+    """Words of a table for the PDF word counter, or for structural comparison.
+
+    The default keeps the counter's historical behavior: repairing a native hyphenation
+    must not make a missing-word check pass when no PDF counter was supplied. Structural
+    cell checks opt into the canonical writing with ``canonical=True``.
+    """
+    return [word for row in table_rows(markdown) for cell in row
+            for word in table_cell_words(cell, canonical=canonical)]
+
+
+def table_cell_text(text):
+    """Canonical writing for comparison, without changing the text that may be accepted.
+
+    Full-width relation signs, three dots and a superscript lowercase ``o`` after a digit
+    have the same meaning as their half-width/LaTeX writings. Hyphenation needs the other
+    reading as evidence and is therefore handled by :func:`table_cell_pair_text`.
+    """
+    text = text.replace("＜", "<").replace("＞", ">")
+    text = TABLE_DEGREE_O_RE.sub("∘", text)
+    return TABLE_DOTS_RE.sub("…", text)
+
+
+def table_bar_evidence(text, base):
+    """Whether a bar command in ``text`` applies to the same single letter as ``base``."""
+    name = next((name for name, symbol in GREEK.items() if symbol == base), base)
+    command = r"\\(?:bar|overline)"
+    return bool(re.search(command + r"\s*\{\s*\\?" + re.escape(name) + r"(?![A-Za-z])", text, re.I)
+                or re.search(command + r"\s*\\?" + re.escape(name) + r"(?![A-Za-z])", text, re.I))
+
+
+def repair_table_bar_dashes(text, other):
+    """Read the PDF's superscript en dash as a bar only with matching bar evidence."""
+    def replace(match):
+        base = match.group("base")
+        return base + "¯" if table_bar_evidence(other, base) else match.group(0)
+    return TABLE_BAR_DASH_RE.sub(replace, text)
+
+
+def table_cell_pair_text(native, read):
+    """Canonicalize a pair, repairing only a hyphenation proved by the other cell.
+
+    ``mate-<br>rial``/``material`` is a line-break repair, including when the cell also
+    holds LaTeX. ``bc-<br>plane``/``bc-plane`` keeps its hyphen: the other reading does
+    not contain the joined word ``bcplane``. Only alphabetic pieces of at least two
+    letters are eligible, so a mathematical minus is not silently discarded. A superscript
+    en dash becomes a bar only when the other reading has a matching ``\\bar``/``\\overline``;
+    ASCII ``-`` and mathematical ``−`` superscripts are never repaired this way.
+    """
+    native, read = table_cell_text(native), table_cell_text(read)
+
+    def repair(text, other):
+        words = set(all_words(other))
+        def replace(match):
+            joined = match.group(1) + match.group(2)
+            return joined if joined.lower() in words else match.group(0)
+        return TABLE_HYPHENATION_RE.sub(replace, text)
+
+    native, read = repair(native, read), repair(read, native)
+    return repair_table_bar_dashes(native, read), repair_table_bar_dashes(read, native)
+
+
+def table_cell_words(text, canonical=True):
+    """Words of a cell, with recognized LaTeX notation reduced to its content."""
+    if canonical:
+        text = table_cell_text(text)
+
+    def operator(match):
+        name = match.group(1).lower()
+        if not canonical and name in TABLE_CANONICAL_COMMANDS:
+            return match.group(0)
+        return TABLE_LATEX_OPERATOR_SYMBOLS[name]
+
+    text = TABLE_LATEX_OPERATOR_RE.sub(operator, text)
+    text = LATEX_GREEK_RE.sub(lambda match: GREEK[match.group(1).lower()], text)
+    return all_words(TABLE_LATEX_IGNORED_RE.sub(" ", text))
+
+
+def table_cell_has_formula(text):
+    return bool(TABLE_FORMULA_RE.search(text) or TABLE_LATEX_COMMAND_RE.search(text))
+
+
+def prose_apostrophe_spans(native, read):
+    """ASCII apostrophe offsets paired with the same prose word in the other reading.
+
+    Only one-apostrophe alphabetic words are paired, by spelling and occurrence order.
+    Thus ``Young’s``/``Young's`` can be treated as prose without hiding a prime in any
+    other word of the cell. Unpaired or ambiguous occurrences keep their prime count.
+    """
+    def occurrences(text):
+        found = collections.defaultdict(list)
+        for match in TABLE_PROSE_APOSTROPHE_RE.finditer(text):
+            word = match.group(0)
+            if word.count("'") + word.count("’") != 1:
+                continue
+            key = word.lower().replace("’", "'")
+            found[key].append((match, word))
+        return found
+
+    before, after = occurrences(native), occurrences(read)
+    native_spans, read_spans = [], []
+    for key in before.keys() & after.keys():
+        for (native_match, native_word), (read_match, read_word) in zip(before[key], after[key]):
+            if "’" in native_word and "'" in read_word:
+                read_spans.append(read_match.start() + read_word.index("'"))
+            elif "'" in native_word and "’" in read_word:
+                native_spans.append(native_match.start() + native_word.index("'"))
+    return native_spans, read_spans
+
+
+def table_cell_symbols(text, prose_apostrophes=()):
+    """Mathematical symbols of a cell, with common LaTeX and PDF writings canonicalized.
+
+    ``prose_apostrophes`` contains only the ASCII offsets paired by
+    :func:`prose_apostrophe_spans`; all other apostrophes retain their prime meaning.
+    """
+    text = table_cell_text(text)
+    for offset in sorted(prose_apostrophes, reverse=True):
+        if 0 <= offset < len(text) and text[offset] == "'":
+            text = text[:offset] + "’" + text[offset + 1:]
+    symbols = read_symbols(text)
+    # An unpaired superscript en dash still counts as a bar: omitting the bar must not
+    # become acceptable merely because the matching \bar command is absent.
+    symbols["¯"] += len(TABLE_BAR_DASH_RE.findall(text))
+    for match in TABLE_LATEX_COMMAND_RE.finditer(text):
+        for symbol in TABLE_LATEX_OPERATOR_SYMBOLS.get(match.group(1).lower(), ""):
+            if symbol in TABLE_EXTRA_SYMBOLS:
+                symbols[symbol] += 1
+    for symbol in TAG_RE.sub(" ", text):
+        if symbol in TABLE_EXTRA_SYMBOLS:
+            symbols[symbol] += 1
+    return symbols
+
+
+def fraction_evidence(text):
+    return bool(re.search(r"<br\s*/?>|/|(?<!\\)\\[dt]?frac(?![A-Za-z])", text, re.I))
+
+
+def operator_evidence(text):
+    return any(word in OPERATORS for word in all_words(text))
+
+
+def table_notation_compatible(native, read):
+    """Whether every command is known notation, with evidence for semantic commands."""
+    for text, other in ((native, read), (read, native)):
+        for match in TABLE_LATEX_COMMAND_RE.finditer(table_cell_text(text)):
+            name = match.group(1).lower()
+            if name in TABLE_STYLE_COMMANDS or name in GREEK or name in TABLE_LATEX_OPERATOR_SYMBOLS:
+                continue
+            if name in TABLE_FRACTION_COMMANDS and fraction_evidence(other):
+                continue
+            if name == "operatorname" and operator_evidence(other):
+                continue
+            return False
+    return True
+
+
+def hyphenation_evidence(text):
+    return bool(re.search(r"[A-Za-z]-\s*<br\s*/?>", text, re.I))
+
+
+def clipped_header_completion(native, read):
+    """Whether ``read`` only restores one or two capital letters clipped from a header.
+
+    This is intentionally not a general spelling correction: both cells must be single
+    uppercase alphabetic words, the native word must be an exact suffix, and the caller
+    must also establish that the cell is in the header row.
+    """
+    native, read = native.strip(), read.strip()
+    prefix = read[:-len(native)] if native and read.endswith(native) else ""
+    return (len(native) >= 4 and native.isalpha() and read.isalpha()
+            and native.isupper() and read.isupper() and prefix.isalpha() and prefix.isupper()
+            and 1 <= len(prefix) <= 2)
+
+
+def header_completion_evidence(native, read, expected):
+    """Whether the PDF's own words demonstrate a narrow clipped-header completion."""
+    if expected is None or not clipped_header_completion(native, read):
+        return False
+    native_words = set(table_cell_words(native, canonical=False))
+    read_words = set(table_cell_words(read, canonical=False))
+    return (bool(read_words) and all(word in expected for word in read_words)
+            and any(word not in expected for word in native_words))
+
+
+def table_cell_compatible(native, read, header=False, expected=None):
+    """Whether a cell keeps its words, symbols, and supported notation."""
+    if header and header_completion_evidence(native, read, expected):
+        return True
+    if not table_notation_compatible(native, read):
+        return False
+    native_text, read_text = table_cell_pair_text(native, read)
+    before, after = table_cell_words(native_text), table_cell_words(read_text)
+    if before != after and "".join(before) != "".join(after):
+        return False
+    # Pair only the same prose word occurrences; a prime elsewhere in the cell remains
+    # visible (notably when a cell contains both Young’s and a mathematical x′).
+    native_apostrophes, read_apostrophes = prose_apostrophe_spans(native_text, read_text)
+    native_symbols = table_cell_symbols(native_text, native_apostrophes)
+    read_symbols = table_cell_symbols(read_text, read_apostrophes)
+    if native_symbols == read_symbols:
+        return True
+    if table_cell_has_formula(native) or table_cell_has_formula(read):
+        return False
+    # Outside marked formulas, only a hyphen at a PDF line break can be prose repair.
+    if hyphenation_evidence(native) or hyphenation_evidence(read):
+        return (set(native_symbols - read_symbols) <= {"−"}
+                and set(read_symbols - native_symbols) <= {"−"})
+    return False
+
+
+def table_structure_refusal(native, table, expected=None):
+    """Why the rows or columns of a reading cannot be aligned with the PDF's; empty if they can.
+
+    A cell key holds its ordered words, formula status, canonical symbols, and command names.
+    If the same keys occupy different coordinates, their row/column permutation is proven. Every
+    changed key is checked for compatible words, symbols, and supported notation; a compatible
+    cell at another changed coordinate makes the alignment ambiguous, so the PDF wins instead of
+    guessing a row or column. An incompatible coordinate without such an alternative is reported
+    as incompatible content or notation, not as a spatial ambiguity. Legitimate notation changes
+    can therefore pass without allowing added prose or a different operator. A clipped header
+    additionally needs the PDF counter's evidence for its completed word.
+    """
+    before, after = table_rows(native), table_rows(table)
+    if not before or len(before) != len(after) or any(len(a) != len(b) for a, b in zip(before, after)):
+        return ""
+    raw_native = {(r, c): cell for r, row in enumerate(before) for c, cell in enumerate(row)}
+    raw_read = {(r, c): cell for r, row in enumerate(after) for c, cell in enumerate(row)}
+    native_cells, read_cells = {}, {}
+    for position, native_cell in raw_native.items():
+        native_cells[position], read_cells[position] = table_cell_pair_text(
+            native_cell, raw_read[position])
+
+    def alignment_key(cell):
+        # Formula notation may change in place, but a formula moving to a plain cell (or the
+        # reverse) is structural evidence, not a spelling variant.
+        return tuple(table_cell_words(cell)), bool(TABLE_FORMULA_RE.search(cell))
+
+    def semantic_key(cell):
+        return tuple(table_cell_words(cell)), tuple(sorted(table_cell_symbols(cell).items()))
+
+    def key(cell):
+        commands = tuple(sorted(match.group(1).lower() for match in TABLE_LATEX_COMMAND_RE.finditer(cell)))
+        return alignment_key(cell), semantic_key(cell)[1], commands
+
+    native_alignment = {position: alignment_key(cell) for position, cell in native_cells.items()}
+    read_alignment = {position: alignment_key(cell) for position, cell in read_cells.items()}
+    if (collections.Counter(native_alignment.values()) == collections.Counter(read_alignment.values())
+            and any(native_alignment[position] != read_alignment[position] for position in native_cells)):
+        return "with rows or columns permuted"
+    native_keys = {position: key(cell) for position, cell in native_cells.items()}
+    read_keys = {position: key(cell) for position, cell in read_cells.items()}
+    changed = {position for position in native_cells if native_keys[position] != read_keys[position]}
+    native_semantic = {position: semantic_key(cell) for position, cell in native_cells.items()}
+    read_semantic = {position: semantic_key(cell) for position, cell in read_cells.items()}
+
+    def indistinguishable(source, target):
+        # Repeated identical cells can be exchanged without changing either reading. Their
+        # coexistence is not evidence of an alternative spatial alignment.
+        return (native_alignment[source] == native_alignment[target]
+                and read_alignment[source] == read_alignment[target]
+                and native_semantic[source] == native_semantic[target]
+                and read_semantic[source] == read_semantic[target])
+
+    def alternative(source, targets):
+        return any(target != source and not indistinguishable(source, target)
+                   and table_cell_compatible(native_cells[source], read_cells[target],
+                                             header=target[0] == 0, expected=expected)
+                   for target in targets)
+
+    compatible = {source: table_cell_compatible(native_cells[source], read_cells[source],
+                                                header=source[0] == 0, expected=expected)
+                  for source in changed}
+    # An incompatible coordinate is called ambiguous only when another changed coordinate
+    # offers a real alternative for that same native cell. Otherwise the content itself is
+    # incompatible; it must not be misreported as a possible row/column movement.
+    for source in sorted(changed):
+        if not compatible[source]:
+            if alternative(source, changed):
+                return "with an ambiguous row/column alignment"
+            return "with incompatible cell content or notation"
+    semantic_changed = {position for position in changed
+                        if native_semantic[position] != read_semantic[position]}
+    for source in sorted(semantic_changed):
+        if alternative(source, semantic_changed):
+            return "with an ambiguous row/column alignment"
+    return ""
 
 
 def table_shape(markdown):
@@ -3990,7 +4699,7 @@ def table_refusal(native, table, expected=None):
     """Why a model's reading of a table does not replace the PDF's; empty if it does.
 
     The word count is not enough: a model can slide a cell from one row to another
-    without losing a single word (seen with Mistral on 04/12/2026). The shape must stay the same.
+    without losing a single word. The shape and the row/column alignment must stay the same.
     """
     if not table:
         return "unusable"
@@ -4004,8 +4713,9 @@ def table_refusal(native, table, expected=None):
         return f"of a different shape ({found_rows} rows × {found_columns} columns instead of {rows} × {columns})"
     if not TABLE_RULE_RE.fullmatch(table.splitlines()[1].strip()):
         return "without its rule under the head"
-    expected = collections.Counter(all_words(native)) if expected is None else expected
-    read = collections.Counter(all_words(table))
+    pdf_expected = expected
+    expected = collections.Counter(table_words(native)) if expected is None else expected
+    read = collections.Counter(table_words(table))
     missing = sorted((expected - read).elements())
     kind, reason = unfaithful(missing, sum(expected.values()))
     if kind:
@@ -4014,7 +4724,7 @@ def table_refusal(native, table, expected=None):
     added = sorted(word for word in (read - expected).elements() if word.isdigit())
     if added:
         return "unfaithful, it adds " + ("the numbers " if len(added) > 1 else "the number ") + " ".join(added[:6])
-    return ""
+    return table_structure_refusal(native, table, pdf_expected)
 
 
 def halfwidth(text):
@@ -4024,38 +4734,133 @@ def halfwidth(text):
     return re.sub(r"[ \t]*（[ \t]*", " (", text)
 
 
+def table_row_keys(markdown):
+    """The normalized first-cell key of each row, excluding the Markdown rule."""
+    return [norm(row[0]) if row else "" for row in table_rows(markdown)]
+
+
+def table_row_permutation(native, table):
+    """Whether the order of unique row keys proves a permutation."""
+    before, after = table_row_keys(native), table_row_keys(table)
+    native_positions, read_positions = collections.defaultdict(list), collections.defaultdict(list)
+    for keys, positions in ((before, native_positions), (after, read_positions)):
+        for index, key in enumerate(keys):
+            if key:
+                positions[key].append(index)
+    common = {key for key, positions in native_positions.items()
+              if len(positions) == 1 and len(read_positions.get(key, [])) == 1}
+    # Too few common keys is not evidence of a permutation: merged rows can remove keys.
+    # The per-row checks below still refuse duplicate, empty, or unfaithful candidate rows.
+    return [key for key in before if key in common] != [key for key in after if key in common]
+
+
 def rows_with_formulas(native, table):
     """The PDF's table, where each row a model reread with its formulas takes that reading.
 
     A model that reads a table whole often reshapes it: it runs a row whose first cell is
     empty ("EQ.0: Free") into the row above (27 tables of 105 in an LS-DYNA manual, 2026-12-08),
     or loses a sentence in one cell. Its rows with formulas can still be right. A row is taken
-    when its first cell names it once in each table, it has as many cells, and it holds LaTeX;
+    when its normalized first cell names it once in each table, or its normalized second cell
+    does when the first is empty in both readings. It must have as many cells and hold LaTeX;
     outside its LaTeX, it holds no word the PDF row does not, and each word of the PDF row it
-    does not hold there is spelt by its LaTeX ("Ea", "$E_a$"). Returns the table, the number
-    of rows taken, and the PDF words their LaTeX spells, which the word check cannot see.
+    does not hold there is spelt by its LaTeX ("Ea", "$E_a$"). A cache row that combines a
+    uniquely keyed native row and the following blank-first-cell continuation replaces both
+    only when their combined cells pass the same checks; the ordinary one-row checks still
+    apply otherwise. Returns the table, the number of rows taken, and the PDF words their
+    LaTeX spells, which the word check cannot see. Only a permuted or ambiguous spatial
+    alignment invalidates all rows: incompatible content is refused cell by cell without
+    vetoing unrelated safe rows.
     """
+    if table and table_shape(native) == table_shape(table):
+        structural = table_structure_refusal(native, table)
+        if structural in ("with an ambiguous row/column alignment", "with rows or columns permuted"):
+            return native, 0, collections.Counter()
+    if table_row_permutation(native, table):
+        return native, 0, collections.Counter()
+
+    def cells(line):
+        return table_cells(line) if line.strip().startswith("|") else []
+
     def key(line):
-        return norm(table_cells(line)[0]) if line.strip().startswith("|") else ""
+        row = cells(line)
+        if not row:
+            return None
+        # The key column is part of the identity: a blank first cell on only one side must
+        # not make its second cell match the other side's first cell.
+        column = 0 if row[0].strip() else 1
+        if column == len(row):
+            return None
+        name = norm(row[column])
+        return (column, name) if name else None
+
+    def cell_spelt(native_cell, read_cell):
+        if not table_cell_compatible(native_cell, read_cell):
+            return None
+        prose = collections.Counter(all_words(re.sub(r"\$[^$]*\$", " ", read_cell)))
+        math = "".join(all_words(" ".join(re.findall(r"\$[^$]*\$", read_cell))))
+        native_words = collections.Counter(all_words(native_cell))
+        lacking = native_words - prose
+        if prose - native_words or not all(word in math for word in lacking):
+            return None
+        return lacking
+
+    def row_spelt(native_cells, read_cells):
+        spelt_row = collections.Counter()
+        for native_cell, read_cell in zip(native_cells, read_cells):
+            lacking = cell_spelt(native_cell, read_cell)
+            if lacking is None:
+                return None
+            spelt_row += lacking
+        return spelt_row
 
     read = collections.defaultdict(list)
     for line in table.splitlines():
         read[key(line)].append(line)
-    names = collections.Counter(key(line) for line in native.split("\n"))
+    lines = native.split("\n")
+    names = collections.Counter(key(line) for line in lines)
     out, taken, spelt = [], 0, collections.Counter()
-    for line in native.split("\n"):
-        name, other = key(line), read.get(key(line), [""])[-1]
-        if (name and names[name] == 1 and len(read[name]) == 1 and "$" in other
-                and len(table_cells(other)) == len(table_cells(line))):
-            prose = collections.Counter(all_words(re.sub(r"\$[^$]*\$", " ", other)))
-            math = "".join(all_words(" ".join(re.findall(r"\$[^$]*\$", other))))
-            lacking = collections.Counter(all_words(line)) - prose
-            if not prose - collections.Counter(all_words(line)) and all(word in math for word in lacking):
-                out.append(other.strip())
-                taken += 1
-                spelt += lacking
-                continue
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        name = key(line)
+        candidates = read.get(name, [])
+        other = candidates[-1] if candidates else ""
+        eligible = bool(name and names[name] == 1 and len(candidates) == 1 and "$" in other)
+        if eligible:
+            native_cells, read_cells = cells(line), cells(other)
+            if len(native_cells) == len(read_cells):
+                continuation = name[0] == 0 and index + 1 < len(lines)
+                if continuation:
+                    next_line = lines[index + 1]
+                    next_cells = cells(next_line)
+                    continuation = (next_line.strip().startswith("|")
+                                    and not TABLE_RULE_RE.fullmatch(next_line.strip())
+                                    and bool(next_cells) and not next_cells[0].strip()
+                                    and len(next_cells) == len(native_cells))
+                if continuation:
+                    # A continuation has no key of its own in the first cell. Combine every
+                    # other cell with the corresponding cell above before applying the usual
+                    # checks, so accepting the cache row cannot duplicate the flattened formula.
+                    combined = [native_cells[0]] + [native_cells[column] + " " + next_cells[column]
+                                                   for column in range(1, len(native_cells))]
+                    spelt_row = row_spelt(combined, read_cells)
+                    if spelt_row is not None:
+                        out.append(other.strip())
+                        taken += 1
+                        spelt += spelt_row
+                        index += 2
+                        continue
+                    # Extra continuation words make the ordinary cell comparison fail too;
+                    # a compatible single row remains eligible when the cache did not merge it.
+                spelt_row = row_spelt(native_cells, read_cells)
+                if spelt_row is not None:
+                    out.append(other.strip())
+                    taken += 1
+                    spelt += spelt_row
+                    index += 1
+                    continue
         out.append(line)
+        index += 1
     return "\n".join(out), taken, spelt
 
 
@@ -4156,7 +4961,8 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
                 # A sentence the model wrote as a run of letters comes back in the words of the page,
                 # and one it wrote inside a formula goes back to the text.
                 text, nested = prose_out_of_displays(restore_prose(
-                    clean_model_output(text), [repair_math(w[4]) for w in pdf_page.get_text("words")]))
+                    clean_model_output(text),
+                    [repair_page_text(pdf_page, word[4]) for word in pdf_page.get_text("words")]))
                 # The zone path refuses a formula that holds a "$" (block_formula): here the whole
                 # page would be lost for it, so the reading stays and the report points to it.
                 strays = [f"{nested} formula(s) of the reading by {model} hold a stray \"$\": "
@@ -4169,6 +4975,7 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
             # per remaining page. An HTTP error (missing model…) only applies to this page.
             unreachable = isinstance(error, OSError) and not isinstance(error, urllib.error.HTTPError)
             continue
+        report_ambiguity(page, pdf_page)
         # No call at all when the page's only table was not found in its text.
         if calls and getattr(ocr, "hits", 0) - hits == calls:
             # A reused reading says nothing about a model's time: it stays out of the estimate.
@@ -4532,7 +5339,8 @@ def write_review(doc, pdf, pages, sections, report, files, folder):
         for number in dict.fromkeys(number for number, _ in section.items):
             by_page[number].append(section.filename)
     flagged = [page for page in pages if page.reader != "pdf" or page.missing
-               or any(note != "blank page" for note in page.notes)]
+               or any(note != "blank page" for note in page.notes)
+               or any(record.get("ambiguous") for record in page.margin_lines)]
     (folder / "pages").mkdir(parents=True, exist_ok=True)
     data = {
         "pdf2md": __version__, "pdf": str(pdf), "output": str(report.out),
@@ -4541,9 +5349,9 @@ def write_review(doc, pdf, pages, sections, report, files, folder):
         "bookmarks": report.bookmarks, "pdf_bookmarks": report.toc,
         "misplaced_bookmarks": [{"title": title, "page": number} for title, number in report.misplaced],
         "unread_pages": report.unread, "failed_readings": report.failed, "flagged_pages": [page.number for page in flagged],
-        "to_read_whole": report.reread,
+        "to_read_whole": report.reread, "margin_lines": report.margin_lines,
         "details": [{"page": page.number, "reader": page.reader, "reason": page.reason, "notes": page.notes,
-                     "missing_words": page.missing, "added_words": page.added,
+                     "missing_words": page.missing, "added_words": page.added, "margin_lines": page.margin_lines,
                      "files": by_page[page.number]} for page in pages],
     }
     write_whole(folder / "report.json", json.dumps(data, ensure_ascii=False, indent=1) + "\n")
@@ -4551,6 +5359,10 @@ def write_review(doc, pdf, pages, sections, report, files, folder):
     body = [f"<h1>Review of {escape(pdf.name)}</h1>",
             '<div class="summary">' + "<br>".join(escape(line) for line in report.lines()[:4])
             + f"<br>{len(flagged)} page(s) to review out of {report.pages}.</div>"]
+    audit = margin_summary(report.margin_lines)
+    if audit:
+        body.append('<section><h2>Margin line audit</h2><ul>'
+                    + "".join(f"<li>{escape(line)}</li>" for line in audit) + "</ul></section>")
     for page in flagged:
         name = f"pages/p{page.number:04d}.jpg"
         write_whole(folder / name, doc[page.number - 1].get_pixmap(dpi=REVIEW_DPI).tobytes("jpeg", jpg_quality=75))
@@ -4559,6 +5371,10 @@ def write_review(doc, pdf, pages, sections, report, files, folder):
                     f' — {escape(", ".join(by_page[page.number]))}</h2>')
         if page.notes:
             body.append('<ul class="notes">' + "".join(f"<li>{escape(note)}</li>" for note in page.notes) + "</ul>")
+        if page.margin_lines:
+            body.append('<ul class="notes">' + "".join(
+                f'<li>margin {escape(record["action"])}: {escape(record["text"])} '
+                f'({escape(record["reason"])})</li>' for record in page.margin_lines) + "</ul>")
         if page.missing:
             body.append(f'<p class="missing">PDF words missing: {escape(" ".join(page.missing))}</p>')
         if page.added:
@@ -4681,6 +5497,7 @@ def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, l
         for number in blanks:  # nothing to read: neither a model, nor "unread"
             by_number[number] = Page(number, "", notes=["blank page"])
         ordered = [by_number[n] for n in numbers]
+        report.margin_lines = [record for page in ordered for record in page.margin_lines]
         for page in ordered:
             if page.reader == "pdf" and page.expected is not None:
                 page.ocr_layer = ocr_layer(doc[page.number - 1])

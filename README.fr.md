@@ -144,9 +144,12 @@ guide/
   directe prend pour un barré (« linear ~~e~~ lastic »), est rétabli : « linear_elastic ».
 - Un titre composé en tête de son paragraphe (« 4.1.7 OBSOLETE ALLOYS – Table 4.1.7
   includes… ») reçoit son signet juste avant ce paragraphe, qui reste entier.
-- Les en-têtes et pieds de page courants sont retirés : une ligne qui revient de page en
-  page, un numéro de page, le nom de la section en cours. Tout ce que la mise en page prend
-  d'autre pour un en-tête ou un pied de page, comme une légende en bas de page, est gardé.
+- Les en-têtes et pieds de page courants conservent les règles éprouvées : récurrence exacte sur
+  au moins trois pages, nombre suivant la page du PDF avec le même décalage sur au moins trois
+  pages, numéros de page et nom de la section en cours. Les folios explicites non linéaires en
+  marge sont aussi reconnus. Les lignes numérotées retirées par la règle de décalage sont signalées
+  pour relecture, sans liste de mots interdits. Chaque occurrence est consignée dans `report.json`
+  avec `--review` ; les résumés Markdown sont groupés par raison, sans note par page.
 - Les listings de code (le texte en police à chasse fixe) restent dans des blocs de code,
   ligne à ligne, même là où la mise en page a pris certaines de leurs lignes pour des
   éléments de liste.
@@ -177,9 +180,29 @@ guide/
 - **Les tableaux à formules** sont relus par le modèle des formules : une lettre grecque
   voisine d'un opérateur ou composée en italique compte, pas celle qui nomme une grandeur
   (ω pour une masse volumique dans un tableau de valeurs). Sa lecture ne remplace
-  le tableau du PDF que si elle en garde la forme, tous les nombres, et au moins 90 % des
-  mots. À défaut, ses lignes à formules remplacent celles du PDF une à une, chacune seulement
-  si elle a autant de cellules et garde les mots de sa ligne.
+  le tableau du PDF que si elle en garde la forme, tous les nombres, au moins 90 % des mots
+  et un alignement démontrable des lignes et colonnes. Une permutation prouvée, une alternative
+  spatiale ambiguë et un contenu de cellule ou une notation incompatibles empêchent la lecture
+  entière de remplacer le PDF, avec des notes distinctes. Seuls les deux refus spatiaux invalident
+  toutes les lignes de repli ; les cellules incompatibles sont refusées individuellement. À défaut,
+  ses lignes à formules remplacent celles du PDF une à une, chacune repérée par une clé normalisée
+  unique de première cellule, ou de seconde cellule si la première est vide dans les deux lectures.
+  Elle doit avoir autant de cellules et garder les mots de sa ligne. Une ligne cache qui fusionne
+  une ligne native et sa continuation à première cellule vide remplace les deux seulement si leurs
+  cellules combinées passent les mêmes contrôles ; sinon les contrôles ordinaires ligne par ligne
+  s'appliquent, sans dupliquer la continuation aplatie. La prose ajoutée, les commandes inconnues
+  et les changements d'opérateurs reconnus sont refusés. Les apostrophes de prose appariées, les
+  signes de relation pleine chasse, les césures de fin de ligne démontrées et les écritures reconnues
+  `\circ`, `\dots`, `\ln` et `\sin` sont comparées par leur
+  sens, sans masquer une prime ailleurs dans la cellule. Un tiret demi-cadratin en exposant natif
+  compte comme une barre et n'est canonisé que si l'autre lecture porte le `\bar`/`\overline`
+  correspondant ; les exposants `-` et `−` ne sont pas réparés. Un en-tête majuscule tronqué n'est complété
+  que dans la ligne d'en-tête, avec un suffixe exact, un préfixe de une ou deux majuscules et des
+  mots du PDF qui contiennent le mot complété mais pas le fragment tronqué ; sans ce témoin du
+  compteur PDF, la complétion reste refusée. Ce contrôle ne prouve pas toute la sémantique LaTeX
+  et ne corrige pas globalement l'orthographe : les compteurs de symboles n'établissent pas l'ordre
+  des opérateurs, et les structures de fractions ou de mise en page hors des contrôles reconnus
+  restent une limite de relecture, pas une garantie de fidélité.
 - **Les tableaux que la mise en page a réunis** sont séparés d'après les filets de la page,
   sans modèle.
 - **Les pages scannées** sont lues entières par le modèle des scans. Une réponse coupée avant
@@ -252,8 +275,10 @@ là où les lectures l'en séparent : dans le LaTeX d'une formule, ou composé e
 mathématique ou dans un style propre, mais pas dans un tableau. Une puissance reste un seul
 nombre (« 10⁴ » compte pour 104).
 `--review DIR` y ajoute `review.html`, qui montre chaque page signalée
-à côté de sa conversion, et `report.json`, destiné à un programme. Gardez ce dossier hors
-d'un coffre synchronisé.
+à côté de sa conversion, et `report.json`, destiné à un programme. La liste `margin_lines` de ce
+dernier consigne chaque occurrence de marge retirée ou ambiguë ; les lignes ambiguës conservées dans
+le texte signalent aussi leur page pour relecture. Le compte rendu Markdown groupe seulement ces
+décisions par raison. Gardez ce dossier hors d'un coffre synchronisé.
 
 <p align="center">
   <img src="docs/images/review.png" width="760"
@@ -265,6 +290,12 @@ manquante : relisez en regard du PDF les pages lues par un modèle.
 
 ## Limites
 
+- Un caractère dont le plan mathématique a été tronqué n'est réparé que si son span ou le contexte de la page courante fournit une preuve positive de police mathématique. Les caractères ambigus entre hangul et mathématiques sont conservés tels qu'imprimés et signalés dans le rapport ; une police inconnue ou personnalisée, ou un conflit dans la même page, peut donc laisser le caractère non réparé.
+- Une légende et une ligne courante peuvent avoir le même texte, la même position et la même police.
+  Une ligne numérotée qui correspond à la règle de décalage peut être retirée, mais chaque retrait
+  est consigné dans `margin_lines` et signalé pour relecture. Les autres numérotations ambiguës sont
+  conservées et signalées ; une ligne exactement récurrente est toujours retirée après trois
+  occurrences, avec chaque retrait consigné plutôt que silencieux.
 - Une formule composée dans un paragraphe n'est reconstruite que si ce paragraphe contient une
   police mathématique : une variable composée seule dans l'italique du texte reste telle que le
   PDF la donne, de même qu'une formule que la mise en page prend pour une image, une formule que

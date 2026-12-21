@@ -139,9 +139,12 @@ guide/
   for a strikethrough ("linear ~~e~~ lastic"), is put back: "linear_elastic".
 - A heading set at the start of its paragraph ("4.1.7 OBSOLETE ALLOYS – Table 4.1.7
   includes…") takes its bookmark just before that paragraph, which stays whole.
-- Running headers and footers are dropped: a line that recurs from page to page, a page
-  number, the name of the current section. Whatever else the layout takes for a header or a
-  footer, such as a caption at the foot of a page, is kept.
+- Running headers and footers keep the proven rules: exact recurrence on at least three pages,
+  a number following the PDF page with the same offset on at least three pages, page numbers,
+  and the current section's name. Explicit non-linear folios in margins are also recognized.
+  Numbered lines removed by the page-offset rule are flagged for review, without a keyword
+  blacklist. Every occurrence is recorded in `report.json` with `--review`; Markdown summaries
+  are grouped by reason, not written as one note per page.
 - Code listings (text in a monospaced font) stay in code blocks, line by line, even where
   the layout took some of their lines for list items.
 - In a table, the words the direct reading runs together ("seeRemark"), cuts at a column
@@ -170,9 +173,26 @@ guide/
 - **Tables** that carry formulas are reread by the formula model: a Greek letter next to an
   operator or set in italics counts, not one that names a quantity (ω for a density in a table
   of values). The reading replaces the
-  PDF's table only if it has the same shape, every number of the PDF, and loses at most
-  10 % of its words. Failing that, its rows with formulas replace the PDF's one by one, each
-  only if it has as many cells and keeps the words of its row.
+  PDF's table only if it has the same shape, every number of the PDF, loses at most 10 % of
+  its words, and has a demonstrable row/column alignment. A proven permutation, an ambiguous
+  spatial alternative, and incompatible cell content or notation keep the whole reading from
+  replacing the PDF, with distinct notes. Only the two spatial refusals veto every fallback row;
+  incompatible cells are refused individually. Failing that, its rows with formulas replace the
+  PDF's one by one, each matched by a unique normalized first-cell key, or a unique second-cell
+  key when the first cell is empty in both readings. It must have as many cells and keep the
+  words of its row. A cache row that merges a native row and the following blank-first-cell
+  continuation replaces both only when their combined cells pass the same checks; otherwise the
+  ordinary one-row checks apply, without duplicating a flattened continuation. Added prose,
+  unknown commands, and changes to recognized mathematical operators are refused. Paired prose
+  apostrophes, full-width relation signs, evidenced line-break hyphenation, and the recognized
+  `\circ`, `\dots`, `\ln` and `\sin` writings are compared by meaning, without hiding a prime elsewhere
+  in the cell. A native superscript en dash is counted as a bar and is canonicalized only when
+  the other reading has a matching `\bar`/`\overline`; `-` and `−` superscripts are not repaired. A clipped uppercase header is completed only in the header row, with an exact
+  suffix, a one-or-two-letter capital prefix, and PDF words that contain the completed word but
+  not the clipped fragment; without that counter evidence, the completion remains refused.
+  This is not a complete LaTeX semantic proof or a general spelling correction: symbol counters
+  do not establish operator order, and fraction or layout structures outside the recognized
+  checks remain a review limit, not a guarantee of fidelity.
 - **Tables merged by the layout** are split along the ruling lines of the page, without a
   model.
 - **Scanned pages** are read whole by the scan model. An answer cut before its end keeps
@@ -241,7 +261,9 @@ reading was already rejected is not. An index the PDF sets against its letter ("
 the index AB) counts as a word of its own where the readings write it apart: in a formula's
 LaTeX, or set in a math font or in a style of its own, but not in a table. A power stays one
 number ("10⁴" counts as 104). `--review DIR` adds `review.html`, each flagged page next to its
-conversion, and `report.json` for a program. Keep that folder outside a synced vault.
+conversion, and `report.json` for a program. The latter's `margin_lines` list records every dropped
+or ambiguous margin occurrence; ambiguous lines kept in the text also flag their page for review.
+The Markdown report only groups these decisions by reason. Keep that folder outside a synced vault.
 
 <p align="center">
   <img src="docs/images/review.png" width="760"
@@ -253,6 +275,11 @@ the pages read by a model against the PDF.
 
 ## Limitations
 
+- A character whose mathematical plane was cut is repaired only when its span or current-page context gives positive math-font evidence. Ambiguous Hangul/math characters are kept as printed and named in the report; unknown or custom fonts and conflicts on the same page may therefore remain unrepaired.
+- A caption and a running line can have identical text, position and font. A numbered line that
+  matches the page-offset rule may be dropped, but every removal is recorded in `margin_lines`
+  and flagged for review. Other ambiguous numbering is kept and flagged; an exactly recurrent
+  line is still dropped after three occurrences, with each removal recorded rather than silent.
 - A formula inside a paragraph is rebuilt only when the paragraph holds a math font: a variable
   set alone in the italic of the text stays as the PDF text gives it, and so does a formula the
   layout takes for a picture, one the reading cannot write whole (a symbol the PDF gives no
