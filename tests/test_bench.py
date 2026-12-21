@@ -5,6 +5,7 @@ import json
 import pathlib
 import sys
 
+import pymupdf
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "bench"))
@@ -80,6 +81,17 @@ def test_a_reference_is_found_by_name_in_references_then_in_local(tmp_path, monk
     assert bench.load(str(local / "manual.json"))[1] == local / "manual.json"
     assert bench.reference_path("new", existing=False) == local / "new.json"
     assert bench.reference_path("new", existing=False, public=True) == references / "new.json"
+
+
+def test_a_public_reference_finds_its_pdf_in_local(tmp_path, monkeypatch):
+    # Review of 0.9.41: seed --public records "book.pdf" for a PDF outside bench/, kept in local/.
+    monkeypatch.setattr(bench, "BENCH", tmp_path)
+    monkeypatch.setattr(bench, "LOCAL", tmp_path / "local")
+    (tmp_path / "local").mkdir()
+    doc = pymupdf.open()
+    doc.new_page()
+    doc.save(tmp_path / "local" / "book.pdf")
+    assert bench.open_pdf(argparse.Namespace(pdf=None), {"pdf": "book.pdf"}).page_count == 1
 
 
 def test_a_reference_refuses_a_pdf_that_is_not_its_own(tmp_path):

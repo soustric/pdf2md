@@ -185,7 +185,8 @@ guide/
 - **Les pages scannées** sont lues entières par le modèle des scans. Une réponse coupée avant
   sa fin garde ce qui a été lu, mais la page compte comme une lecture en échec (code `3`) :
   rien sur un scan ne mesure ce qui manque. La réponse coupée est gardée en cache ; seul un
-  autre modèle la relit.
+  autre modèle la relit. Une réponse coupée qui ne contient rien laisse la page non lue
+  (code `2`).
 - Une page qui a du texte et qu'un modèle lit en entier (en repli, ou avec `--ocr-pages`)
   garde le texte du PDF si la lecture perd plus de 10 % des mots que porte le PDF, ou un seul
   nombre. La mesure se fait sur les mots du PDF, et non sur sa lecture directe, qui écrit les

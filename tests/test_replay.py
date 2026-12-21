@@ -61,6 +61,8 @@ def test_a_comparison_names_the_pages_whose_reading_failed_and_another_pdf():
     lines = replay.compare(old, new)
     assert "  not the same PDF: its SHA-256 differs" in lines
     assert lines[-2:] == ["  p. 1; reading failed: yes -> no", "  p. 2; reading failed: no -> yes"]
+    # A snapshot of before 0.9.41 has no SHA-256: the comparison says so rather than nothing.
+    assert any("without SHA-256" in line for line in replay.compare(snap("0.1", {}, {}), new))
 
 
 def test_a_replay_of_a_pdf_without_formulas_needs_no_reading(tmp_path):

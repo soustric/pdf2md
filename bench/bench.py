@@ -212,10 +212,14 @@ def load(name):
 
 
 def open_pdf(args, data):
-    """The reference's PDF: a relative path is read from bench/, where a public reference keeps it out of git."""
+    """The reference's PDF: a relative path is read from bench/, then from bench/local/.
+
+    A public reference records a PDF found outside bench/ by its name only: it is looked for in
+    bench/local/, where git does not take it.
+    """
     path = pathlib.Path(args.pdf or data["pdf"])
     if not path.is_absolute() and not args.pdf:
-        path = BENCH / path
+        path = next((place / path for place in (BENCH, LOCAL) if (place / path).exists()), BENCH / path)
     if not path.exists():
         source = f", download it from {data['source']}" if data.get("source") else ""
         sys.exit(f"Error: no PDF at {path} (--pdf to give its path{source})")

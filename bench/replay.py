@@ -77,6 +77,15 @@ def kind(note):
     return re.sub(r"\d+", "N", note.split(":")[0])[:70]
 
 
+def file_digest(path):
+    """The SHA-256 of a file, read by blocks: a manual of several hundred megabytes stays on disk."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        for block in iter(lambda: file.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def snapshot(pdf, pages, ocr, models):
     """Converts the pages into a temporary folder; returns what the conversion gave."""
     started = time.monotonic()
@@ -88,7 +97,7 @@ def snapshot(pdf, pages, ocr, models):
     for page, note in report.notes:
         notes[str(page)].append(note)
     return {
-        "pdf": pathlib.Path(pdf).name, "sha256": hashlib.sha256(pathlib.Path(pdf).read_bytes()).hexdigest(),
+        "pdf": pathlib.Path(pdf).name, "sha256": file_digest(pdf),
         "pages": pages, "version": pdf2md.__version__,
         "seconds": round(time.monotonic() - started), "hits": ocr.hits, "missed": ocr.missed,
         "bookmarks": report.bookmarks, "misplaced": [[title, page] for title, page in report.misplaced],
@@ -117,6 +126,8 @@ def compare(old, new):
     # Two editions of a manual share a name: compared, every page would seem to change.
     if old.get("sha256") and new.get("sha256") and old["sha256"] != new["sha256"]:
         out.append("  not the same PDF: its SHA-256 differs")
+    elif not (old.get("sha256") and new.get("sha256")):
+        out.append("  a snapshot without SHA-256 (before pdf2md 0.9.41): the PDF is known by its name only")
     before, after = summary(old), summary(new)
     for name in sorted(before.keys() | after.keys(), key=lambda name: -max(before[name], after[name])):
         sign = " " if before[name] == after[name] else "*"

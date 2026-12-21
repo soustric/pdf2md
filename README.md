@@ -177,7 +177,8 @@ guide/
   model.
 - **Scanned pages** are read whole by the scan model. An answer cut before its end keeps
   what was read, but the page counts as a failed reading (exit `3`): nothing on a scan
-  measures what is missing. The cut answer is cached; only another model reads it again.
+  measures what is missing. The cut answer is cached; only another model reads it again. A
+  cut answer that holds nothing leaves the page unread (exit `2`).
 - A page that has text and is read whole (fallback, `--ocr-pages`) keeps the PDF text if
   the reading loses more than 10 % of the words the PDF carries, or a single number. The
   measure is the PDF's words, not its direct reading, which writes the indices of a formula

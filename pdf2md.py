@@ -44,7 +44,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.41"
+__version__ = "0.9.42"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -319,7 +319,7 @@ def parse_pages(spec, count):
         if not match:
             raise ValueError(f"invalid page range: \"{part.strip()}\", write \"7\" or \"7-12\"")
         first, last = int(match.group(1)), int(match.group(2) or match.group(1))
-        if first < 1:
+        if first < 1 or last < 1:
             raise ValueError(f"invalid page range: \"{part.strip()}\", pages are counted from 1")
         # A reversed range would select nothing without a word: --ocr-pages would then read none.
         if first > last:
@@ -2940,8 +2940,10 @@ class Cached:
         # Written in every reading kept: a password in the address must not end up there, nor a
         # token passed in its query. The key, a digest, keeps the whole address but the password.
         self.ocr, self.folder, self.origin = ocr, pathlib.Path(folder), without_credentials(origin)
-        parts = urllib.parse.urlsplit(self.origin)
-        self.shown = urllib.parse.urlunsplit(parts._replace(query="", fragment="")) if parts.netloc else self.origin
+        # An address may come without its scheme ("localhost:11434?key=…"): urlsplit then sees no
+        # host, and would leave the query and a "user:password@" in place.
+        shown = self.origin if "://" in self.origin else self.origin.rpartition("@")[2]
+        self.shown = re.split(r"[?#]", shown, maxsplit=1)[0]
         self.hits = 0
         self.log, self.unwritable = log, False
 
@@ -3772,13 +3774,16 @@ def prose_words(text, vocabulary):
     """
     text = re.sub(r"(?<![A-Za-z])[A-Za-z](?:[ \t]+[A-Za-z](?![A-Za-z]))+",
                   lambda match: re.sub(r"\s+", "", match.group()), without_commands(text))
-    tokens = [token.lower() for token in re.findall(r"[A-Za-z]+", text)]
+    runs = list(re.finditer(r"[A-Za-z]+", text))
     found = collections.Counter()
-    for i, token in enumerate(tokens):
-        found.update(split_run(token, vocabulary) or [token])
-        joined = token
-        for following in tokens[i + 1:i + 4]:
-            joined += following
+    for i, run in enumerate(runs):
+        found.update(split_run(run.group().lower(), vocabulary) or [run.group().lower()])
+        joined, end = run.group().lower(), run.end()
+        for following in runs[i + 1:i + 4]:
+            # Only across the writing of an index: "s _ {i j}" is "sij", "s + i + j" is not.
+            if not re.fullmatch(r"[\s_^{}]*", text[end:following.start()]):
+                break
+            joined, end = joined + following.group().lower(), following.end()
             if joined in vocabulary:
                 found[joined] += 1
     return found
@@ -4000,9 +4005,16 @@ def table_refusal(native, table, expected=None):
     if not TABLE_RULE_RE.fullmatch(table.splitlines()[1].strip()):
         return "without its rule under the head"
     expected = collections.Counter(all_words(native)) if expected is None else expected
-    missing = sorted((expected - collections.Counter(all_words(table))).elements())
+    read = collections.Counter(all_words(table))
+    missing = sorted((expected - read).elements())
     kind, reason = unfaithful(missing, sum(expected.values()))
-    return f"{kind}, {reason}" if kind else ""
+    if kind:
+        return f"{kind}, {reason}"
+    # No more than lost: a value the table does not print, put in a cell, changes it as surely.
+    added = sorted(word for word in (read - expected).elements() if word.isdigit())
+    if added:
+        return "unfaithful, it adds " + ("the numbers " if len(added) > 1 else "the number ") + " ".join(added[:6])
+    return ""
 
 
 def halfwidth(text):
@@ -4292,12 +4304,13 @@ def find_title(lines, title, start):
     # A heading spelt a little differently from its bookmark, or without its number ("Vibration
     # Concepts and Methods" for "Chapter 1. Vibration Concepts and Methods", Adams). Never one with
     # a number the numbered bookmark lacks: "Chapter 2" is not "Chapter 1" misspelt but another
-    # heading. The line is replaced only if the bookmark holds each of its words: the check of the
-    # PDF's words is already done, a word lost here goes unseen. Otherwise the bookmark goes above
-    # the line, which stays (an empty range).
-    numbers = collections.Counter(re.findall(r"\d+", title))
+    # heading, nor is "Chapter 2.1" a "Chapter 1.2": a line's numbers, if it has any, are the
+    # bookmark's, in the same order. The line is replaced only if the bookmark holds each of its
+    # words: the check of the PDF's words is already done, a word lost here goes unseen. Otherwise
+    # the bookmark goes above the line, which stays (an empty range).
+    numbers = re.findall(r"\d+", title)
     near = [(similarity(key, text), i) for i, text in texts if 0.7 < len(text) / len(key) < 1.4
-            and not (numbers and collections.Counter(re.findall(r"\d+", lines[i])) - numbers)]
+            and not (numbers and re.findall(r"\d+", lines[i]) not in ([], numbers))]
     if near and max(near)[0] >= 0.85:
         i = max(near)[1]
         dropped = collections.Counter(all_words(lines[i])) - collections.Counter(all_words(title))
@@ -4489,6 +4502,19 @@ def write_whole(path, content):
             partial.write_bytes(content)
         else:
             partial.write_text(content, encoding="utf-8", newline="\n")
+        # The file replaced keeps its mode and its owner, as writing into it did: a note of a vault
+        # shared with other accounts must stay theirs to change.
+        try:
+            old = path.stat()
+        except FileNotFoundError:
+            pass
+        else:
+            os.chmod(partial, old.st_mode & 0o7777)
+            if hasattr(os, "chown") and (old.st_uid, old.st_gid) != (partial.stat().st_uid, partial.stat().st_gid):
+                try:
+                    os.chown(partial, old.st_uid, old.st_gid)
+                except PermissionError:
+                    pass  # only root may give a file away: the owner then stays the writer
         partial.replace(path)
     except BaseException:
         partial.unlink(missing_ok=True)
@@ -4561,9 +4587,9 @@ def convert(pdf, out=None, level=1, pages=None, ocr_pages=None, ocr=None, models
     if out.exists() and not out.is_dir():
         raise NotADirectoryError(f"{out} is a file: the output must be a folder")
     # Before any work: an output found unwritable at the end would cost every model's reading.
-    writable_folder(out, "the notes")
+    writable_folder(out / "images", "the notes and their images")
     if review:
-        writable_folder(pathlib.Path(review), "the review")
+        writable_folder(pathlib.Path(review) / "pages", "the review")
     if out.exists() and any(out.iterdir()) and not overwrite:
         raise FileExistsError(f"{out} exists and is not empty (--overwrite to write over it)")
 

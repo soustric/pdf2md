@@ -66,6 +66,8 @@ def test_lost_prose_counts_whole_words_or_runs_made_only_of_the_zone_words():
     latex = (r"s _ {i j} = s _ {\mathrm {e f f}} p _ {\mathrm {c o m p}}, \varepsilon _ {x y} ^ {p} "
              r"\mathrm {f o r}\ \mathrm {I F L G 2}")
     assert pdf2md.lost_prose(symbols, latex, 12) == []
+    # Only across the writing of an index: an operator keeps the words apart (review of 0.9.41).
+    assert pdf2md.lost_prose(at_size("sij"), "s + i + j", 12) == ["sij"]
 
 
 def test_the_versions_of_pymupdf_are_pinned_the_same_in_both_places():
@@ -109,7 +111,7 @@ def test_parse_pages():
     # The audit of 20/12/2026: "1--2" suggested writing "-2-1", "1-0" writing "0-1".
     for spec, said in (("1--2", 'invalid page range: "1--2", write "7" or "7-12"'),
                        ("0-1", 'invalid page range: "0-1", pages are counted from 1'),
-                       ("1-0", 'reversed page range: "1-0", write "0-1"'),
+                       ("1-0", 'invalid page range: "1-0", pages are counted from 1'),
                        ("-3", 'invalid page range: "-3", write "7" or "7-12"')):
         with pytest.raises(ValueError) as raised:
             pdf2md.parse_pages(spec, 10)
@@ -134,7 +136,9 @@ def test_mark_headings_finds_demotes_and_inserts():
 
 def test_a_bookmark_never_takes_the_place_of_a_heading_with_other_numbers():
     # The audit of 20/12/2026: "Chapter 2" was replaced by the bookmark "Chapter 1", unreported.
-    for bookmark, printed in (("Chapter 1", "Chapter 2"), ("Chapter 10", "## Chapter 11")):
+    # Nor one with the same numbers in another order (review of 0.9.41).
+    for bookmark, printed in (("Chapter 1", "Chapter 2"), ("Chapter 10", "## Chapter 11"),
+                              ("Chapter 1.2", "Chapter 2.1")):
         lines, missing = pdf2md.mark_headings(f"intro\n{printed}\ntexte", [(0, bookmark)])
         assert printed in lines or pdf2md.demote(printed) in lines
         assert missing == [0]
@@ -763,7 +767,11 @@ def test_an_output_under_a_file_is_refused_before_any_model_reads(tmp_path):
     pdf = tmp_path / "guide.pdf"
     make_pdf(pdf)
     (tmp_path / "fichier").write_text("x")
-    for out, review in ((tmp_path / "fichier" / "sortie", None), (tmp_path / "sortie", tmp_path / "fichier" / "r")):
+    (tmp_path / "pris").mkdir()
+    (tmp_path / "pris" / "images").write_text("x")
+    # Below the folder too: its images, the review's pages (review of 0.9.41).
+    for out, review in ((tmp_path / "fichier" / "sortie", None), (tmp_path / "sortie", tmp_path / "fichier" / "r"),
+                        (tmp_path / "pris", None)):
         with pytest.raises(NotADirectoryError, match="is a file"):
             pdf2md.convert(pdf, out, ocr=never_called, review=review, log=lambda message: None)
     assert not (tmp_path / "sortie").exists()
@@ -783,6 +791,20 @@ def test_a_file_written_whole_replaces_the_old_one_only_once_complete(tmp_path, 
     assert note.read_text() == "ancienne version" and [p.name for p in tmp_path.iterdir()] == ["note.md"]
     pdf2md.write_whole(note, "nouvelle version")
     assert note.read_text() == "nouvelle version" and [p.name for p in tmp_path.iterdir()] == ["note.md"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="modes and owners of POSIX")
+def test_a_file_written_whole_keeps_the_mode_and_owner_of_the_one_it_replaces(tmp_path):
+    # Review of 0.9.41: a note of a shared vault became root's, 0644, after --overwrite.
+    note = tmp_path / "note.md"
+    note.write_text("ancienne version")
+    os.chmod(note, 0o660)
+    if os.geteuid() == 0:
+        os.chown(note, 99, 100)
+    pdf2md.write_whole(note, "nouvelle version")
+    assert note.stat().st_mode & 0o7777 == 0o660
+    if os.geteuid() == 0:
+        assert (note.stat().st_uid, note.stat().st_gid) == (99, 100)
 
 
 def test_main_gives_clear_messages(tmp_path, capsys, monkeypatch):
@@ -1293,6 +1315,11 @@ def test_the_cache_keeps_no_token_of_the_address_and_only_for_its_owner(tmp_path
     assert other.path("glm-ocr", b"page") != cached.path("glm-ocr", b"page")
     assert pdf2md.cache_origin("HTTPS://Host.example/V1") == "https://host.example/V1"
     assert pdf2md.cache_origin("Scaleway") == "scaleway"
+    # An address without its scheme keeps no token nor password either (review of 0.9.41).
+    bare = pdf2md.Cached(lambda model, png: ("lu", False), tmp_path / "bare", "user:pw@localhost:11434?key=SECRET#f")
+    bare("glm-ocr", b"page")
+    [saved] = (tmp_path / "bare").glob("*/*.json")
+    assert json.loads(saved.read_text())["origin"] == "localhost:11434"
 
 
 def test_the_cache_keeps_no_password_of_the_address(tmp_path):
@@ -1560,6 +1587,12 @@ def test_a_table_reading_that_changes_shape_or_loses_words_is_refused():
         assert NATIVE_TABLE in page.text and page.reader == "pdf"
         assert len(page.notes) == 1 and why in page.notes[0], page.notes
     assert pdf2md.table_refusal(NATIVE_TABLE, READ_TABLE) == ""
+
+
+def test_a_table_reading_that_adds_a_number_is_refused():
+    # Review of 0.9.41: a value the PDF does not print changes the table as surely as a lost one.
+    added = READ_TABLE.replace("| > 0 | 0 |", "| > 0 | 0 999 |")
+    assert pdf2md.table_refusal(NATIVE_TABLE, added) == "unfaithful, it adds the number 999"
 
 
 def test_a_table_reading_with_a_row_a_cell_short_is_refused():
