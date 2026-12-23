@@ -32,3 +32,4 @@ does not measure the model.
 | 2026-12-05 | openstax-physics-1 | 0.9.8 | `qwen4:35b-a3b`, with reasoning | Ollama | zones | 21/29 | 0.975 | 270 |  |
 | 2026-12-05 | openstax-physics-1 | 0.9.9 | `qwen3.6:35b-a3b` | Ollama | zones | 18/29 | 0.970 | 88 |  |
 | 2026-12-05 | openstax-physics-1 | 0.9.9 | `qwen3.6:35b-a3b`, with reasoning | Ollama | zones | 14/29 | 0.916 | 427 |  |
+| 2026-12-22 | openstax-physics-1 | 0.9.47 | `lightonocr-3-0.8b`, image alone | scaleway | zones | 0/29 | 0.010 | cache |  |

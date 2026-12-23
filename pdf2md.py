@@ -13,6 +13,7 @@ was detected, and those that have no text.
     python pdf2md.py guide.pdf
     python pdf2md.py guide.pdf --level 2 --ollama http://localhost:11434
     python pdf2md.py guide.pdf --api openrouter --formula-model thinkingmachines/inkling-2-mini
+    python pdf2md.py guide.pdf --api mistral --jobs 4
 
 The result is written next to the PDF, in a folder named after it. Nothing is ever
 deleted there: the folder may sit in a synchronised vault.
@@ -23,6 +24,7 @@ import argparse
 import base64
 import bisect
 import collections
+import concurrent.futures
 import dataclasses
 import datetime
 import difflib
@@ -33,9 +35,11 @@ import itertools
 import json
 import os
 import pathlib
+import queue
 import re
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -44,7 +48,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.46"
+__version__ = "0.9.53"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -67,7 +71,16 @@ SERVICES = {
     "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
     "scaleway": ("https://api.scaleway.ai/v1", "SCW_SECRET_KEY"),
     "opencode": ("https://opencode.ai/zen/v1", "OPENCODE_API_KEY"),
+    # Mistral commits to no place for the first address; the second keeps the pages in the
+    # European Union, at 1.1 times the price (its documentation, read on 22/12/2026).
+    "mistral": ("https://api.mistral.ai/v1", "MISTRAL_API_KEY"),
+    "mistral-eu": ("https://api.eu.mistral.ai/v1", "MISTRAL_API_KEY"),
 }
+# The model of a service when none is named: only where one is made for reading documents.
+SERVICE_MODELS = {"mistral": "mistral-ocr-latest", "mistral-eu": "mistral-ocr-latest"}
+# Mistral's OCR models are not asked like the others: an address of their own ("/ocr"), the image
+# alone, and the page's Markdown for an answer.
+OCR_MODEL = "mistral-ocr"
 API_KEY_VARIABLE = "PDF2MD_API_KEY"  # key for an address given in full
 API_TRIES = 4  # a shared service refuses at times (429, 5xx), an Ollama runner restarts: the page is asked again
 MAX_WAIT = 60
@@ -80,19 +93,25 @@ SKIPPED_BOXES = {"page-header", "page-footer", "picture", "formula"}
 # the proven 0.9.42 behavior, including headers whose position alternates between pages.
 MARGIN_EDGE = 0.20  # share of the page height considered a header or footer zone
 
-# Prompt specific to a model, recognised by the start of its name.
-PROMPTS = {"glm-ocr": "Text Recognition:"}
+# Prompt specific to a model, recognised by the start of its name. An empty one sends the image
+# alone: lightonocr, as Scaleway serves it, refuses any text (HTTP 400, 22/12/2026). In small
+# letters, the name is the service's: the LightOnOCR of Ollama keeps the prompts it was measured with.
+PROMPTS = {"glm-ocr": "Text Recognition:", "lightonocr": ""}
 # Prompt for a lone formula, cut out of its page.
-FORMULA_PROMPTS = {"glm-ocr": "Formula Recognition:"}
+FORMULA_PROMPTS = {"glm-ocr": "Formula Recognition:", "lightonocr": ""}
 DEFAULT_FORMULA_PROMPT = "Convert this formula to LaTeX. Output only the LaTeX, between $$ delimiters."
 # Prompt for a lone table. glm-ocr answers in HTML, the others in Markdown.
-TABLE_PROMPTS = {"glm-ocr": "Table Recognition:"}
+TABLE_PROMPTS = {"glm-ocr": "Table Recognition:", "lightonocr": ""}
 DEFAULT_TABLE_PROMPT = (
     "Convert this table to a Markdown table. Keep every word and number exactly as printed, and keep "
     "every row and column. Write formulas and symbols as LaTeX between $ delimiters. "
     "Output only the Markdown table."
 )
 TABLE = "table"  # third argument of the reader for a lone table; True for a lone formula
+# What the direct reading writes of the style of a word: bold, italics, scripts, a link, a formula, code.
+STYLED_RE = re.compile(r"\*\*|(?<![^\W_])_[^_|\s][^_|]*_(?![^\W_])|<su[bp]>|\]\(|\$|`")
+TABLE_GAP = 8  # in points: rows this close are one table, no line of text fits between them (a double rule)
+MAX_SENTENCE_LINES = 3  # between two tables of a zone, what is no list is a sentence or two, no longer
 TABLE_RULE_RE = re.compile(r"\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?")  # the "|---|---|" line
 # Style and spacing commands do not change a cell's mathematical content. Other known commands
 # are normalized to symbols below and checked separately; unknown commands are refused.
@@ -152,6 +171,13 @@ REMARK_RE = re.compile(r"(?<=[A-Za-z0-9}])\s*\((?=\\mathrm\s*\{[A-Za-z] ?(?:[a-z
 LINE_TOLERANCE = 3.5  # in points: two words are on the same line if their middles are closer than this
 COLUMN_GAP = 12  # in points: horizontal blank that separates two columns of a list without rules
 MIN_GRID = 20  # in points: height below which rules are only an underline
+# What the rules of a page show that its conversion did not give as drawn. No word is missing
+# there, so the word check sees nothing: on a manual of keyword cards, one note in two.
+STRUCTURE = {
+    "picture": "Drawn tables left as pictures, their cells not converted",
+    "text": "Drawn tables written as plain text",
+    "cells": "Tables whose written cells are not the drawn ones",
+}
 REVIEW_DPI = 110  # image of a page in the review: readable, and light over six hundred pages
 DEFAULT_PROMPT = (
     "Convert this document page to Markdown. Keep every word and number exactly as printed, "
@@ -233,6 +259,7 @@ class Page:
     ocr_layer: bool = False  # its text is the invisible OCR layer of a scan, not the PDF's own
     # Every margin decision, including certain drops: margin boxes are outside the word check.
     margin_lines: list = dataclasses.field(default_factory=list)
+    structure: list = dataclasses.field(default_factory=list)  # a key of STRUCTURE per drawn table not given as drawn
 
 
 @dataclasses.dataclass
@@ -258,6 +285,7 @@ class Report:
     notes: list = dataclasses.field(default_factory=list)  # (page, message)
     reread: list = dataclasses.field(default_factory=list)  # pages a reading of the whole page may mend
     margin_lines: list = dataclasses.field(default_factory=list)  # every dropped or ambiguous margin line
+    structure: list = dataclasses.field(default_factory=list)  # (page, key of STRUCTURE), one per drawn table
 
     @property
     def code(self):
@@ -290,6 +318,10 @@ class Report:
         if self.unread:
             out.append(f"Unread pages: p. {spans(self.unread)}")
         out += margin_summary(self.margin_lines)
+        for kind, label in STRUCTURE.items():
+            pages = [page for page, found in self.structure if found == kind]
+            if pages:
+                out.append(f"{label}: {len(pages)} on p. {spans(set(pages))}")
         out += [f"p. {page}: {message}" for page, message in self.notes]
         if self.reread:
             out.append(f"Pages that lose {REREAD_WORDS} PDF words of three letters or more, for a model to read whole: "
@@ -1048,7 +1080,8 @@ def set_apart(before, after):
 def pdf_words(page, kept, glued_in=(), taken=frozenset()):
     """Words the page carries where `kept(x, y)` holds for their middle, as the PDF gives them.
 
-    A word hyphenated at the end of a line is joined back, as the direct reading does. A script
+    A word hyphenated at the end of a line is joined back, as the direct reading does, but not
+    two numbers: their hyphen is no cut (`cut_ranges`). A script
     inside a word is set apart (`marked_words`), except in the boxes `glued_in`: the direct
     reading of a table glues it to its base, as the PDF does ("stressmax", ANSYS Verification
     Manual). `taken`: see `source_words`.
@@ -1062,7 +1095,7 @@ def pdf_words(page, kept, glued_in=(), taken=frozenset()):
         if plain and any(a <= x < c and b <= y < d for a, b, c, d in glued_in):
             word = plain[k][4]
         if text.endswith("-") and previous != (block, line) and wraps(previous_box, (x0, y0, x1, y1)):
-            text = text[:-1] + word
+            text = (text if text[-2:-1].isdigit() and word[:1].isdigit() else text[:-1]) + word
         else:
             text += " " + word
         previous, previous_box = (block, line), (x0, y0, x1, y1)
@@ -1097,45 +1130,303 @@ def markdown_table(rows):
     return "\n".join([lines[0], "|" + "---|" * len(cells[0]), *lines[1:]])
 
 
-def grid_table(page, rect, drawings):
-    """A table drawn with rules (a keyword card): its columns are its vertical rules.
+@dataclasses.dataclass
+class Grid:
+    """What the rules drawn over a zone make of its words."""
+    cells: dict  # (left, right, top, bottom) → the words the cell holds
+    outside: list  # the words of the zone no cell holds
+    edges: dict  # abscissa of a vertical rule → its segments, as (top, bottom)
+    closed: bool  # a horizontal rule runs from a vertical rule to the next: a table, not strokes on a line
 
-    A Markdown table cannot span a cell over two columns. When the body rows span
-    theirs (five variables under ten numbers), the columns are the body's, and the
-    header gives the span: "1–2".
+
+def drawn_cells(page, rect, drawings):
+    """The grid ruled over a zone, or None when fewer than three vertical rules reach into it.
+
+    A cell is closed on each side by the nearest vertical rule that crosses the line of its words,
+    above and below by the nearest horizontal rule that runs from the one to the other, failing
+    which by the ends of these two rules: a keyword card parts its rows by cutting its vertical
+    rules, and draws no horizontal one between them.
+
+    The strokes of two radicals on a line of formulas, next to the bar of a framed example, are
+    three vertical rules and close nothing (OpenStax, University Physics, p. 84): `closed` tells.
     """
-    edges = {}  # abscissa of the rule → its segments, from top to bottom
-    for drawing in drawings:
-        for item in drawing["items"]:  # a rule is a line, or a very narrow rectangle
-            r = item[1] if item[0] == "re" else pymupdf.Rect(item[1], item[2]).normalize() if item[0] == "l" else None
-            if r is None or r.width >= 2 or r.height <= 8 or r.y1 <= rect.y0 or r.y0 >= rect.y1:
-                continue
-            x = next((x for x in edges if abs(r.x0 - x) < 3), r.x0)
-            edges.setdefault(x, []).append((r.y0, r.y1))
-    lines = text_lines(page.get_text("words", clip=rect))
-    if len(edges) < 3 or len(lines) < 2:
+    rules = [r for drawing in drawings for item in drawing["items"]  # a rule is a line, or a very narrow rectangle
+             for r in [item[1] if item[0] == "re" else pymupdf.Rect(item[1], item[2]).normalize() if item[0] == "l" else None]
+             if r is not None and min(r.width, r.height) < 2]
+    vertical = [r for r in rules if r.width < 2 and r.height > 8 and r.y1 > rect.y0 and r.y0 < rect.y1]
+    # The layout's box often stops just short of the frame: a rule only has to reach into it.
+    x0, x1 = rect.x0 - 20, rect.x1 + 20
+    near = [r for r in vertical if x0 < r.x0 < x1]
+    if not near:
         return None
+    top, bottom = min(r.y0 for r in near) - 1, max(r.y1 for r in near) + 1
+    horizontal = [r for r in rules if r.height < 2 and r.width > 8 and top <= r.y0 and r.y1 <= bottom]
+    # A card whose last fields are empty runs far past its last word: its grid goes as far as
+    # the horizontal rules that leave the zone, drawn in one stroke or cell by cell.
+    for r in sorted(horizontal, key=lambda r: r.x0):
+        if x0 < r.x1 and r.x0 <= x1 + 3:
+            x1 = max(x1, r.x1 + 3)
+    for r in sorted(horizontal, key=lambda r: -r.x1):
+        if r.x0 < x1 and r.x1 >= x0 - 3:
+            x0 = min(x0, r.x0 - 3)
+    vertical = [r for r in vertical if x0 < r.x0 < x1]
+    edges = {}
+    for r in sorted(vertical, key=lambda r: r.x0):
+        edges.setdefault(next((x for x in edges if r.x0 - x < 3), r.x0), []).append((r.y0, r.y1))
+    if len(edges) < 3:
+        return None
+    grid = Grid({}, [], edges, False)
+    zone = tuple(rect + (-3, -1, 3, 1))
+    for word in page.get_text("words"):
+        if not in_boxes(word, [zone]):  # whole words: a clip would cut "Card" down to "ard"
+            continue
+        x, y = (word[0] + word[2]) / 2, (word[1] + word[3]) / 2
+        across = [r for r in vertical if r.y0 - 1 <= y <= r.y1 + 1]
+        left = max((r for r in across if r.x0 <= x), key=lambda r: r.x0, default=None)
+        right = min((r for r in across if r.x0 > x), key=lambda r: r.x0, default=None)
+        if left is None or right is None:
+            grid.outside.append(word)
+            continue
+        # A rule shorter than the cell is an underline or the bar of a fraction: it parts nothing.
+        closing = [r for r in horizontal if r.x0 <= left.x1 + 3 and r.x1 >= right.x0 - 3
+                   and max(left.y0, right.y0) - 1 <= r.y0 and r.y1 <= min(left.y1, right.y1) + 1]
+        grid.closed = grid.closed or bool(closing)
+        above = max([left.y0, right.y0] + [r.y0 for r in closing if r.y0 <= y])
+        below = min([left.y1, right.y1] + [r.y1 for r in closing if r.y1 >= y])
+        grid.cells.setdefault((left.x0, right.x0, above, below), []).append(word)
+    return grid
+
+
+def inked(text):
+    """The letters and digits of a text, in a fixed order: what a cell holds, however it is cut or styled."""
+    return "".join(sorted(characters(text).elements()))
+
+
+def as_drawn(grid, markdown):
+    """Whether a table writes each cell its grid closes, with the same letters and digits.
+
+    A table of values often rules its columns and not its rows, or the reverse: the grid then
+    closes a whole column around its lines, a whole row around its words. Written one cell
+    for each, such a column or row is as drawn (MMPDS, sixty pages of them).
+    """
+    written = [cell for row in table_rows(markdown) for cell in row]
+    spare = collections.Counter(map(inked, written))
+    # "1–2" is how `grid_tables` writes the two column numbers above a cell that spans them.
+    for first, last in (map(int, span.groups()) for span in map(re.compile(r"(\d+)–(\d+)").fullmatch, written) if span):
+        spare.update(inked(str(number)) for number in range(first, min(last, first + 9) + 1))
+    missing = 0
+    for cell in grid.cells.values():
+        whole = inked(" ".join(word[4] for word in cell))
+        lines = [" ".join(word[4] for word in line) for _, line in text_lines(cell)]
+        pieces = lines if len(lines) > 1 else lines[0].split()
+        if spare[whole]:
+            spare[whole] -= 1
+        elif len(pieces) < 4 or any(not spare[inked(piece)] for piece in pieces):
+            missing += 1
+    # A cell whose formula was written again in LaTeX no longer has the letters of the PDF.
+    return missing <= sum("$" in cell for cell in written)
+
+
+def sketched(drawings, rect):
+    """Whether a zone holds a curve or an oblique stroke: a figure has them, with its axes and its
+    frame, and no table does."""
+    return any(item[0] in ("c", "qu") or item[0] == "l" and min(abs(item[1].x - item[2].x), abs(item[1].y - item[2].y)) > 1
+               for drawing in drawings if drawing["rect"].intersects(rect) for item in drawing["items"])
+
+
+def drawn_structure(page, boxes, tables):
+    """The drawn tables of a page that its conversion does not give as drawn: a key of STRUCTURE each.
+
+    `tables` are those of `separate_tables`. Each cell a grid closes around words must be a
+    written cell of its table (`as_drawn`); a picture or a box of text that holds a grid is a
+    table the layout did not see, unless it is a figure (`sketched`).
+    """
+    drawings, found = page.get_drawings(), []
+    for box in boxes:
+        if box["class"] != "picture" and box["class"] not in TEXT_CLASSES:
+            continue
+        rect = pymupdf.Rect(box["bbox"])
+        grid = drawn_cells(page, rect, drawings)
+        if not grid or not grid.closed or len(grid.cells) < 2:
+            continue
+        if box["class"] != "picture" or not sketched(drawings, rect):
+            found.append("picture" if box["class"] == "picture" else "text")
+    for _, markdown, bbox in tables:
+        grid = drawn_cells(page, pymupdf.Rect(bbox), drawings)
+        if grid and grid.closed and not as_drawn(grid, markdown):
+            found.append("cells")
+    return found
+
+
+def grid_tables(grid, written=None):
+    """The tables of a grid, from top to bottom: [(top, bottom, Markdown)], Markdown being None
+    for rows that make no table. Rows that touch are one table.
+
+    A row is what the rules close, whatever its lines of text: "ALIAS or" over "RE" is one cell
+    of a keyword card, its lines parted by "<br>" as the direct reading writes them. Only
+    where the lines of its cells fall on the same lines, in a table that rules no row at all
+    or in a row of four lines and more that holds most of the table, are the lines rows the
+    rules do not part: a column of values, which a table of materials rules on its sides only.
+    Words that stand apart in a cell as columns do are columns the rules do not part: the grid
+    is not the table, and nothing is written from it (MMPDS, two stress ratios under one heading).
+
+    A Markdown table cannot span a cell over two columns. When the body rows span theirs (five
+    variables under ten numbers), the columns are the body's, and the header gives the span: "1–2".
+
+    `written` gives a line of a cell as the direct reading wrote it, or None if it did not:
+    no table is then made of these rows.
+    """
+    bands = []  # [top, bottom, [(cell, its lines)]], a band being the cells that start on the same rule
+    for cell, words in sorted(grid.cells.items(), key=lambda item: (item[0][2], item[0][0])):
+        if bands and cell[2] - bands[-1][0] < 3:
+            bands[-1][1] = max(bands[-1][1], cell[3])
+        else:
+            bands.append([cell[2], cell[3], []])
+        bands[-1][2].append((cell, text_lines(words)))
+    groups = []
+    for band in bands:
+        if groups and band[0] <= groups[-1][-1][1] + TABLE_GAP:
+            groups[-1].append(band)
+        else:
+            groups.append([band])
+
+    def text(line):
+        plain = " ".join(word[4] for word in line)
+        return written(plain) if written else plain
 
     def crossing(middle):
-        return {x for x, spans in edges.items() if any(top - 1 <= middle <= bottom + 1 for top, bottom in spans)}
+        return {x for x, spans in grid.edges.items() if any(top - 1 <= middle <= bottom + 1 for top, bottom in spans)}
 
-    # The rules all body rows share; failing two columns, all the rules.
-    shared = set.intersection(*(crossing(middle) for middle, _ in lines[1:]))
-    columns = sorted(shared) if len(shared) >= 3 else sorted(edges)
-    rows = []
-    for _, words in lines:
-        row = [""] * (len(columns) - 1)
-        for word in words:
-            middle = (word[0] + word[2]) / 2
-            column = max(0, min(len(row) - 1, sum(middle >= x for x in columns) - 1))
-            row[column] = f"{row[column]} {word[4]}".strip()
-        rows.append(row)
-    # Two column numbers above a spanning cell: "1 2" reads "1–2".
-    rows[0] = [f"{cell.split()[0]}–{cell.split()[-1]}" if len(cell.split()) > 1 and cell.replace(" ", "").isdigit()
-               else cell for cell in rows[0]]
-    # A column nothing occupies is dropped.
-    used = [k for k in range(len(columns) - 1) if any(row[k] for row in rows)]
-    return markdown_table([[row[k] for k in used] for row in rows]) if len(used) >= 2 else None
+    tables = []
+    for group in groups:
+        rows = []  # (ordinate, [(abscissa, text)])
+        height = sum(max(len(lines) for _, lines in held) for _, _, held in group)
+        for top, bottom, held in group:
+            marks = [middle for middle, _ in max((lines for _, lines in held), key=len)]
+            aligned = sum(len(lines) > 1 for _, lines in held) > 1 and all(
+                any(abs(middle - mark) <= LINE_TOLERANCE for mark in marks) for _, lines in held for middle, _ in lines)
+            if aligned and (len(group) == 1 or len(marks) >= 4 and 2 * len(marks) > height):
+                rows += [(mark, [((cell[0] + cell[1]) / 2, [text(line)]) for cell, lines in held for middle, line in lines
+                                 if abs(middle - mark) <= LINE_TOLERANCE]) for mark in marks]
+            else:
+                rows.append(((top + bottom) / 2, [((cell[0] + cell[1]) / 2, [text(line) for _, line in lines])
+                                                  for cell, lines in held]))
+        # The rules all body rows share; failing two columns, all the rules.
+        shared = set.intersection(*(crossing(middle) for middle, _ in rows[1:] or rows))
+        columns = sorted(shared) if len(shared) >= 3 else sorted(set.union(*(crossing(middle) for middle, _ in rows)))
+        apart = any(right[0] - left[2] >= COLUMN_GAP for _, _, held in group for _, lines in held
+                    for _, line in lines for left, right in zip(line, line[1:]))
+        if len(columns) < 3 or apart or any(piece is None for _, entries in rows for _, pieces in entries for piece in pieces):
+            tables.append((group[0][0], group[-1][1], None))
+            continue
+        cells = []
+        for _, entries in rows:
+            cells.append([""] * (len(columns) - 1))
+            for x, pieces in sorted(entries):
+                column = max(0, min(len(columns) - 2, sum(x >= edge for edge in columns) - 1))
+                cells[-1][column] = f"{cells[-1][column]} {'<br>'.join(pieces)}".strip()
+        # Two column numbers above a spanning cell: "1 2" reads "1–2".
+        cells[0] = [f"{cell.split()[0]}–{cell.split()[-1]}" if len(cell.split()) > 1 and cell.replace(" ", "").isdigit()
+                    else cell for cell in cells[0]]
+        if len(shared) < 3:  # among all the rules, a column nothing occupies is only the half of a span
+            used = [k for k in range(len(columns) - 1) if any(row[k] for row in cells)]
+            cells = [[row[k] for k in used] for row in cells]
+        tables.append((group[0][0], group[-1][1], markdown_table(cells) if len(cells[0]) >= 2 else None))
+    return tables
+
+
+def grid_table(page, rect, drawings):
+    """A table drawn with rules (a keyword card), as its rules cut it: `grid_tables`.
+
+    None unless the zone is one table and nothing else: a word outside its cells would be lost.
+    """
+    grid = drawn_cells(page, rect, drawings)
+    tables = grid_tables(grid) if grid and grid.cells and not grid.outside else []
+    return tables[0][2] if len(tables) == 1 else None
+
+
+def redrawn(page, box, raw):
+    """A lone table written again cell for cell as its rules cut it, or None.
+
+    The direct reading writes a card of one row as two cells, its fields stacked
+    ("MID<br>RO<br>E|DB<br>K"), and a cell of two lines as two rows. The rules say which
+    lines make a cell; the lines themselves stay those the reading wrote, bold, scripts and
+    escapes included. If one line of a cell is not one it wrote (a formula it set in LaTeX,
+    words it ran together), the table stays as read.
+    """
+    if any(line.strip() and not line.lstrip().startswith("|") for line in raw.splitlines()):
+        return None  # the box also holds a line that is not of the table
+    grid = drawn_cells(page, pymupdf.Rect(box["bbox"]), page.get_drawings())
+    if not grid or not grid.closed or grid.outside or as_drawn(grid, raw):
+        return None
+    pieces = collections.defaultdict(list)
+    for row in table_rows(raw):
+        for cell in row:
+            for piece in cell.split("<br>"):
+                pieces[inked(piece)].append(piece.strip().replace(r"\|", "|"))
+
+    def written(line):
+        return line if not inked(line) else pieces[inked(line)].pop(0) if pieces[inked(line)] else None
+
+    tables = grid_tables(grid, written)
+    left = any(found for ink, found in pieces.items() if ink)  # a line the reading wrote and no cell holds
+    return tables[0][2] if len(tables) == 1 and not left else None
+
+
+def ruled_parts(page, rect, drawings, theirs=()):
+    """What a zone holds from top to bottom, when rules draw tables in it: [(rectangle, Markdown,
+    whether a table)], or None.
+
+    The layout takes for one picture, or one table, the cards of a keyword and the sentences
+    between them ("Card 2. The flag of the first card calls for this one."). The cells come
+    from the rules, the rest from the words no cell holds: a list of names and descriptions
+    (`list_table`), or a sentence or two. Words beside a table, in none of its cells, have no
+    place, and a longer text that is no list is not known to be sentences: nothing is made of
+    the zone.
+    """
+    grid = drawn_cells(page, rect, drawings)
+    if not grid or not grid.closed or len(grid.cells) < 2:
+        return None
+    # `theirs`: the boxes of text that lie over the zone, whose words the reading writes for them.
+    tables, lines = grid_tables(grid), text_lines([word for word in grid.outside if not in_boxes(word, theirs)])
+    if any(markdown is None for _, _, markdown in tables) or any(
+            top - 1 <= middle <= bottom + 1 for middle, _ in lines for top, bottom, _ in tables):
+        return None
+    words = [word for word in page.get_text("words") if in_boxes(word, [tuple(rect)])]
+    known = Glossary([word[4] for word in words], box_words(page, tuple(rect)))
+    # As in a table of the direct reading, a word hyphenated at the end of a line of its cell is whole again.
+    parts = [(top, bottom, "\n".join(
+        line if set(line) <= set("|-: ") else "|" + "|".join(rejoin(cell, known) for cell in line[1:-1].split("|")) + "|"
+        for line in markdown.split("\n")), True) for top, bottom, markdown in tables]
+    runs = []  # the lines no table parts
+    for middle, line in lines:
+        if runs and not any(runs[-1][-1][0] < top < middle for top, _, _ in tables):
+            runs[-1].append((middle, line))
+        else:
+            runs.append([(middle, line)])
+    for run in runs:
+        top, bottom = min(word[1] for _, line in run for word in line), max(word[3] for _, line in run for word in line)
+        zone = pymupdf.Rect(rect.x0 - 3, top - 1, rect.x1 + 3, bottom + 1)
+        # `list_table` reads the words of its zone itself: none there may be another box's.
+        alone = not any(zone.intersects(pymupdf.Rect(other)) for other in theirs)
+        listed = list_table(page, zone) if len(run) > 1 and alone else None
+        if listed:
+            parts.append((top, bottom, listed, True))
+            continue
+        if len(run) > MAX_SENTENCE_LINES:
+            return None
+        step = min((below - above for (above, _), (below, _) in zip(run, run[1:])), default=0)  # the line spacing
+        sentences = []  # [top, bottom, text]
+        for middle, line in run:
+            piece, last = literal(" ".join(word[4] for word in line)), sentences[-1] if sentences else None
+            if last and middle - last[1] <= 1.3 * step:
+                # A word cut at the end of a line is joined back, two numbers keep their hyphen (`pdf_words`).
+                cut = last[2].endswith("-") and not (last[2][-2:-1].isdigit() and piece[:1].isdigit())
+                last[1:] = middle, last[2][:-1] + piece if cut else last[2] + ("" if last[2].endswith("-") else " ") + piece
+            else:
+                sentences.append([middle, middle, piece])
+        parts += [(top, bottom, text, False) for top, bottom, text in sentences]
+    return [(pymupdf.Rect(rect.x0, top, rect.x1, bottom), text, table) for top, bottom, text, table in sorted(parts)]
 
 
 def list_table(page, rect):
@@ -1532,41 +1823,134 @@ def join_code_blocks(text):
     return "\n".join(out + (held or []))
 
 
-def separate_tables(page, chunk):
+def separate_tables(page, chunk, rewritten=None):
     """The text of a page where wrongly merged tables are separated, and its tables.
 
     Returns (text, [(zone to cut out, Markdown, box)]). A separation is kept only if
     it gives back at least as many PDF words as the merged table, and no fewer numbers.
+
+    A picture, a paragraph or a caption in which rules draw tables is written again part by part
+    (`ruled_parts`), if every word of the PDF is there; `rewritten` receives the index of its box.
     """
     text, tables = chunk["text"], []
-    boxes = [box for box in chunk["page_boxes"] if box["class"] == "table"]
+    drawings = None
+    edits, changed = [], set()  # (offset in the chunk's text, shift) of each change, and the boxes changed
+
+    def beside(box):
+        """The boxes of text that lie over this one: the layout frames the sentence between two
+        cards once with them and once alone, and the direct reading writes it for the second."""
+        x0, y0, x1, y1 = box["bbox"]
+        return [other for other in chunk["page_boxes"] if other is not box and other["class"] in TEXT_CLASSES
+                and other["bbox"][0] < x1 and other["bbox"][2] > x0 and other["bbox"][1] < y1 and other["bbox"][3] > y0]
+
+    def lost(box, parts, written=None):
+        """The words of a box that its parts, or another text, do not give back. Outside the tables
+        of these parts, the words of the boxes that lie over this one are left aside: theirs."""
+        (x0, y0, x1, y1), theirs = box["bbox"], [other["bbox"] for other in beside(box)]
+        cells = [tuple(rect) for rect, _, table in parts if table]
+        expected = pdf_words(page, lambda x, y: x0 <= x < x1 and y0 <= y < y1 and (
+            in_boxes((x, y, x, y), cells) or not in_boxes((x, y, x, y), theirs)), [box["bbox"]])
+        written = "\n\n".join(markdown for _, markdown, _ in parts) if written is None else written
+        return sorted((expected - collections.Counter(all_words(repair_page_text(page, written)))).elements())
+
+    def kept(box, raw, parts):
+        """Whether its parts give back the words of a box as well as the direct reading did."""
+        missing = [lost(box, parts, raw), lost(box, parts)]
+        numbers = [sum(word.isdigit() for word in words) for words in missing]
+        return len(missing[1]) <= len(missing[0]) and numbers[1] <= numbers[0]
+
+    def write(box, parts, lead=""):
+        """Writes the parts of a box in its place. A paragraph of another box that stands between
+        two of them, and that the reading wrote after the box, comes back between them."""
+        nonlocal text, tables
+        (start, end), parts = box["pos"], list(parts)
+        top, bottom = min(rect.y0 for rect, _, _ in parts), max(rect.y1 for rect, _, _ in parts)
+        for other in beside(box):
+            first, last = other["pos"]
+            if (other["class"] not in ("text", "caption", "list-item") or first < end or other["index"] in changed
+                    or not top < (other["bbox"][1] + other["bbox"][3]) / 2 < bottom):
+                continue
+            # Every change so far was made further down the text than this box: those before the
+            # paragraph have shifted it.
+            at = first + sum(shift for where, shift in edits if where < first)
+            parts.append((pymupdf.Rect(other["bbox"]), text[at:at + last - first].strip(), False))
+            text = text[:at] + text[at + last - first:]
+            edits.append((first, first - last))
+            changed.add(other["index"])
+        parts.sort(key=lambda part: part[0].y0)
+        new = lead + "\n\n".join(markdown for _, markdown, _ in parts) + "\n\n"
+        text = text[:start] + new + text[end:]
+        edits.append((start, len(new) - (end - start)))
+        changed.add(box["index"])
+        tables += [(tuple(rect & page.rect), markdown, tuple(rect)) for rect, markdown, table in parts if table]
+
+    boxes = [box for box in chunk["page_boxes"] if box["class"] in ("table", "picture", "text", "caption", "list-item")]
     for box in sorted(boxes, key=lambda box: box["pos"][0], reverse=True):
         start, end = box["pos"]
-        raw, parts = text[start:end], split_table(page, box)
+        if box["index"] in changed:  # a paragraph already moved between two tables
+            continue
+        if box["class"] != "table":
+            if drawings is None:
+                drawings = page.get_drawings()
+            rect, raw = pymupdf.Rect(box["bbox"]), text[start:end]
+            # The rules give back cells and sentences, not what the reading knows of the words: a
+            # paragraph with bold, scripts, a link or a formula stays as read. So does a figure.
+            if STYLED_RE.search(PICTURE_TEXT_RE.sub("", RAW_IMAGE_RE.sub("", raw))) or (
+                    box["class"] == "picture" and sketched(drawings, rect)):
+                continue
+            parts = ruled_parts(page, rect, drawings, [other["bbox"] for other in beside(box)])
+            if not parts:
+                continue
+            new = "\n\n".join(markdown for _, markdown, _ in parts)
+            # A picture shows its formulas as they are set; their words, written in a row, do not.
+            if box["class"] == "picture" and table_math_evidence(page, new, box["bbox"]) is not False:
+                continue
+            # The text of a picture is not counted as text: there, not a word may be missing.
+            if lost(box, parts) if box["class"] == "picture" else not kept(box, raw, parts):
+                continue
+            write(box, parts, "\n" if box["class"] == "picture" else "")
+            if rewritten is not None:
+                rewritten.append(box["index"])
+            continue
+        raw, parts = text[start:end], None
+        expected = box_words(page, box["bbox"])
+        words = [w for w in page.get_text("words") if in_boxes(w, [box["bbox"]])]
+        known = Glossary([w[4] for w in words], expected, text_lines(words))
+        whole = join_cut_words(raw, collections.Counter(w[4] for w in words))
+        mended = mend_table(whole, known)
+        if mended != whole:
+            fewer = [sum((expected - collections.Counter(all_words(repair_page_text(page, candidate)))).values())
+                     for candidate in (whole, mended)]
+            if fewer[1] < fewer[0]:
+                whole = mended
+        split = split_table(page, box)
+        # Failing tables only, the cards and the sentences between them — from the words of the PDF,
+        # which do not give back the style the reading wrote.
+        for candidate in ([(rect, markdown, True) for rect, markdown in split] if split else None,
+                          None if STYLED_RE.search(raw) else "ruled"):
+            if candidate == "ruled":
+                if drawings is None:
+                    drawings = page.get_drawings()
+                candidate = ruled_parts(page, pymupdf.Rect(box["bbox"]), drawings, [other["bbox"] for other in beside(box)])
+                if candidate and len(candidate) < 2:  # a lone table keeps the lines the reading wrote: `redrawn`
+                    candidate = None
+            if not candidate or parts:
+                continue
+            # Against the table as it would be written otherwise, once mended.
+            if kept(box, whole, candidate):
+                parts = candidate
         if parts:
-            expected = box_words(page, box["bbox"])
-            lost = [sorted((expected - collections.Counter(all_words(repair_page_text(page, candidate)))).elements())
-                    for candidate in (raw, "\n".join(markdown for _, markdown in parts))]
-            numbers = [sum(word.isdigit() for word in missing) for missing in lost]
-            if len(lost[1]) > len(lost[0]) or numbers[1] > numbers[0]:
-                parts = None
-        if parts:
-            text = text[:start] + "\n\n".join(markdown for _, markdown in parts) + "\n\n" + text[end:]
-            tables += [(tuple(rect & page.rect), markdown, tuple(rect)) for rect, markdown in parts]
+            write(box, parts)
         else:
-            expected = box_words(page, box["bbox"])
-            words = [w for w in page.get_text("words") if in_boxes(w, [box["bbox"]])]
-            known = Glossary([w[4] for w in words], expected, text_lines(words))
-            whole = join_cut_words(raw, collections.Counter(w[4] for w in words))
-            mended = mend_table(whole, known)
-            if mended != whole:
-                lost = [sum((expected - collections.Counter(all_words(repair_page_text(page, candidate)))).values())
-                        for candidate in (whole, mended)]
-                if lost[1] < lost[0]:
-                    whole = mended
+            # Once mended: the words the reading ran together are apart again in its lines.
+            drawn = redrawn(page, box, whole)
+            if drawn:
+                whole = drawn + "\n\n"
             if whole != raw:
-                text, raw = text[:start] + whole + text[end:], whole
-            tables.append((formula_zone(box, chunk["page_boxes"], page.rect), raw, box["bbox"]))
+                text = text[:start] + whole + text[end:]
+                edits.append((start, len(whole) - (end - start)))
+                changed.add(box["index"])
+            tables.append((formula_zone(box, chunk["page_boxes"], page.rect), drawn or whole, box["bbox"]))
     return text, tables
 
 
@@ -2842,6 +3226,280 @@ def whole_runs(runs, glyphs):
     return kept
 
 
+# The classes of layout boxes a list of names may be set in: its headings, then its lines.
+LIST_HEAD_CLASSES = ("text", "list-item", "section-header", "caption")
+LIST_BODY_CLASSES = ("text", "list-item")
+MIN_NAMES = 2  # a list of names has at least this many: one name and its text may be anything
+
+
+def name_lists(page, boxes):
+    """The lists of names facing their descriptions that a page sets as running text:
+    [(boxes of the layout, rows)], a row being (rectangle of the name or None, [rectangle of each
+    paragraph of the description]) and the first row the two headings.
+
+    A keyword manual describes its variables so: a heading over each column ("VARIABLE",
+    "DESCRIPTION"), a rule under the second one only, each name alone left of where that rule
+    starts, its description from there on, over as many lines as it takes, its options
+    ("EQ.0.0:") a little further in. The layout sees paragraphs and list items, a name in the
+    box of its description or of the one before: the reading comes out "RO", then "Mass
+    density", or names and descriptions in a row.
+
+    The list is known by its drawing, not by its words: the two headings, the rule that starts
+    between them, then lines that keep to the two columns. It stops at the first line that
+    does not — a paragraph that fills the width, a name without a description — and at the
+    first one a table, a picture or a title of the layout holds. A box of the layout is taken
+    whole or the list stops before it. Fewer than `MIN_NAMES` names: no list.
+    """
+    words = [word for word in page.get_text("words") if word[4].strip()]
+    if not words:
+        return []
+    regular = sorted(word[3] - word[1] for word in words)[len(words) // 2]  # the height of a word of the text
+    lines, rules, found = [], None, []
+    for middle, line in text_lines(words):
+        # An index or an exponent stands off the line of its letter: it is of that line, the
+        # widest of the two, not a line between two lines.
+        if lines and middle - lines[-1][0] < 0.55 * regular:
+            above = lines[-1][1]
+            wider = sum(w[2] - w[0] for w in above) >= sum(w[2] - w[0] for w in line)
+            lines[-1] = (lines[-1][0] if wider else middle, sorted(above + line, key=lambda w: w[0]))
+        else:
+            lines.append((middle, line))
+
+    def span(line, small):
+        """The vertical extent of the words of a line that are of the text, or smaller."""
+        kept = [w for w in line if (w[3] - w[1] < 0.8 * regular) == small and w[3] - w[1] <= 1.5 * regular]
+        return (min(w[1] for w in kept), max(w[3] for w in kept)) if kept else None
+
+    # Set smaller, its middle is further from that of its line than it stands from it: a line
+    # of small words alone is of the line it mostly lies in.
+    n = 0
+    while n < len(lines):
+        small = span(lines[n][1], True) if not span(lines[n][1], False) else None
+        best = None
+        for other in (n - 1, n + 1) if small else ():
+            host = span(lines[other][1], False) if 0 <= other < len(lines) else None
+            cover = min(small[1], host[1]) - max(small[0], host[0]) if host else 0
+            if host and cover >= 0.5 * (small[1] - small[0]) and (best is None or cover > best[0]):
+                best = (cover, other)
+        if best:
+            lines[best[1]] = (lines[best[1]][0], sorted(lines[best[1]][1] + lines[n][1], key=lambda w: w[0]))
+            del lines[n]
+        else:
+            n += 1
+
+    def groups(line):
+        out = [[line[0]]]
+        for word in line[1:]:
+            (out.append([word]) if word[0] - out[-1][-1][2] > COLUMN_GAP else out[-1].append(word))
+        return out
+
+    def held(line, classes):
+        """Whether each word of a line lies in a box of these classes, and in no other box."""
+        return all((kinds := {box["class"] for box in boxes if in_boxes(word, [box["bbox"]])}) and kinds <= set(classes)
+                   for word in line)
+
+    k = 0
+    while k < len(lines):
+        middle, line = lines[k]
+        k += 1
+        heads = groups(line)
+        if len(heads) != 2 or len(line) > 4 or not held(line, LIST_HEAD_CLASSES):
+            continue
+        if rules is None:
+            rules = [drawing["rect"] for drawing in page.get_drawings()
+                     if drawing["rect"].height < 3 and drawing["rect"].width > 100]
+        under = [rule for rule in rules if 2 <= rule.y0 - middle <= 12 and heads[0][-1][2] < rule.x0 <= heads[1][0][0] + 2
+                 and rule.x1 >= heads[1][-1][2] - 2]
+        if not under:
+            continue
+        edge = min(rule.x0 for rule in under)  # where the descriptions start
+        body, opened = [], None  # [(middle, name words, description words)]; the line that last opened an entry
+        for below, words_below in lines[k:]:
+            name = [word for word in words_below if word[2] < edge - 2]
+            text = [word for word in words_below if word[0] >= edge - 3]
+            if len(name) + len(text) != len(words_below) or not held(words_below, LIST_BODY_CLASSES):
+                break
+            if name and text:
+                # The description starts where the rule does, a blank away from the name.
+                if text[0][0] > edge + 3 or text[0][0] - name[-1][2] < COLUMN_GAP:
+                    break
+                opened = below
+            elif name:
+                # A name over two lines ("C, Si," then "GAMMA0"); any other lone word left of
+                # the descriptions is a title or a new paragraph.
+                if opened is None or below - opened > 1.5 * regular or body[-1][0] != opened:
+                    break
+            body.append((below, name, text))
+        while body:
+            listed = [word for _, name, text in body for word in name + text] + line
+            members = [box for box in boxes if box["class"] in LIST_HEAD_CLASSES
+                       and any(in_boxes(word, [box["bbox"]]) for word in listed)]
+            keys = {word[:4] for word in listed}
+            stray = [box for box in members if any(in_boxes(word, [box["bbox"]]) and word[:4] not in keys for word in words)]
+            if not stray:
+                break
+            if any(in_boxes(word, [box["bbox"]]) for box in stray for word in line):
+                body = []
+                break
+            # The list stops before the first line a box holds with other text.
+            body = body[:next(n for n, (_, name, text) in enumerate(body)
+                              if any(in_boxes(word, [box["bbox"]]) for box in stray for word in name + text))]
+        # A name whose second line is cut off from its first is no name any more.
+        while body and body[-1][1] and not body[-1][2] and (len(body) < 2 or not body[-2][2]):
+            body.pop()
+        if not body:
+            continue
+        step = min((below[0] - above[0] for above, below in zip(body, body[1:])), default=0)  # the line spacing
+        right = max(word[2] for _, _, text in body for word in text)  # where a full line ends
+
+        def goes_on(above, below, gap):
+            """Whether a line of description goes on with the next: it is no further down than a
+            line, it ends on a hyphen or the first word of the next would not have fitted on it,
+            and the next does not start further left (an option after the end of another)."""
+            return (gap <= 1.2 * step and below[0][0] >= above[0][0] - 3 and (
+                above[-1][4].endswith("-") or above[-1][2] + 0.25 * regular + below[0][2] - below[0][0] >= right - 1))
+
+        # [lines of the name, lines of the description], a line being (ordinate, words); whether the last line carried a name
+        entries, naming = [], False
+        for n, (at, name, text) in enumerate(body):
+            # A name over two lines faces a description over two lines: the second pair goes on
+            # with the first, where two entries of one line each do not.
+            pair = bool(name and text and naming and body[n - 1][2] and body[n - 1][1][-1][4].endswith(("-", ",")))
+            if pair and goes_on(body[n - 1][2], text, at - body[n - 1][0]):
+                entries[-1][0].append((at, name))
+                entries[-1][1].append((at, text))
+            elif name and text:
+                entries.append([[(at, name)], [(at, text)]])
+            elif name:
+                entries[-1][0].append((at, name))
+            elif entries:
+                entries[-1][1].append((at, text))
+            else:
+                entries.append([[], [(at, text)]])  # the end of a description the page before began
+            naming = bool(name)
+        if sum(bool(name) for name, _ in entries) < MIN_NAMES:
+            continue
+
+        def rect(rows):
+            """The zone of some lines, as the renderer needs it: it keeps a span more than half
+            inside. A colon after a symbol is a span with its space, wider than the word; a word
+            in a math font is as tall as three lines, and its box would bring in those next to
+            it: the zone is as high as the text, about the ordinate of each line."""
+            return pymupdf.Rect(min(w[0] for _, line in rows for w in line) - 1, rows[0][0] - regular / 2 - 2,
+                                max(w[2] for _, line in rows for w in line) + 5, rows[-1][0] + regular / 2 + 2)
+
+        rows = [(rect([(middle, heads[0])]), [rect([(middle, heads[1])])])]
+        for name, texts in entries:
+            pieces = [[texts[0]]]
+            for above, below in zip(texts, texts[1:]):
+                if not goes_on(above[1], below[1], below[0] - above[0]):
+                    pieces.append([])  # a new paragraph
+                pieces[-1].append(below)
+            rows.append((rect(name) if name else None, [rect(piece) for piece in pieces]))
+        found.append((members, rows))
+        k += len(body)
+    return found
+
+
+def set_name_lists(pdf_page, chunk):
+    """The page text where each list of names (`name_lists`) is written cell by cell, and its boxes.
+
+    The boxes of the layout the list is set in give way to one box of text for each name and for
+    each paragraph of a description, written as pymupdf4llm writes a box, from the same
+    characters: `inline_formulas` then finds its formulas there as in any paragraph, the size of
+    the text read in the whole column (`around`), and `write_name_lists` makes the table of them.
+    Kept only if these cells lose no word of the PDF that the boxes they replace gave.
+    """
+    text, boxes = chunk["text"], [dict(box) for box in chunk["page_boxes"]]
+    lists = name_lists(pdf_page, boxes)
+    if not lists:
+        return text, boxes
+    blocks = page_dict(raw_text_blocks(pdf_page))
+    index = max(box["index"] for box in boxes) + 1
+    for number, (members, rows) in sorted(enumerate(lists), key=lambda item: -min(box["pos"][0] for box in item[1][0])):
+        start, end = min(box["pos"][0] for box in members), max(box["pos"][1] for box in members)
+        ids = {box["index"] for box in members}
+        # The reading wrote these boxes one after the other, and no other between them.
+        if any(box["index"] not in ids and start <= box["pos"][0] < end and box["pos"][1] > box["pos"][0] for box in boxes):
+            continue
+        # The columns under the headings: with them, the rule would be the bar of a fraction,
+        # "DESCRIPTION" over the first line.
+        cells, columns = [], {"name": pymupdf.Rect(), "text": pymupdf.Rect()}
+        for name, pieces in rows[1:]:
+            columns["name"] |= name if name else pymupdf.Rect()
+            for piece in pieces:
+                columns["text"] |= piece
+        for row, (name, pieces) in enumerate(rows):
+            for kind, rect in ([("name", name)] if name else []) + [("text", piece) for piece in pieces]:
+                cell = {"index": index + len(cells), "class": "text", "bbox": tuple(rect), "list": (number, row, kind),
+                        "around": tuple(columns[kind] if row else rect)}
+                cells.append((cell, render_box(blocks, cell, 1)))
+        if any(not written.strip() for _, written in cells):
+            continue
+        new, zones = "".join(written for _, written in cells), [tuple(box["bbox"]) for box in members]
+        expected = pdf_words(pdf_page, lambda x, y: in_boxes((x, y, x, y), zones), zones)
+        lost = [sorted((expected - collections.Counter(all_words(written))).elements()) for written in (text[start:end], new)]
+        if collections.Counter(lost[1]) - collections.Counter(lost[0]):  # a word the boxes gave and the cells do not
+            continue
+        index += len(cells)
+        at = start
+        for cell, written in cells:
+            cell["pos"] = (at, at + len(written))
+            at += len(written)
+        text = text[:start] + new + text[end:]
+        for box in boxes:
+            if box["index"] not in ids and box["pos"][0] >= end:
+                box["pos"] = (box["pos"][0] + len(new) - (end - start), box["pos"][1] + len(new) - (end - start))
+        boxes = [box for box in boxes if box["index"] not in ids] + [cell for cell, _ in cells]
+    return text, boxes
+
+
+def list_cell(written):
+    """What a box of text holds, as a cell of a table: on one line, its bars no column boundary."""
+    written = written.strip()
+    if written.startswith("```"):  # a name all in a monospaced font comes out as a listing
+        written = "`" + " ".join(written.strip("`").split()) + "`"
+    written = " ".join(re.sub(r"^> ?", "", written, flags=re.M).split())
+    out, last = [], 0
+    for match in INLINE_FORMULA_RE.finditer(written):
+        # In a formula, "\|" is the bar of a norm: an absolute value is written "\vert".
+        formula = match[0].replace(r"\|", r"\Vert ").replace("|", r"\vert ")
+        formula = re.sub(r"\\([Vv])ert (?![A-Za-z])", r"\\\1ert", formula)
+        out += [written[last:match.start()].replace("|", r"\|"), formula]
+        last = match.end()
+    return "".join(out) + written[last:].replace("|", r"\|")
+
+
+def write_name_lists(text, boxes):
+    """The page text where the cells `set_name_lists` wrote are the tables they make, and its boxes.
+
+    One row for each name, the paragraphs of its description parted by "<br>": its options stay
+    one to a line.
+    """
+    cells = sorted((box for box in boxes if "list" in box), key=lambda box: box["pos"][0])
+    for number in sorted({box["list"][0] for box in cells}, key=lambda n: -min(b["pos"][0] for b in cells if b["list"][0] == n)):
+        mine = [box for box in cells if box["list"][0] == number]
+        start, end = mine[0]["pos"][0], mine[-1]["pos"][1]
+        rows = []
+        for row in sorted({box["list"][1] for box in mine}):
+            name = [list_cell(text[slice(*box["pos"])]) for box in mine if box["list"][1:] == (row, "name")]
+            described = [list_cell(text[slice(*box["pos"])]) for box in mine if box["list"][1:] == (row, "text")]
+            rows.append("|" + " ".join(name) + "|" + "<br>".join(described) + "|")
+        new = "\n".join([rows[0], "|---|---|", *rows[1:]]) + "\n\n"
+        text = text[:start] + new + text[end:]
+        ids = {box["index"] for box in mine}
+        for box in boxes:
+            if box["index"] not in ids and box["pos"][0] >= end:
+                box["pos"] = (box["pos"][0] + len(new) - (end - start), box["pos"][1] + len(new) - (end - start))
+        zone = pymupdf.Rect()
+        for box in mine:
+            zone |= pymupdf.Rect(box["bbox"])
+        # A class of its own: it is neither a paragraph to join to the next nor a table to mend or to read again.
+        boxes = [box for box in boxes if box["index"] not in ids] + [
+            {"index": mine[0]["index"], "class": "name-list", "bbox": tuple(zone), "pos": (start, start + len(new))}]
+    return text, boxes
+
+
 def inline_formulas(pdf_page, chunk):
     """The page text where each formula set inside a paragraph is LaTeX between dollars.
 
@@ -2864,12 +3522,17 @@ def inline_formulas(pdf_page, chunk):
     strokes, lifted = math_strokes(pdf_page), lifted_spans(blocks)
     for box in sorted(candidates, key=lambda box: box["pos"][0], reverse=True):
         runs = []
-        for baseline, atoms in box_rows(blocks, pymupdf.Rect(box["bbox"]), strokes):
+        glyphs, spaces = box_glyphs(blocks, pymupdf.Rect(box["bbox"]))
+        # A cell of a list (`set_name_lists`) may be one line, all of it a formula: the size of
+        # the text, which tells an index from a letter, is read in the column it is cut from.
+        own = {g.key for g in glyphs + spaces} if "around" in box else None
+        for baseline, atoms in box_rows(blocks, pymupdf.Rect(box.get("around", box["bbox"])), strokes):
             for run in formula_runs(atoms):
                 latex = latex_of(run)
-                if latex:
-                    runs.append((run, latex, anchor_of(run, atoms, baseline), *glued_marks(atoms, run)))
-        runs = whole_runs(runs, box_glyphs(blocks, pymupdf.Rect(box["bbox"]))[0])
+                marks = glued_marks(atoms, run) if latex else ()
+                if latex and (own is None or run_keys(run, *marks) <= own):
+                    runs.append((run, latex, anchor_of(run, atoms, baseline), *marks))
+        runs = whole_runs(runs, glyphs)
         if not runs:
             continue
         start, end = box["pos"]
@@ -2900,6 +3563,40 @@ def inline_formulas(pdf_page, chunk):
     return text, boxes, frozenset(taken)
 
 
+def cut_ranges(words):
+    """The numbers a line break parts at their hyphen, as (start, end) pairs: "451-" ends a line, "465" starts the next.
+
+    The direct reading takes that hyphen for the cut of a word and drops it: pages "451-465" came
+    out "451465", a standard "8110-1" came out "81101" (seen on 22/12/2026 in a manual of 2 200
+    pages), and the word check, which joined the two the same way, saw nothing.
+    """
+    cuts, before = [], None
+    for x0, y0, x1, y1, word, block, line, *_ in words:
+        if before and before[1] != (block, line) and wraps(before[0], (x0, y0, x1, y1)):
+            start, end = re.search(r"(\d+)-$", before[2]), re.match(r"\d+", word)
+            if start and end:
+                cuts.append((start.group(1), end.group()))
+        before = (x0, y0, x1, y1), (block, line), word
+    return cuts
+
+
+def restore_ranges(text, pdf_page):
+    """Puts back the hyphen the direct reading dropped between two numbers a line break parts.
+
+    Only where the text holds the run-together number as often as the page cuts it, and the page
+    prints it nowhere as one number: otherwise nothing says which is which, the text stays as it
+    is, and the word check names the two numbers as missing.
+    """
+    words = pdf_page.get_text("words")
+    printed = " ".join(word[4] for word in words)
+    for (start, end), times in collections.Counter(cut_ranges(words)).items():
+        # "\x00": the number of a formula set aside by `mended` is not a number of the text.
+        glued = re.compile(rf"(?<![\d\x00]){start}(?={end}(?![\d\x00]))")
+        if len(glued.findall(text)) == times and not glued.search(printed):
+            text = glued.sub(f"{start}-", text)
+    return text
+
+
 def mended(text, glued, rules, lifted=None, pdf_page=None):
     """The repairs of a page's direct reading, the same for its text and for the tables set apart from it.
 
@@ -2915,7 +3612,7 @@ def mended(text, glued, rules, lifted=None, pdf_page=None):
         return f"\x00{len(formulas) - 1}\x00"
 
     text = unlift(INLINE_FORMULA_RE.sub(set_aside, text), lifted)
-    repaired = repair_page_text(pdf_page, text) if pdf_page is not None else repair_math(text)
+    repaired = repair_page_text(pdf_page, restore_ranges(text, pdf_page)) if pdf_page is not None else repair_math(text)
     text = join_code_blocks(LEADERS_RE.sub(" … ", STRUCK_ROOT_RE.sub("√", repaired)))
     text = restore_underscores(respace(text, glued), rules)
     return re.sub("\x00(\\d+)\x00", lambda match: formulas[int(match.group(1))], text)
@@ -2938,14 +3635,19 @@ def read_native(doc, numbers, image_dir, slug, dpi, log):
         if len(chunks) != len(batch):  # a shift would assign one page's text to another
             raise RuntimeError(f"pymupdf4llm returned {len(chunks)} pages instead of {len(batch)}")
         for number, chunk in zip(batch, chunks):
-            text, boxes, taken = inline_formulas(doc[number - 1], chunk)
+            text, boxes = set_name_lists(doc[number - 1], chunk)
+            text, boxes, taken = inline_formulas(doc[number - 1], {**chunk, "text": text, "page_boxes": boxes})
+            text, boxes = write_name_lists(text, boxes)
             text, boxes = fence_code(doc[number - 1], {**chunk, "text": text, "page_boxes": boxes})
             text, boxes = join_paragraphs(doc[number - 1], text, boxes)
-            text, tables = separate_tables(doc[number - 1], {**chunk, "text": text, "page_boxes": boxes})
+            rewritten = []
+            text, tables = separate_tables(doc[number - 1], {**chunk, "text": text, "page_boxes": boxes}, rewritten)
+            # A picture written again as tables is text like any other: its words are counted.
+            seen = [{**box, "class": "table"} if box["index"] in rewritten else box for box in chunk["page_boxes"]]
             glued, rules = glued_words(doc[number - 1], taken), drawn_underscores(doc[number - 1])
             lifted = lifted_runs(doc[number - 1])
             page = Page(number, relink_images(mended(text, glued, rules, lifted, doc[number - 1]), slug, sources))
-            page.expected = source_words(doc[number - 1], chunk["page_boxes"], taken)
+            page.expected = source_words(doc[number - 1], seen, taken)
             page.formula_boxes = {box["index"]: formula_zone(box, chunk["page_boxes"], doc[number - 1].rect)
                                   for box in chunk["page_boxes"] if box["class"] == "formula"}
             page.text_boxes = [tuple(box["bbox"]) for box in chunk["page_boxes"] if box["class"] in TEXT_CLASSES
@@ -2985,6 +3687,7 @@ def read_native(doc, numbers, image_dir, slug, dpi, log):
                     page.text = "\n\n".join(part for part in (above, page.text.strip(), below) if part)
                     page.expected += collections.Counter(all_words(f"{above} {below}"))
             report_ambiguity(page, doc[number - 1])
+            page.structure = drawn_structure(doc[number - 1], seen, tables)
             pages[number] = page
         log(f"  direct reading: {min(start + BATCH, len(numbers))}/{len(numbers)} pages")
     return pages, sources
@@ -3219,21 +3922,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 API_OPENER = urllib.request.build_opener(NoRedirect)
 
 
-def ask_api(url, key, model, png, timeout=600, formula=False):
-    """Like `ask_ollama`, with a service that speaks OpenAI's API."""
-    image = "data:image/png;base64," + base64.b64encode(png).decode()
-    body = {
-        "model": model,
-        "messages": [{"role": "user", "content": [
-            {"type": "text", "text": prompt_for(model, formula)},
-            {"type": "image_url", "image_url": {"url": image}}]}],
-        "temperature": 0,
-        "max_tokens": NUM_PREDICT,
-        # A reasoning model spends its answer thinking and returns an empty page (seen
-        # at Scaleway with qwen3.6 and gemma-4: 8000 reasoning tokens, no text).
-        "reasoning_effort": "none",
-    }
-    optional = ["reasoning_effort", "max_tokens"]
+def post_api(address, key, body, optional=(), timeout=600):
+    """Posts `body` to a service and returns its answer. Asks again when the service is busy, and
+    without the `optional` fields a model refuses."""
+    optional = list(optional)
     # Without a "User-Agent" of its own, urllib's is refused (403) by some services.
     headers = {"Content-Type": "application/json", "User-Agent": f"pdf2md/{__version__}"}
     if key:
@@ -3241,7 +3933,7 @@ def ask_api(url, key, model, png, timeout=600, formula=False):
     attempt = 0
     while True:
         attempt += 1
-        request = urllib.request.Request(url.rstrip("/") + "/chat/completions", json.dumps(body).encode(), headers)
+        request = urllib.request.Request(address, json.dumps(body).encode(), headers)
         try:
             with API_OPENER.open(request, timeout=timeout) as response:
                 reply = json.load(response)
@@ -3277,10 +3969,40 @@ def ask_api(url, key, model, png, timeout=600, formula=False):
             # following page will get through, and each would cost the same waits. PermissionError
             # is an OSError, which stops the reading as for an unreachable server.
             raise (PermissionError if error.code in (401, 402, 403, 429) else RuntimeError)(message) from error
-    if reply.get("error"):  # some services announce the failure in a 200 response
+    if isinstance(reply, dict) and reply.get("error"):  # some services announce the failure in a 200 response
         raise RuntimeError(error_message(reply))
+    return reply
+
+
+def ask_api(url, key, model, png, timeout=600, formula=False):
+    """Like `ask_ollama`, with a service that speaks OpenAI's API."""
+    image = "data:image/png;base64," + base64.b64encode(png).decode()
+    if model.rsplit("/", 1)[-1].startswith(OCR_MODEL):
+        return ask_ocr(url, key, model, image, timeout)
+    prompt = prompt_for(model, formula)
+    body = {
+        "model": model,
+        # A model made to read a page takes the image alone, and may refuse any text with it.
+        "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}] * bool(prompt) + [
+            {"type": "image_url", "image_url": {"url": image}}]}],
+        "temperature": 0,
+        "max_tokens": NUM_PREDICT,
+        # A reasoning model spends its answer thinking and returns an empty page (seen
+        # at Scaleway with qwen3.6 and gemma-4: 8000 reasoning tokens, no text).
+        "reasoning_effort": "none",
+    }
+    reply = post_api(url.rstrip("/") + "/chat/completions", key, body, ["reasoning_effort", "max_tokens"], timeout)
     choice = reply["choices"][0]
     return choice["message"].get("content") or "", choice.get("finish_reason") == "length"
+
+
+def ask_ocr(url, key, model, image, timeout=600):
+    """Like `ask_api`, with Mistral's OCR: it takes the image alone, formula, table or page, and
+    returns its Markdown, formulas in LaTeX. Nothing says an answer was cut: the checks on the
+    reading stand in for it."""
+    body = {"model": model, "document": {"type": "image_url", "image_url": image}}
+    pages = post_api(url.rstrip("/") + "/ocr", key, body, timeout=timeout).get("pages") or [{}]
+    return "\n\n".join(page.get("markdown") or "" for page in pages).strip(), False
 
 
 def error_message(reply):
@@ -3291,9 +4013,15 @@ def error_message(reply):
 
 def api_error(error):
     try:
-        return error_message(json.loads(error.read()))
+        reply = json.loads(error.read())
     except (ValueError, OSError):
         return ""
+    if error_message(reply) or not isinstance(reply, dict):
+        return error_message(reply)
+    # Mistral gives its reason without an "error": {"message": "Unauthorized"}, or {"detail": […]}
+    # for a request it does not accept.
+    detail = reply.get("message") or reply.get("detail") or ""
+    return " ".join((detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False)).split())[:200]
 
 
 def wait_before_retry(error, attempt):
@@ -3395,6 +4123,109 @@ class Cached:
         return text, truncated
 
 
+class Ahead:
+    """Asks readings before their turn, `jobs` at a time, and hands each one over when its turn comes.
+
+    A remote service answers several requests at once, where the conversion asks them one after the
+    other: 3 to 8 s a page, measured on 05/12/2026, is two hours for a manual of a thousand pages.
+    Only the waiting is shared out: the pages are still worked on in order, each reading goes
+    through the same checks, and the result is the one a conversion without `--jobs` gives.
+    """
+
+    def __init__(self, ocr, jobs):
+        self.ocr, self.jobs = ocr, jobs
+        self.asked, self.waiting, self.started = {}, queue.SimpleQueue(), False
+
+    @staticmethod
+    def key(model, png, formula=False):
+        return model, hashlib.sha256(png).digest(), formula
+
+    def work(self):
+        while True:
+            future, args = self.waiting.get()
+            if future.cancelled():
+                continue
+            try:
+                future.set_result(self.ocr(*args))
+            except BaseException as error:  # handed over as it is, to be raised at the reading's turn
+                future.set_exception(error)
+
+    def ask(self, model, png, formula=False):
+        """Has a reading asked now, for a later call to find it done or under way."""
+        key = self.key(model, png, formula)
+        if key in self.asked:
+            return
+        if not self.started:
+            # Daemon threads: a conversion that stops, or is interrupted, does not wait for the
+            # answers still on their way.
+            for _ in range(self.jobs):
+                threading.Thread(target=self.work, daemon=True).start()
+            self.started = True
+        self.asked[key] = future = concurrent.futures.Future()
+        self.waiting.put((future, (model, png, formula) if formula else (model, png)))
+
+    def drop(self):
+        """Gives up the readings not started yet: the server no longer answers, or refuses the key."""
+        for future in self.asked.values():
+            future.cancel()
+        self.asked.clear()
+
+    def __call__(self, model, png, formula=False):
+        future = self.asked.pop(self.key(model, png, formula), None)
+        if future is None:
+            # Not foreseen (a formula read again at another resolution): asked now, like any other.
+            return self.ocr(model, png, formula) if formula else self.ocr(model, png)
+        return future.result()
+
+
+def ahead_of(ocr):
+    """The `Ahead` of a reader, itself or under its cache; None for a reader that asks one reading at a time."""
+    return next((reader for reader in (ocr, getattr(ocr, "ocr", None)) if isinstance(reader, Ahead)), None)
+
+
+def first_readings(pdf_page, page, dpi, zones=True, tables=True):
+    """The images `read_with_models` first has read on a page, as (image, kind), in its order.
+
+    A reading that depends on another's answer is not among them: a formula read again at another
+    resolution, a whole page after a formula that came back unusable.
+    """
+    if not (zones and page.reason in ("formulas", "tables with formulas")):
+        yield pdf_page.get_pixmap(dpi=dpi).tobytes("png"), False
+        return
+    body = body_height(pdf_page)
+    for parts in formula_pieces(page).values() if page.formula_boxes else ():
+        for kind, zone in parts:
+            # A line of text the layout took for a formula is the PDF's: `read_formulas` asks no model.
+            if kind == "formula" and not text_line(zone_words(pdf_page, zone), body):
+                yield formula_png(pdf_page, zone), True
+    for zone, native, _ in (page.table_boxes if tables else {}).values():
+        if page.text.count(native) == 1:
+            yield formula_png(pdf_page, zone), TABLE
+
+
+# Two dollars on a line with a space inside one of them: "$ \alpha_{11} $", as glm-ocr writes the
+# formulas of a table. Obsidian takes neither for a delimiter, and both stay in the text.
+# Read pair by pair from the left, as a formula with no space has its own two dollars.
+PAIRED_DOLLARS_RE = re.compile(r"(?<![\\$])\$(?!\$)((?:[^$\\\n]|\\.)+?)\$(?!\$)")
+
+
+def written_math(latex):
+    """Whether what stands between two dollars is a formula, not words between two prices or
+    two comment marks of a data set ("$ node set $"): a symbol, or LaTeX whose braces close
+    and that holds no two words in a row but in a "\text{…}"."""
+    latex = latex.strip()
+    if re.fullmatch(r"[^\W\d_]\d*|\d+(?:[.,]\d+)*", latex):
+        return True
+    depth = 0
+    for char in re.sub(r"\\.", "", latex):
+        depth += (char == "{") - (char == "}")
+        if depth < 0:
+            return False
+    bare = PROSE_GROUP_RE.sub(" ", latex)
+    return bool(latex) and depth == 0 and bool(re.search(r"\\[A-Za-z]|[_^=]", latex)) and not re.search(
+        r"(?<![\\A-Za-z])[A-Za-z]{2,}[ \t]+[A-Za-z]{2,}", bare)
+
+
 def clean_model_output(text):
     text = re.sub(r"<\|[^|>]*\|>", "", text or "").strip()
     # mistral-small-3.2 fences a lone formula as LaTeX code: the fence would stay in the note.
@@ -3403,7 +4234,8 @@ def clean_model_output(text):
     # Obsidian only renders formulas between dollars: delimited the LaTeX way, they
     # would stay raw text there (seen with nemotron-3.5-super-vl).
     text = BLOCK_MATH_RE.sub(lambda match: f"$${match.group(1).strip()}$$", text)
-    return INLINE_MATH_RE.sub(lambda match: f"${match.group(1).strip()}$", text)
+    text = INLINE_MATH_RE.sub(lambda match: f"${match.group(1).strip()}$", text)
+    return PAIRED_DOLLARS_RE.sub(lambda match: f"${match.group(1).strip()}$" if written_math(match.group(1)) else match.group(), text)
 
 
 def unfaithful(missing, total, check_numbers=True):
@@ -3435,6 +4267,88 @@ def lost_words(native, model_text):
 
 # A formula of `inline_formulas`: single dollars, no space inside either one, a dollar of the text escaped.
 INLINE_FORMULA_RE = re.compile(r"(?<![\\$])\$(?=[^\s$])(?:[^$\\\n]|\\.)+?(?<=[^\s\\])\$")
+
+# What is no running text on a line: a formula, code, the target of a link, a tag, an address.
+NOT_TEXT_RE = re.compile(INLINE_FORMULA_RE.pattern + r"|`[^`\n]*`|\]\([^()\s]*\)|<!--.*?-->|</?[A-Za-z][^<>\n]*>"
+                         r"|\b(?:https?://|www\.)\S+")
+# "[time]⁻¹": the direct reading takes the bracket for the base of the exponent, "[time $]^{-1}$".
+BRACKET_FORMULA_RE = re.compile(r"(\[[^\[\]$\n]*?)[ \t]*\$\]((?:[^$\\\n]|\\.)*)\$")
+INNER_UNDERSCORE_RE = re.compile(r"(?<=[^\W_])_(?=[^\W_])")
+FORMULA_STAR_RE = re.compile(r"(?<!\\)\*(?=([A-Za-z])?)")
+
+
+def delimited(text):
+    """A page's text whose formulas a Markdown reader takes for formulas.
+
+    Each is valid LaTeX between two dollars, and Obsidian still shows some as text (seen on
+    22/12/2026, each rule checked against its rendering there):
+
+    - a formula that closes a bracket the text opened, "[time $]^{-1}$", is none: the bracket
+      goes back to the text, "[time]$^{-1}$";
+    - a star of the text pairs with the star of a formula of the same paragraph, as the two
+      marks of an emphasis: a formula set in a line writes it "\ast", the same sign;
+    - so does an underscore inside a word, "INITIAL_STRESS", with the one of an index: in a
+      paragraph or a cell that holds an index, those of the text are escaped. Elsewhere they
+      stay bare: a search for "MAT_024" reads the file, not what it displays.
+
+    Code, displayed formulas and the text of pictures are left as they are.
+    """
+    lines = text.split("\n")
+    code = code_lines(lines)
+    picture = False
+    prose = []  # whether each line is running text or the row of a table
+    for i, line in enumerate(lines):
+        inside = picture or "<!-- Start of picture text -->" in line
+        picture = inside and "<!-- End of picture text -->" not in line
+        prose.append(bool(line.strip()) and i not in code and not inside and not line.lstrip().startswith(("$$", "<!--")))
+
+    def parts(piece):
+        """[(whether it is running text, the characters)] of a line or of a cell."""
+        out, last = [], 0
+        for match in NOT_TEXT_RE.finditer(piece):
+            out += [(True, piece[last:match.start()]), (False, match.group())]
+            last = match.end()
+        return out + [(True, piece[last:])]
+
+    def indexed(pieces):
+        return any(not is_text and chars.startswith("$") and "_" in chars for piece in pieces for is_text, chars in parts(piece))
+
+    def written(piece, escape):
+        out = []
+        for is_text, chars in parts(piece):
+            if is_text and escape:
+                chars = INNER_UNDERSCORE_RE.sub(r"\\_", chars)
+            elif not is_text and chars.startswith("$"):
+                kept = []  # a star in "\text{…}" is a star of the text
+                masked = TEXT_GROUP_RE.sub(lambda match: kept.append(match.group()) or "\0", chars)
+                masked = FORMULA_STAR_RE.sub(lambda match: r"\ast " if match.group(1) else r"\ast", masked)
+                chars = re.sub("\0", lambda match: kept.pop(0), masked)
+            out.append(chars)
+        return "".join(out)
+
+    i = 0
+    while i < len(lines):
+        if not prose[i]:
+            i += 1
+            continue
+        end = i
+        while end < len(lines) and prose[end]:
+            end += 1
+        block = [BRACKET_FORMULA_RE.sub(lambda match: match.group(1) + "]" + (f"${match.group(2)}$" if match.group(2).strip() else ""),
+                                        line) for line in lines[i:end]]
+        # An emphasis does not run from a cell of a table to the next, nor out of its paragraph.
+        rows = [n for n, line in enumerate(block) if line.lstrip().startswith("|")]
+        escape = indexed([line for n, line in enumerate(block) if n not in rows])
+        for n, line in enumerate(block):
+            if n in rows:
+                cells = re.split(r"((?<!\\)\|)", line)
+                block[n] = "".join(written(cell, indexed([cell])) for cell in cells)
+            else:
+                block[n] = written(line, escape)
+        lines[i:end] = block
+        i = end
+    return "\n".join(lines)
+
 
 # Markup is no word of the page: the target of a link ("![…](image)"), an HTML tag and its
 # attributes, the name of a LaTeX environment and the columns of an array ("\begin{array}{rcl}").
@@ -3543,6 +4457,10 @@ def drop_unknown_images(page, sources):
         elif page.reader == "pdf":
             return match.group(0)
         unknown.append(target.removeprefix("images/"))
+        # The name of the link is not a text of the page: "![img-0.jpeg](img-0.jpeg)" (Mistral OCR),
+        # "![image](image_1.png)" (lightonocr).
+        if text == target or text.lower() == "image":
+            return ""
         kept.extend([text] if text else [])
         return text
 
@@ -4923,8 +5841,16 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
     durations = collections.defaultdict(list)
     unreachable = False
     reused = 0
+    ahead, foreseen = ahead_of(ocr), 0
     for done, (page, model) in enumerate(zip(todo, chosen), 1):
         scan = page.reader == UNREAD
+        # As many pages under way as readings asked at once: this one and the next ones. Their images
+        # are made here, PyMuPDF being used by one thread only, and no further ahead, to bound memory.
+        while ahead and not unreachable and foreseen < min(len(todo), done - 1 + ahead.jobs):
+            for png, kind in first_readings(doc[todo[foreseen].number - 1], todo[foreseen], dpi, zones, tables):
+                if not kept(ocr, chosen[foreseen], png, kind):
+                    ahead.ask(chosen[foreseen], png, kind)
+            foreseen += 1
         if ocr is None or unreachable:
             page.failed = unreachable
             if not scan:
@@ -4974,6 +5900,8 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
             # Server unreachable or frozen (timeout, TimeoutError): no point waiting a timeout
             # per remaining page. An HTTP error (missing model…) only applies to this page.
             unreachable = isinstance(error, OSError) and not isinstance(error, urllib.error.HTTPError)
+            if unreachable and ahead:
+                ahead.drop()
             continue
         report_ambiguity(page, pdf_page)
         # No call at all when the page's only table was not found in its text.
@@ -5071,6 +5999,8 @@ def find_title(lines, title, start):
     key = norm(title)
     if not key:
         return None
+    # An underscore escaped by `delimited` is the title's own.
+    lines = [line.replace(r"\_", "_") if isinstance(line, str) else line for line in lines]
     code = code_lines(lines)
     texts = [(i, norm(line)) for i, line in enumerate(lines)
              if i >= start and i not in code and isinstance(line, str) and line.strip()
@@ -5192,7 +6122,7 @@ def render(section, toc):
         marker = [f"<!-- p. {page} -->", ""] if new_page else []
         if isinstance(line, int):
             depth = min(max(toc[line][0] - base + 1, 1), 6)
-            out += ["", "#" * depth + " " + " ".join(toc[line][1].split()), "", *marker]
+            out += ["", "#" * depth + " " + literal(" ".join(toc[line][1].split())), "", *marker]
         else:
             out += [*marker, line.rstrip()]
     # Blank lines merge into one, except in a code block, where they count.
@@ -5237,16 +6167,28 @@ def has_text(section):
     return any(isinstance(line, int) or line.strip() for _, line in section.items)
 
 
+def literal(title):
+    """A title as the Markdown that displays it letter for letter.
+
+    Written as it is, a bookmark "*KEY_010/*KEY_NAME" shows "KEY_010/" in italics and loses its
+    asterisks: 344 of the 370 notes of a keyword manual, seen on 22/12/2026. A lone bracket
+    ("Note] end") would close the label of a link, "<option>" would be a tag, "$" opens a
+    formula in Obsidian. An underscore inside a word opens nothing and stays as it is: a search
+    for "KEY_010" still finds the heading.
+    """
+    # A backslash escapes only a punctuation mark: before a letter ("ALE\\S-ALE") it is already literal.
+    title = re.sub(r"\\(?=[!-/:-@\[-`{-~]|$)|[*`\[\]<$]", r"\\\g<0>", title)
+    return re.sub(r"(?<![^\W_])_|_(?![^\W_])", r"\\_", title)
+
+
 def link(filename, label):
-    # A lone bracket in a bookmark title ("Note] end") would close the link's label.
-    label = re.sub(r"([\\\[\]])", r"\\\1", label)
-    return f"[{label}]({urllib.parse.quote(filename)})"
+    return f"[{literal(label)}]({urllib.parse.quote(filename)})"
 
 
 def index_note(title, pdf, sections, toc, marked, report):
     """The entry note: contents linked to the files, and the conversion report."""
     opened = {section.bookmark: section for section in sections}
-    lines = [f"# {title}", "", "## Contents", ""]
+    lines = [f"# {literal(title)}", "", "## Contents", ""]
     if None in opened:
         section = opened[None]
         lines.append(f"- {link(section.filename, pathlib.Path(section.filename).stem)} — p. {section.page}")
@@ -5254,7 +6196,7 @@ def index_note(title, pdf, sections, toc, marked, report):
     for index in sorted(marked):
         depth, name, page = toc[index][:3]
         name = " ".join(name.split())
-        label = link(opened[index].filename, name) if index in opened else name
+        label = link(opened[index].filename, name) if index in opened else literal(name)
         # From the shallowest bookmark listed, one step at most below the line above. Four spaces
         # after the blank line, or six under an item, make a code block, whose links are no
         # longer links: the contents of "--pages 3-4 --level 3" began with one.
@@ -5339,7 +6281,7 @@ def write_review(doc, pdf, pages, sections, report, files, folder):
         for number in dict.fromkeys(number for number, _ in section.items):
             by_page[number].append(section.filename)
     flagged = [page for page in pages if page.reader != "pdf" or page.missing
-               or any(note != "blank page" for note in page.notes)
+               or any(note != "blank page" for note in page.notes) or page.structure
                or any(record.get("ambiguous") for record in page.margin_lines)]
     (folder / "pages").mkdir(parents=True, exist_ok=True)
     data = {
@@ -5350,7 +6292,9 @@ def write_review(doc, pdf, pages, sections, report, files, folder):
         "misplaced_bookmarks": [{"title": title, "page": number} for title, number in report.misplaced],
         "unread_pages": report.unread, "failed_readings": report.failed, "flagged_pages": [page.number for page in flagged],
         "to_read_whole": report.reread, "margin_lines": report.margin_lines,
+        "structure": [{"page": number, "kind": kind} for number, kind in report.structure],
         "details": [{"page": page.number, "reader": page.reader, "reason": page.reason, "notes": page.notes,
+                     "structure": page.structure,
                      "missing_words": page.missing, "added_words": page.added, "margin_lines": page.margin_lines,
                      "files": by_page[page.number]} for page in pages],
     }
@@ -5369,8 +6313,9 @@ def write_review(doc, pdf, pages, sections, report, files, folder):
         reader = page.reader if page.reader in ("pdf", UNREAD) else f"{page.reader} ({page.reason})"
         body.append(f'<section id="p{page.number}"><h2>p. {page.number} — {escape(reader)}'
                     f' — {escape(", ".join(by_page[page.number]))}</h2>')
-        if page.notes:
-            body.append('<ul class="notes">' + "".join(f"<li>{escape(note)}</li>" for note in page.notes) + "</ul>")
+        notes = page.notes + [STRUCTURE[kind].lower() for kind in dict.fromkeys(page.structure)]
+        if notes:
+            body.append('<ul class="notes">' + "".join(f"<li>{escape(note)}</li>" for note in notes) + "</ul>")
         if page.margin_lines:
             body.append('<ul class="notes">' + "".join(
                 f'<li>margin {escape(record["action"])}: {escape(record["text"])} '
@@ -5517,6 +6462,7 @@ def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, l
         read_with_models(doc, ordered, models, ocr, dpi, log, zones, tables)
         for page in ordered:
             drop_unknown_images(page, sources)
+            page.text = delimited(page.text)
         for page in ordered:
             if page.expected is None or page.reader == UNREAD:
                 continue
@@ -5552,6 +6498,10 @@ def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, l
             if page.failed:
                 report.failed.append(page.number)
             report.notes += [(page.number, note) for note in page.notes]
+            # A model that read the whole page wrote its tables itself: the direct reading's are gone.
+            if page.reader != "pdf" and not page.reason.endswith("read one by one"):
+                page.structure = []
+            report.structure += [(page.number, kind) for kind in page.structure]
         report.bookmarks, report.toc = len(marked), len(toc)
 
         sections = [s for s in fold_preamble(split_sections(stream, toc, level, numbers[0])) if has_text(s)]
@@ -5616,16 +6566,17 @@ def reader(args, environ=None):
         return ocr, models, ""
     if args.ocr != "auto":
         return None, MODELS, ""
-    url, variable = SERVICES.get(args.api.lower(), (args.api, API_KEY_VARIABLE))
+    service = args.api.lower()
+    url, variable = SERVICES.get(service, (args.api, API_KEY_VARIABLE))
     if "://" not in url:
         raise ValueError(f"--api \"{args.api}\" is neither an address nor a known service ({', '.join(SERVICES)})")
     # The default models are Ollama's: a service does not know them under that name.
-    only = given["formulas"] or given["scan"]
+    only = given["formulas"] or given["scan"] or SERVICE_MODELS.get(service)
     if not only:
         raise ValueError("with --api, name the model with --formula-model or --scan-model "
                          "(one is enough for both)")
     key = environ.get(variable, "").strip()
-    if not key and args.api.lower() in SERVICES:
+    if not key and service in SERVICES:
         raise ValueError(f"the key for {args.api} is expected in the environment variable {variable}")
     models = {role: given[role] or only for role in MODELS}
     host = urllib.parse.urlsplit(url).hostname
@@ -5641,47 +6592,12 @@ class Parser(argparse.ArgumentParser):
         self.exit(1, f"Error: {message}\n")
 
 
-# The French options of versions up to 0.8 stay accepted for a while, hidden from --help.
-DEPRECATED_OPTIONS = {
-    "--sortie": "--output", "--niveau": "--level", "--pages-ocr": "--ocr-pages", "--formules": "--formulas",
-    "--tableaux": "--tables", "--modele-formules": "--formula-model", "--modele-scan": "--scan-model",
-    "--ecraser": "--overwrite", "--revue": "--review", "--sans-cache": "--no-cache",
-}
-DEPRECATED_VALUES = {("--ocr", "non"): "no"}
-
-
-def modernise(argv, warn):
-    """Rewrites the French options of `argv` into their English names, and warns once for each."""
-    out, warned, previous = [], set(), None
-    for k, arg in enumerate(argv):
-        if arg == "--":  # what follows is positional, even if it looks like an option
-            return out + argv[k:]
-        name, equals, value = arg.partition("=")
-        if name in DEPRECATED_OPTIONS:
-            new = DEPRECATED_OPTIONS[name]
-            if name not in warned:
-                warn(f"pdf2md: {name} is deprecated, use {new}")
-                warned.add(name)
-            arg, name = new + equals + value, new
-        if equals and (name, value) in DEPRECATED_VALUES:
-            old, value = value, DEPRECATED_VALUES[name, value]
-            warn(f"pdf2md: {name} {old} is deprecated, use {name} {value}")
-            arg = f"{name}={value}"
-        elif (previous, arg) in DEPRECATED_VALUES:
-            old, arg = arg, DEPRECATED_VALUES[previous, arg]
-            warn(f"pdf2md: {previous} {old} is deprecated, use {previous} {arg}")
-        out.append(arg)
-        previous = name if not equals else None
-    return out
-
-
 def main(argv=None):
     # The Windows console is not UTF-8 by default: to set before argparse, which writes
     # the help and its errors.
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
-    argv = modernise(sys.argv[1:] if argv is None else list(argv), lambda message: print(message, file=sys.stderr))
     parser = Parser(
         description="Converts a PDF into a folder of Markdown notes, images included.")
     parser.add_argument("pdf", type=pathlib.Path)
@@ -5710,6 +6626,9 @@ def main(argv=None):
                         help=f"model for the pages with formulas (default: {MODELS['formulas']} with Ollama)")
     parser.add_argument("--scan-model",
                         help=f"model for the pages without text (default: {MODELS['scan']} with Ollama)")
+    parser.add_argument("--jobs", type=positive, default=1, metavar="N",
+                        help="readings asked of the model at once (default: 1); for a remote service, or an "
+                             "Ollama set to answer several requests at once")
     parser.add_argument("--dpi", type=resolution, default=150, help="resolution of the figures and of the pages sent to the model")
     parser.add_argument("--overwrite", action="store_true",
                         help="writes over an existing folder, without deleting anything in it")
@@ -5733,6 +6652,8 @@ def main(argv=None):
         parser.error(str(error))
     if notice:
         print(notice, flush=True)
+    if ocr is not None and args.jobs > 1:
+        ocr = Ahead(ocr, args.jobs)  # under the cache: a reading kept is not asked again
     if ocr is not None and not args.no_cache:
         ocr = Cached(ocr, args.cache or cache_folder(), cache_origin(args.api or args.ollama),
                      log=lambda message: print(message, file=sys.stderr, flush=True))

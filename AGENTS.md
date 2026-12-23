@@ -6,6 +6,8 @@
 
 - `pdf2md.py` — the whole tool, in one file, so that it can be copied and run as is
   (`uv run pdf2md.py`). Do not split it into a package without a reason.
+- `pyproject.toml` — only makes that file installable as the `pdf2md` command. It holds neither
+  the version (`pdf2md.py`) nor the pinned dependencies (`requirements.txt`).
 - `tests/test_pdf2md.py` — the tests. They build their own PDF and simulate the model.
 - `bench/bench.py` — the formula bench, separate from the tool: it compares what a model
   reads with references reviewed by the maintainer (`bench/references/`). It needs the
@@ -20,7 +22,10 @@
 - **English** for commit messages, comments, docstrings, documentation and messages to
   the user, as well as for identifiers.
 - `README.fr.md` is the French translation of `README.md`: when `README.md` changes,
-  update `README.fr.md` in the same commit.
+  update `README.fr.md` in the same commit. The same holds for `docs/details.md` and
+  `bench/README.md`, each with its `.fr.md`.
+- `README.md` stays short: what the tool does and how to run it. A rule of the conversion,
+  a repair of the direct reading, and their limits, go into `docs/details.md`.
 - A commit says what it does, in the imperative: "Report lost words per page".
 - A comment says why, not what the line does.
 - Work on a branch; `main` is written only with the maintainer's agreement.

@@ -5,3 +5,6 @@ bench/local/
 .mypy_cache/
 .ruff_cache/
 .coverage
+*.egg-info/
+build/
+dist/

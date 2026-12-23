@@ -175,6 +175,23 @@ def test_the_versions_of_pymupdf_are_pinned_the_same_in_both_places():
     assert all(re.fullmatch(r"[a-z0-9_]+==\d+(\.\d+)*", spec) for spec in pinned), pinned
 
 
+def test_the_installed_command_takes_its_version_and_pins_from_the_same_files():
+    # pyproject.toml only makes the one file installable: a version or a pin written there too
+    # would be a third place to keep in step.
+    import tomllib
+
+    root = pathlib.Path(__file__).resolve().parent.parent
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert sorted(project["project"]["dynamic"]) == ["dependencies", "version"]
+    assert "dependencies" not in project["project"] and "version" not in project["project"]
+    dynamic = project["tool"]["setuptools"]["dynamic"]
+    assert dynamic == {"version": {"attr": "pdf2md.__version__"}, "dependencies": {"file": ["requirements.txt"]}}
+    assert project["project"]["scripts"] == {"pdf2md": "pdf2md:main"}
+    assert project["tool"]["setuptools"]["py-modules"] == ["pdf2md"]
+    header = re.search(r'^# requires-python = "(.*)"$', (root / "pdf2md.py").read_text(encoding="utf-8"), re.M)
+    assert project["project"]["requires-python"] == header.group(1)
+
+
 
 def test_safe_name_removes_what_windows_and_obsidian_refuse():
     assert pdf2md.safe_name('Chapter 2: A/B "x" [y] #z.') == "Chapter 2 A B x y z"
@@ -793,21 +810,15 @@ def test_failed_readings_exit_three_unless_pages_are_unread(tmp_path, monkeypatc
     assert pdf2md.main([str(pdf), "-o", str(tmp_path / "a"), "--ocr", "no"]) == 3
 
 
-def test_french_options_of_earlier_versions_are_still_accepted(tmp_path, capsys):
+def test_french_options_of_versions_up_to_0_8_are_no_longer_accepted(tmp_path, capsys):
     pdf = tmp_path / "guide.pdf"
     make_pdf(pdf)
-    assert pdf2md.main([str(pdf), "--sortie", str(tmp_path / "a"), "--niveau", "2", "--pages", "1-2",
-                        "--ocr", "non", "--revue", str(tmp_path / "r")]) == 0
-    assert "2 - 1.1. Detail sub part.md" in read(tmp_path / "a") and (tmp_path / "r" / "review.html").exists()
-    err = capsys.readouterr().err
-    assert "--niveau is deprecated, use --level" in err and "--ocr non is deprecated, use --ocr no" in err
-    assert pdf2md.main([str(pdf), "--sortie=" + str(tmp_path / "b"), "--pages", "1-2", "--ocr=non"]) == 0
-    assert "--sortie is deprecated, use --output" in capsys.readouterr().err
-    # Hidden from the help: only the English names are shown.
-    with pytest.raises(SystemExit):
-        pdf2md.main(["--help"])
-    help_text = capsys.readouterr().out
-    assert "--level" in help_text and "--niveau" not in help_text and "{auto,no}" in help_text
+    for argv, said in ((["--sortie", str(tmp_path / "a")], "unrecognized arguments: --sortie"),
+                       (["--ocr", "non"], "invalid choice: 'non'")):
+        with pytest.raises(SystemExit) as stopped:
+            pdf2md.main([str(pdf), *argv])
+        assert stopped.value.code == 1 and said in capsys.readouterr().err
+    assert not (tmp_path / "a").exists() and not (tmp_path / "guide").exists()
 
 
 def test_spans_and_report_lines_group_pages():
@@ -2588,12 +2599,13 @@ def test_a_separation_is_kept_only_if_it_gives_back_the_words_of_the_pdf():
     whole = " ".join(word[4] for word in page.get_text("words")) + "\n\n"
     chunk = {"text": whole, "page_boxes": [{"index": 0, "class": "table", "bbox": (72, 100, 400, 360),
                                             "pos": (0, len(whole))}]}
-    monkey = pdf2md.split_table
+    monkey = pdf2md.split_table, pdf2md.ruled_parts
     try:
         pdf2md.split_table = lambda page, box: [(pymupdf.Rect(box["bbox"]), "|un|tableau|\n|---|---|\n|sans|mots|")]
+        pdf2md.ruled_parts = lambda page, rect, drawings, theirs: [(rect, "|un|tableau|\n|---|---|", True), (rect, "Sans mots.", False)]
         assert pdf2md.separate_tables(page, chunk)[0] == whole
     finally:
-        pdf2md.split_table = monkey
+        pdf2md.split_table, pdf2md.ruled_parts = monkey
 
 
 def test_a_name_on_two_lines_stays_in_one_row_of_the_list():
@@ -2622,6 +2634,126 @@ def test_a_card_whose_cells_span_two_columns_takes_the_columns_of_its_body():
     drawings = page.get_drawings()
     assert pdf2md.grid_table(page, pymupdf.Rect(60, 95, 300, 165), drawings) == "\n".join([
         "|Card 2|1–2|3–4|", "|---|---|---|", "|Variable|[VAR]1|[VAR]2|", "|Type|F|F|"])
+
+
+def ruled_card(page, top, rows, widths=(60, 50, 50)):
+    """A keyword card as such a manual draws it: narrow rectangles for rules, the vertical ones cut
+    at each row, a horizontal one only around the card and under its first row."""
+    edges = [70 + sum(widths[:k]) for k in range(len(widths) + 1)]
+    tops = [top + sum(height for height, _ in rows[:k]) for k in range(len(rows) + 1)]
+    for above, below, (_, texts) in zip(tops, tops[1:], rows):
+        for x in edges:
+            page.draw_rect(pymupdf.Rect(x, above, x + 0.5, below), color=None, fill=(0, 0, 0))
+        for x, text in zip(edges, texts):
+            for k, line in enumerate(text.split("\n")):
+                page.insert_text((x + 6, above + 13 + 11 * k), line, fontsize=9)
+    for y in (tops[0], tops[1], tops[-1]):
+        page.draw_rect(pymupdf.Rect(edges[0], y, edges[-1], y + 0.5), color=None, fill=(0, 0, 0))
+    return pymupdf.Rect(edges[0] + 4, tops[0] + 4, edges[-1] - 4, tops[-1] - 4)  # as the layout frames it
+
+
+def test_the_cells_of_a_drawn_grid_are_those_its_rules_close():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    rect = ruled_card(page, 100, [(20, ("Card 1", "1", "2")), (30, ("Variable", "TMAX\nor TMIN", "RATIO")),
+                                  (20, ("Type", "F", "F"))])
+    page.draw_line((187, 133), (215, 133))  # the bar of a fraction closes no cell
+    page.insert_text((76, 185), "Card 2. This card may be skipped.", fontsize=9)
+    grid = pdf2md.drawn_cells(page, rect + (0, 0, 0, 20), page.get_drawings())
+    assert sorted(" ".join(word[4] for word in cell) for cell in grid.cells.values()) == [
+        "1", "2", "Card 1", "F", "F", "RATIO", "TMAX or TMIN", "Type", "Variable"]
+    assert " ".join(word[4] for word in grid.outside) == "Card 2. This card may be skipped." and grid.closed
+    # The rows are those the rules cut, not the lines of the text.
+    assert pdf2md.grid_table(page, rect, page.get_drawings()) == "\n".join([
+        "|Card 1|1|2|", "|---|---|---|", "|Variable|TMAX<br>or TMIN|RATIO|", "|Type|F|F|"])
+    assert pdf2md.grid_table(page, rect + (0, 0, 0, 20), page.get_drawings()) is None  # a sentence would be lost
+    # Two rules frame a paragraph, they draw no table.
+    assert pdf2md.drawn_cells(page, pymupdf.Rect(70, 100, 125, 170), page.get_drawings()[:2]) is None
+    # Nor do the strokes of two radicals on a line, next to the bar of a framed example.
+    page = doc.new_page()
+    page.draw_rect(pymupdf.Rect(72, 80, 72.5, 300), color=None, fill=(0, 0, 0))
+    for x in (200, 280):
+        page.draw_line((x, 190), (x, 201))
+        page.draw_line((x, 190), (x + 40, 190))
+        page.insert_text((x - 50, 200), "C = ", fontsize=10)
+        page.insert_text((x + 4, 200), "23/3", fontsize=10)
+    assert not pdf2md.drawn_cells(page, pymupdf.Rect(80, 185, 400, 205), page.get_drawings()).closed
+    assert pdf2md.drawn_structure(page, [{"class": "text", "bbox": (80, 185, 400, 205)}], []) == []
+
+
+def test_a_card_of_one_row_is_written_as_its_rules_cut_it():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    # The last field is empty: the layout frames the words, and the card runs far past them.
+    ruled_card(page, 100, [(26, ("MID", "RO", "E or\nEA", ""))], widths=(60, 60, 60, 200))
+    stacked = "|MID<br>RO|E or<br>EA|\n|---|---|\n\n"
+    chunk = {"text": "Before.\n\n" + stacked + "After.", "page_boxes": [
+        {"index": 0, "class": "table", "bbox": (74, 104, 240, 122), "pos": (9, 9 + len(stacked))}]}
+    text, tables = pdf2md.separate_tables(page, chunk)
+    assert text == "Before.\n\n|MID|RO|E or<br>EA||\n|---|---|---|---|\n\nAfter."
+    assert [markdown for _, markdown, _ in tables] == ["|MID|RO|E or<br>EA||\n|---|---|---|---|"]
+    assert pdf2md.drawn_structure(page, [], tables) == []
+
+    def separated(raw):
+        chunk = {"text": raw, "page_boxes": [{"index": 0, "class": "table", "bbox": (74, 104, 240, 122),
+                                              "pos": (0, len(raw))}]}
+        return pdf2md.separate_tables(page, chunk)[0]
+
+    # The lines stay those the direct reading wrote, their style with them.
+    assert separated("|**MID**<br>RO|E or<br>_EA_|\n|---|---|\n\n") == "|**MID**|RO|E or<br>_EA_||\n|---|---|---|---|\n\n"
+    # A table already written as drawn is left alone; so is one a line of which the reading did not write.
+    for kept in ("|MID|RO|E or<br>EA||\n|---|---|---|---|\n\n", "|MID RO|E or<br>EA|\n|---|---|\n\n",
+                 "|MID<br>RO|$\\dot{E}$ or<br>EA|\n|---|---|\n\n"):
+        assert separated(kept) == kept
+
+
+def test_the_lines_of_a_column_the_rules_do_not_part_stay_rows():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    names, low, high = "Ftu\nFty\nFcy\nFsu", "35\n25\n24\n18", "50\n40\n20\n12"
+    values = ruled_card(page, 100, [(20, ("Basis", "A", "B")), (60, (names, low, high))])
+    assert pdf2md.grid_table(page, values, page.get_drawings()) == "\n".join([
+        "|Basis|A|B|", "|---|---|---|", "|Ftu|35|50|", "|Fty|25|40|", "|Fcy|24|20|", "|Fsu|18|12|"])
+    # The lines of a cell are parted as the direct reading parts them, a cut word left as cut.
+    cut = ruled_card(page, 300, [(20, ("Field", "Note", "Pages")), (40, ("Damp-\ning", "MIL-T-\n9046", "12-\n14"))])
+    assert pdf2md.grid_table(page, cut, page.get_drawings()) == "\n".join([
+        "|Field|Note|Pages|", "|---|---|---|", "|Damp-<br>ing|MIL-T-<br>9046|12-<br>14|"])
+    # Two values that stand apart under one heading are two columns the rules do not part.
+    wide = ruled_card(page, 500, [(20, ("Ratio", "Stress")), (20, ("3.55", "0.10          0.67"))], widths=(60, 160))
+    assert pdf2md.drawn_cells(page, wide, page.get_drawings()).closed
+    assert pdf2md.grid_table(page, wide, page.get_drawings()) is None
+
+
+def test_the_drawn_tables_the_conversion_does_not_give_as_drawn_are_counted():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    rows = [(20, ("Card 1", "1", "2")), (20, ("Variable", "TMAX", "RATIO"))]
+    card = ruled_card(page, 100, rows)
+    written = "|Card 1|1|2|\n|---|---|---|\n|Variable|TMAX|RATIO|"
+    glued = "|Card 1<br>Variable|1<br>TMAX|2<br>RATIO|\n|---|---|---|"
+    plot = ruled_card(page, 300, rows)
+    page.draw_line((80, 335), (220, 305))  # a curve over a grid: a figure, with its axes and its legend
+
+    def found(kind, rect, tables=()):
+        return pdf2md.drawn_structure(page, [{"class": kind, "bbox": tuple(rect)}], tables)
+
+    assert found("picture", card) == ["picture"] and found("text", card) == ["text"]
+    assert found("picture", plot) == [] and found("picture", pymupdf.Rect(70, 500, 300, 600)) == []
+    assert found("table", card, [(None, written, tuple(card))]) == []
+    assert found("table", card, [(None, glued, tuple(card))]) == ["cells"]
+    # The two column numbers above a cell that spans them are written "1–2".
+    assert found("table", card, [(None, "|Card 1|1–2|\n|---|---|\n|Variable|TMAX|\n||RATIO|", tuple(card))]) == []
+    assert found("table", card, [(None, "|Card 1|3–4|\n|---|---|\n|Variable|TMAX|\n||RATIO|", tuple(card))]) == ["cells"]
+    wide = ruled_card(page, 620, [(20, ("Card 2", "9", "10"))])
+    assert found("table", wide, [(None, "|Card 2|9–10|\n|---|---|", tuple(wide))]) == []
+    # A table of values that rules its columns and not its rows: each line is a row, as written.
+    values = ruled_card(page, 500, [(20, ("Basis", "A", "B")), (60, ("Ftu\nFty\nFcy\nFsu", "35\n25\n24\n18", "50\n40\n20\n12"))])
+    body = "".join(f"\n|{name}|{a}|{b}|" for name, a, b in zip("Ftu Fty Fcy Fsu".split(), (35, 25, 24, 18), (50, 40, 20, 12)))
+    assert found("table", values, [(None, "|Basis|A|B|\n|---|---|---|" + body, tuple(values))]) == []
+    assert found("table", values, [(None, "|Basis|A|B|\n|---|---|---|" + body.replace("|35|50|", "|35 50||"), tuple(values))]) == ["cells"]
+    report = pdf2md.Report(pathlib.Path("x"), structure=[(7, "picture"), (7, "picture"), (9, "cells"), (8, "picture")])
+    assert report.lines()[2:] == ["Drawn tables left as pictures, their cells not converted: 3 on p. 7-8",
+                                  "Tables whose written cells are not the drawn ones: 1 on p. 9"]
 
 
 def test_a_formula_reading_that_lacks_what_the_pdf_prints_is_noted():
@@ -4474,3 +4606,595 @@ def test_altered_table_readings_have_zero_fallback_rows():
         assert pdf2md.table_refusal(native, read), case
         assert pdf2md.rows_with_formulas(native, read) == (
             native, 0, collections.Counter()), case
+
+
+def scans(path, count):
+    """A PDF of `count` pages without text, each a different image: as many readings to ask."""
+    doc = pymupdf.open()
+    for number in range(count):
+        page = doc.new_page()
+        picture = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 40), False)
+        picture.clear_with(30 + 30 * number)
+        page.insert_image(page.rect, pixmap=picture)
+    doc.save(path)
+
+
+def test_readings_asked_ahead_are_under_way_together_and_give_the_same_notes(tmp_path):
+    import hashlib
+    import threading
+
+    pdf = tmp_path / "scan.pdf"
+    scans(pdf, 6)
+
+    def reads(model, png):
+        return f"Page whose image is {hashlib.sha256(png).hexdigest()[:12]}.", False
+
+    together = threading.Barrier(3)
+
+    def waits_for_two_others(model, png):
+        # Gets through only while three readings are under way: one after the other, it times out.
+        together.wait(timeout=30)
+        return reads(model, png)
+
+    one, three = tmp_path / "one", tmp_path / "three"
+    pdf2md.convert(pdf, one, ocr=reads, log=lambda message: None)
+    ahead = pdf2md.Ahead(waits_for_two_others, 3)
+    report = pdf2md.convert(pdf, three, ocr=ahead, log=lambda message: None)
+    assert report.code == 0 and not ahead.asked
+    # The entry note is named after its folder; the pages are in the other one.
+    assert read(three)["0 - scan.md"] == read(one)["0 - scan.md"]
+    assert read(three)["three.md"] == read(one)["one.md"] and read(one)["0 - scan.md"].count("Page whose image") == 6
+
+
+def test_the_readings_asked_ahead_are_the_ones_the_page_then_asks(tmp_path):
+    def asked_by(make):
+        doc, page = make()
+        foreseen = [(png, kind) for png, kind in pdf2md.first_readings(doc[0], page, 150)]
+        calls = []
+
+        def ocr(model, png, kind=False):
+            calls.append((png, kind))
+            return {True: ("$$ v_r = \\frac{V}{V_0} $$", False), pdf2md.TABLE: (READ_TABLE, False)}.get(kind, ("Lu.", False))
+
+        pdf2md.read_with_models(doc, [page], pdf2md.MODELS, ocr, 150, lambda message: None)
+        return foreseen, calls
+
+    for make, kinds in ((formula_page, [True]), (table_page, [pdf2md.TABLE]),
+                        (lambda: table_page(reason="reading requested"), [False])):
+        foreseen, calls = asked_by(make)
+        assert foreseen == calls and [kind for _, kind in calls] == kinds
+    # A table left out of the reading is not asked ahead either.
+    doc, page = table_page()
+    assert list(pdf2md.first_readings(doc[0], page, 150, tables=False)) == []
+    # Without zones, the whole page.
+    doc, page = formula_page()
+    assert [kind for _, kind in pdf2md.first_readings(doc[0], page, 150, zones=False)] == [False]
+
+
+def test_a_reading_ahead_is_not_asked_twice_nor_when_the_cache_keeps_it(tmp_path):
+    pdf = tmp_path / "scan.pdf"
+    scans(pdf, 4)
+    calls = []
+
+    def reads(model, png):
+        calls.append(png)
+        return "Lu.", False
+
+    for out, expected in (("a", 4), ("b", 4)):  # the second conversion finds every reading in the cache
+        cached = pdf2md.Cached(pdf2md.Ahead(reads, 2), tmp_path / "cache", "hote")
+        assert pdf2md.ahead_of(cached) is cached.ocr and pdf2md.ahead_of(reads) is None
+        pdf2md.convert(pdf, tmp_path / out, ocr=cached, log=lambda message: None)
+        assert len(calls) == expected and len(set(calls)) == 4 and not cached.ocr.asked
+    assert cached.hits == 4 and not cached.ocr.started  # nothing to ask: no thread either
+
+
+def test_a_refused_key_stops_the_readings_asked_ahead_too(tmp_path):
+    pdf = tmp_path / "scan.pdf"
+    scans(pdf, 8)
+    calls = []
+
+    def refused(model, png):
+        calls.append(model)
+        raise PermissionError("HTTP 401: key refused")
+
+    ahead = pdf2md.Ahead(refused, 2)
+    report = pdf2md.convert(pdf, tmp_path / "sortie", ocr=ahead, log=lambda message: None)
+    # The pages under way were asked; none is after the refusal.
+    assert 1 <= len(calls) <= 2 and report.unread == list(range(1, 9)) and not ahead.asked
+    assert sum("HTTP 401" in note for _, note in report.notes) == 1
+
+
+def test_jobs_sets_the_readings_asked_at_once_from_the_command_line(tmp_path, monkeypatch, capsys):
+    pdf = tmp_path / "scan.pdf"
+    scans(pdf, 1)
+    readers = []
+
+    def convert(pdf, out, ocr=None, **kwargs):
+        readers.append(ocr)
+        return types.SimpleNamespace(out=out, lines=lambda: [], code=0)
+
+    monkeypatch.setattr(pdf2md, "convert", convert)
+    monkeypatch.setenv("PDF2MD_CACHE", str(tmp_path / "cache"))
+    assert pdf2md.main([str(pdf)]) == 0 and pdf2md.ahead_of(readers[-1]) is None
+    assert pdf2md.main([str(pdf), "--jobs", "4"]) == 0
+    assert isinstance(readers[-1], pdf2md.Cached) and pdf2md.ahead_of(readers[-1]).jobs == 4
+    assert pdf2md.main([str(pdf), "--jobs", "4", "--no-cache"]) == 0 and isinstance(readers[-1], pdf2md.Ahead)
+    assert pdf2md.main([str(pdf), "--jobs", "4", "--ocr", "no"]) == 0 and readers[-1] is None
+    with pytest.raises(SystemExit):
+        pdf2md.main([str(pdf), "--jobs", "0"])
+    assert "a positive integer is expected" in capsys.readouterr().err
+
+
+def ocr_reply(*pages):
+    """Mistral's answer to an OCR request: one Markdown per page."""
+    return 200, {}, {"pages": [{"index": index, "markdown": text, "images": []} for index, text in enumerate(pages)],
+                     "model": "mistral-ocr-4-1", "usage_info": {"pages_processed": len(pages)}}
+
+
+def test_a_mistral_ocr_model_is_asked_at_its_own_address_with_the_image_alone():
+    server, url, received = serve_api([ocr_reply("$$\nv_r = \\frac{V}{V_0}\n$$"), ocr_reply("Lu.", "Suite."), (200, {}, {})])
+    try:
+        formula = pdf2md.ask_api(url, "secret", "mistral-ocr-latest", b"png", timeout=10, formula=True)
+        assert formula == ("$$\nv_r = \\frac{V}{V_0}\n$$", False)
+        assert pdf2md.block_formula(formula[0]) == r"$$v_r = \frac{V}{V_0}$$"
+        assert pdf2md.ask_api(url, "secret", "mistral-ocr-2512", b"png", timeout=10) == ("Lu.\n\nSuite.", False)
+        # An answer without a page is an empty reading, which the conversion takes for an unread page.
+        assert pdf2md.ask_api(url, "secret", "mistral-ocr-latest", b"png", timeout=10) == ("", False)
+    finally:
+        server.shutdown()
+    path, headers, body = received[0]
+    assert path == "/v1/ocr" and headers["Authorization"] == "Bearer secret"
+    # No prompt, and none of the fields of a conversation: this address refuses what it does not know.
+    assert body == {"model": "mistral-ocr-latest",
+                    "document": {"type": "image_url", "image_url": "data:image/png;base64,cG5n"}}
+    # Another model of the same service is asked as any OpenAI-compatible one.
+    server, url, received = serve_api([api_reply("Lu.")])
+    try:
+        assert pdf2md.ask_api(url, "secret", "mistral-small-latest", b"png", timeout=10) == ("Lu.", False)
+    finally:
+        server.shutdown()
+    assert received[0][0] == "/v1/chat/completions"
+
+
+def test_the_reasons_mistral_gives_are_said_and_a_refused_key_stops_the_reading(monkeypatch):
+    monkeypatch.setattr(pdf2md.time, "sleep", lambda seconds: None)
+    for reply, kind, said in [
+        ((401, {}, {"message": "Unauthorized", "request_id": "abc"}), PermissionError, "HTTP 401: Unauthorized"),
+        ((422, {}, {"detail": [{"loc": ["body", "document"], "msg": "Input should be a valid document"}]}),
+         RuntimeError, "Input should be a valid document"),
+        ((429, {}, {"message": "Requests rate limit exceeded"}), PermissionError, "HTTP 429: Requests rate limit exceeded"),
+    ]:
+        server, url, received = serve_api([reply])
+        try:
+            with pytest.raises(kind, match=re.escape(said)):
+                pdf2md.ask_api(url, "secret", "mistral-ocr-latest", b"png", timeout=10)
+        finally:
+            server.shutdown()
+        assert len(received) == (pdf2md.API_TRIES if reply[0] == 429 else 1)
+
+
+def test_mistral_needs_no_model_named_and_reads_its_key_from_the_environment():
+    key = {"MISTRAL_API_KEY": "secret"}
+    ocr, models, notice = reader_for("api", "mistral", environ=key)
+    assert ocr and models == {"formulas": "mistral-ocr-latest", "scan": "mistral-ocr-latest"}
+    assert "api.mistral.ai" in notice and "secret" not in notice
+    assert "api.eu.mistral.ai" in reader_for("api", "Mistral-EU", environ=key)[2]
+    # A model named takes the place of the service's own, for the role it is named for or for both.
+    assert reader_for("api", "mistral", "scan_model", "mistral-ocr-2512", environ=key)[1] == {
+        "formulas": "mistral-ocr-2512", "scan": "mistral-ocr-2512"}
+    with pytest.raises(ValueError, match="MISTRAL_API_KEY"):
+        reader_for("api", "mistral")
+    # A service without a model of its own still asks for one.
+    with pytest.raises(ValueError, match="name the model"):
+        reader_for("api", "scaleway", environ={"SCW_SECRET_KEY": "secret"})
+    assert set(pdf2md.SERVICE_MODELS) <= set(pdf2md.SERVICES)
+
+
+def test_a_scan_is_read_through_mistral_ocr_and_its_image_links_leave_no_name(tmp_path):
+    pdf = tmp_path / "scan.pdf"
+    scans(pdf, 2)
+    server, url, received = serve_api([ocr_reply("![img-0.jpeg](img-0.jpeg)\n\nFigure 1: a disk.\n\n$$a = b$$"),
+                                       ocr_reply("![image](image_1.png)\n\nSecond page.")])
+    try:
+        report = pdf2md.convert(pdf, tmp_path / "sortie", log=lambda message: None,
+                                models={"formulas": "mistral-ocr-latest", "scan": "mistral-ocr-latest"},
+                                ocr=lambda model, png, formula=False: pdf2md.ask_api(url, "secret", model, png, 10, formula))
+    finally:
+        server.shutdown()
+    text = read(tmp_path / "sortie")["0 - scan.md"]
+    assert report.code == 0 and [path for path, _, _ in received] == ["/v1/ocr", "/v1/ocr"]
+    assert "Figure 1: a disk." in text and "$$a = b$$" in text and "Second page." in text
+    assert "img-0" not in text and "image" not in text
+    assert sum("link to a missing figure removed" in note for _, note in report.notes) == 2
+
+
+def test_a_model_that_refuses_any_text_gets_the_image_alone():
+    server, url, received = serve_api([api_reply("Lu.")] * 4)
+    try:
+        for kind in (False, True, pdf2md.TABLE):
+            assert pdf2md.ask_api(url, "secret", "lightonocr-3-0.8b", b"png", timeout=10, formula=kind) == ("Lu.", False)
+        pdf2md.ask_api(url, "secret", "maternion/LightOnOCR-3:4b", b"png", timeout=10)
+    finally:
+        server.shutdown()
+    contents = [body["messages"][0]["content"] for _, _, body in received]
+    assert all(content == [{"type": "image_url", "image_url": {"url": "data:image/png;base64,cG5n"}}]
+               for content in contents[:3])
+    # Ollama's build keeps the prompt it was measured with.
+    assert contents[3][0] == {"type": "text", "text": pdf2md.DEFAULT_PROMPT}
+
+
+def test_a_title_is_written_as_the_markdown_that_displays_it_letter_for_letter():
+    literal = pdf2md.literal
+    assert literal("*KEY_010/*KEY_NAME") == r"\*KEY_010/\*KEY_NAME"
+    # An underscore opens emphasis only at the edge of a word.
+    assert literal("_OPTION_ of KEY_NAME_") == r"\_OPTION\_ of KEY_NAME\_"
+    assert literal("Note] end [1], <option>, `code`, $5 and C:\\dir") == r"Note\] end \[1\], \<option>, \`code\`, \$5 and C:\dir"
+    assert literal("Chapter 2: Beta (β), 50 % & more") == "Chapter 2: Beta (β), 50 % & more"
+    # A backslash is doubled only where it would escape what follows it.
+    assert literal("ALE\\S-ALE and a\\*b, the end\\") == "ALE\\S-ALE and a\\\\\\*b, the end\\\\"
+    assert pdf2md.link("1 - a b.md", "*a* [b]") == r"[\*a\* \[b\]](1%20-%20a%20b.md)"
+
+
+def test_a_bookmark_with_asterisks_keeps_them_in_its_heading_and_in_the_contents(tmp_path):
+    pdf = tmp_path / "guide.pdf"
+    doc = pymupdf.open()
+    for title in ("*KEY_010/*KEY_NAME", "*KEY_020"):
+        page = doc.new_page()
+        page.insert_text((72, 90), title, fontsize=20)
+        page.insert_text((72, 130), BODY, fontsize=11)
+    doc.set_toc([[1, "*KEY_010/*KEY_NAME", 1], [2, "Remarks on *KEY_010", 1], [1, "*KEY_020", 2]])
+    doc.save(pdf)
+    report = pdf2md.convert(pdf, tmp_path / "sortie", ocr=None, log=lambda message: None)
+    notes = read(tmp_path / "sortie")
+    # The bookmarks are still found by their own title, and the files keep their names.
+    assert report.misplaced == [("Remarks on *KEY_010", 1)] and set(notes) == {
+        "1 - KEY_010 KEY_NAME.md", "2 - KEY_020.md", "sortie.md"}
+    assert notes["1 - KEY_010 KEY_NAME.md"].startswith("# \\*KEY_010/\\*KEY_NAME\n")
+    assert "\n## Remarks on \\*KEY_010\n" in notes["1 - KEY_010 KEY_NAME.md"]
+    assert "- [\\*KEY_010/\\*KEY_NAME](1%20-%20KEY_010%20KEY_NAME.md) — p. 1" in notes["sortie.md"]
+    assert "  - Remarks on \\*KEY_010 — p. 1" in notes["sortie.md"]
+
+
+def ranges_page(lines):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    for row, line in enumerate(lines):
+        page.insert_text((72, 100 + 14 * row), line, fontsize=11)
+    return doc
+
+
+def test_the_hyphen_of_two_numbers_parted_by_a_line_break_is_kept(tmp_path):
+    doc = ranges_page(["The sizing follows the invented standard XK 4410-",
+                       "7:2031, and the tables of its annex. See also pages 451-",
+                       "465 of the handbook, which is not 451465 pages long, and a hyphen-",
+                       "ated word that stays one word once the line is joined back."])
+    assert pdf2md.cut_ranges(doc[0].get_text("words")) == [("4410", "7"), ("451", "465")]
+    # The direct reading drops both hyphens, as it does that of the word.
+    read_as = ("the standard XK 44107:2031, and pages 451465 of the handbook, which is not 451465 pages long, "
+               "and a hyphenated word")
+    # The second number is printed whole elsewhere on the page: nothing says which is which.
+    assert pdf2md.restore_ranges(read_as, doc[0]) == read_as.replace("44107", "4410-7")
+    # The number of a formula set aside by `mended` is not a number of the text.
+    assert pdf2md.restore_ranges("see \x0044107\x00 and 44107", doc[0]) == "see \x0044107\x00 and 4410-7"
+    # The measure counts the two numbers apart: a reading that runs them together lacks both.
+    expected = pdf2md.pdf_words(doc[0], lambda x, y: True)
+    assert expected["4410"] == expected["7"] == expected["451"] == expected["465"] == expected["451465"] == 1
+    assert expected["hyphenated"] == 1 and "44107" not in expected
+
+    pdf = tmp_path / "guide.pdf"
+    doc.save(pdf)
+    report = pdf2md.convert(pdf, tmp_path / "sortie", ocr=None, log=lambda message: None)
+    text = read(tmp_path / "sortie")["0 - guide.md"]
+    assert "XK 4410-7:2031, and" in text and "a hyphenated word" in text
+    # The one left as read is named: the report no longer lets it through.
+    assert text.count("451465") == 2 and report.notes == [(1, "2 PDF word(s) missing from the converted text: 451 465")]
+
+
+def test_a_range_cut_at_a_line_break_and_printed_whole_elsewhere_is_restored(tmp_path):
+    doc = ranges_page(["Journal of Invented Mechanics, Vol. 64, pp. 451-465, (2019). The same",
+                       "paper is cited again below with its pages cut by the line: pp. 451-",
+                       "465, (2019), and nothing else on this page carries these numbers."])
+    read_as = "pp. 451-465, (2019). The same paper is cited again: pp. 451465, (2019), and"
+    assert pdf2md.restore_ranges(read_as, doc[0]) == read_as.replace("451465", "451-465")
+    # Without a number on both sides of the line break, the hyphen is the cut of a word.
+    doc = ranges_page(["The model K-", "465 and the pages 451-", "onwards are not ranges of numbers."])
+    assert pdf2md.cut_ranges(doc[0].get_text("words")) == []
+
+
+def test_the_tables_a_picture_holds_are_written_with_the_sentences_between_them():
+    def drawn(extra=None):
+        doc = pymupdf.open()
+        page = doc.new_page()
+        ruled_card(page, 100, [(26, ("MID", "RO", "E or\nEA", ""))], widths=(60, 60, 60, 200))
+        page.insert_text((70, 146), "Card 2. This card may be left", fontsize=9)
+        page.insert_text((70, 157), "blank.", fontsize=9)
+        ruled_card(page, 170, [(20, ("CMO", "CON1", "", ""))], widths=(60, 60, 60, 200))
+        if extra:
+            extra(page)
+        return page
+
+    def chunk(kind, raw):
+        return {"text": "Before.\n\n" + raw + "After.", "page_boxes": [
+            {"index": 3, "class": kind, "bbox": (68, 98, 300, 192), "pos": (9, 9 + len(raw))}]}
+
+    picture = ("![](images/p1-01.png)\n\n<!-- Start of picture text -->\nMID RO E or<br>EA<br>Card 2. This card may be left"
+               "<br>blank.<br>CMO CON1<br><!-- End of picture text -->\n\n")
+    written = ("|MID|RO|E or<br>EA||\n|---|---|---|---|\n\nCard 2. This card may be left blank.\n\n"
+               "|CMO|CON1|||\n|---|---|---|---|\n\n")
+    rewritten = []
+    text, tables = pdf2md.separate_tables(drawn(), chunk("picture", picture), rewritten)
+    assert text == "Before.\n\n\n" + written + "After."
+    assert rewritten == [3] and [markdown for _, markdown, _ in tables] == [
+        "|MID|RO|E or<br>EA||\n|---|---|---|---|", "|CMO|CON1|||\n|---|---|---|---|"]
+    # The same in a table the layout merged, which `split_table` does not part: a sentence is no table.
+    merged = "|MID RO E or|EA|\n|---|---|\n|Card 2. This card may be left blank.|CMO CON1|\n\n"
+    text, tables = pdf2md.separate_tables(drawn(), chunk("table", merged))
+    assert text == "Before.\n\n" + written + "After." and len(tables) == 2
+    # The layout often frames the sentence a second time, alone, and the reading writes it after
+    # the table: its words are that box's, and it comes back between the two cards.
+    cut = "|MID RO E or|EA|\n|---|---|\n|rd 2. This card may be left blank.|CMO CON1|\n\n"
+    sentence = "Card 2. This card may be left blank.\n\n"
+    twice = {"text": "Before.\n\n" + cut + sentence + "After.", "page_boxes": [
+        {"index": 3, "class": "table", "bbox": (80, 98, 300, 192), "pos": (9, 9 + len(cut))},
+        {"index": 4, "class": "text", "bbox": (68, 136, 200, 160), "pos": (9 + len(cut), 9 + len(cut) + len(sentence))}]}
+    text, tables = pdf2md.separate_tables(drawn(), twice)
+    assert text == "Before.\n\n" + written + "After." and len(tables) == 2
+    # The same in a paragraph, where the direct reading wrote the fields in a row.
+    plain = "MID RO E or EA Card 2. This card may be left blank. CMO CON1\n\n"
+    assert pdf2md.separate_tables(drawn(), chunk("text", plain))[0] == "Before.\n\n" + written + "After."
+    # A paragraph with a style the rules would not give back stays as read.
+    styled = "**MID** RO E or EA Card 2. This card may be left blank. CMO CON1\n\n"
+    assert pdf2md.separate_tables(drawn(), chunk("text", styled))[0] == "Before.\n\n" + styled + "After."
+    # A figure stays a picture: it has a curve. So does a picture with a word beside its table.
+    for extra in (lambda page: page.draw_circle((200, 150), 8),
+                  lambda page: page.insert_text((455, 115), "(a)", fontsize=9)):
+        rewritten = []
+        text, tables = pdf2md.separate_tables(drawn(extra), {**chunk("picture", picture), "page_boxes": [
+            {"index": 3, "class": "picture", "bbox": (68, 98, 480, 192), "pos": (9, 9 + len(picture))}]}, rewritten)
+        assert text == "Before.\n\n" + picture + "After." and not tables and not rewritten
+    # A picture of formulas shows them as they are set: it stays a picture.
+    page = drawn(lambda page: put(page, (266, 185), "α = β", size=9))
+    assert pdf2md.separate_tables(page, chunk("picture", picture))[0] == "Before.\n\n" + picture + "After."
+
+
+def test_what_stands_between_the_tables_of_a_zone_is_a_list_or_a_sentence_or_two():
+    def drawn(lines):
+        doc = pymupdf.open()
+        page = doc.new_page()
+        ruled_card(page, 100, [(20, ("MID", "RO", "E", ""))], widths=(60, 60, 60, 200))
+        for k, (name, text) in enumerate(lines):
+            page.insert_text((76, 146 + 12 * k), name, fontsize=9)
+            page.insert_text((200, 146 + 12 * k), text, fontsize=9)
+        return page
+
+    rect = pymupdf.Rect(68, 98, 452, 200)
+    # Names facing their descriptions, with no rule: a list, written as the two columns it is.
+    page = drawn([("VARIABLE", "DESCRIPTION"), ("MID", "Material identification, a unique num-"), ("", "ber"),
+                  ("RO", "Mass density")])
+    assert [(markdown, table) for _, markdown, table in pdf2md.ruled_parts(page, rect, page.get_drawings())] == [
+        ("|MID|RO|E||\n|---|---|---|---|", True),
+        ("|VARIABLE|DESCRIPTION|\n|---|---|\n|MID|Material identification, a unique number|\n|RO|Mass density|", True)]
+    # Lines that fill the width are sentences, and more than three of them are not known to be:
+    # the zone is left as the direct reading wrote it.
+    filled = [("This card is read when the option is set and the flag of the first card is not", ""),
+              ("zero. Leave it blank otherwise, in which case the defaults of the first card hold.", "")]
+    page = drawn(filled)
+    assert [markdown for _, markdown, table in pdf2md.ruled_parts(page, rect, page.get_drawings()) if not table] == [
+        "This card is read when the option is set and the flag of the first card is not zero. Leave it blank "
+        "otherwise, in which case the defaults of the first card hold."]
+    page = drawn(filled + filled)
+    assert pdf2md.ruled_parts(page, rect, page.get_drawings()) is None
+    # The words of a box of text that lies over the zone are that box's.
+    page = drawn(filled)
+    assert [markdown for _, markdown, _ in pdf2md.ruled_parts(page, rect, page.get_drawings(), [(68, 138, 452, 165)])] == [
+        "|MID|RO|E||\n|---|---|---|---|"]
+
+
+def test_a_header_parted_from_its_rows_by_a_double_rule_is_the_same_table():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    ruled_card(page, 100, [(20, ("Point", "Component", "Description"))], widths=(60, 80, 120))
+    ruled_card(page, 125, [(20, ("1", "Axial stress", "Total strain")), (30, ("3", "Shear stress", "Internal en-\nergy"))],
+               widths=(60, 80, 120))
+    rect = pymupdf.Rect(68, 98, 334, 177)
+    grid = pdf2md.drawn_cells(page, rect, page.get_drawings())
+    assert [markdown for _, _, markdown in pdf2md.grid_tables(grid)] == [
+        "|Point|Component|Description|\n|---|---|---|\n|1|Axial stress|Total strain|\n|3|Shear stress|Internal en-<br>ergy|"]
+    # Further apart, they are two tables; a word cut at the end of a line of its cell is whole again.
+    page = doc.new_page()
+    ruled_card(page, 100, [(20, ("MID", "RO", "E"))], widths=(60, 80, 120))
+    ruled_card(page, 140, [(30, ("CMO", "CON1", "Internal en-\nergy"))], widths=(60, 80, 120))
+    assert [markdown for _, markdown, _ in pdf2md.ruled_parts(page, pymupdf.Rect(68, 98, 334, 172), page.get_drawings())] == [
+        "|MID|RO|E|\n|---|---|---|", "|CMO|CON1|Internal energy|\n|---|---|---|"]
+
+
+def name_list_page():
+    """A list of names facing their descriptions, as a keyword manual sets it, and the boxes a
+    layout makes of it: the name in the box of its description or not, the options apart."""
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((90, 100), "VARIABLE", fontsize=10)
+    page.insert_text((300, 100), "DESCRIPTION", fontsize=10)
+    page.draw_line((180, 106), (540, 106))  # under the descriptions only
+    for x, y, text in ((100, 125, "MID"), (182, 125, "Material identification: a unique number or a label which"),
+                       (182, 137, "must be given."), (104, 160, "RO"), (182, 160, "Mass density"),
+                       (108, 185, "N"), (182, 185, "Coupling flag:"), (194, 200, "EQ.0: none,"),
+                       (194, 215, "EQ.1: coupled to the ellipsoid of this number, whatever"), (230, 227, "its sign."),
+                       (72, 260, "Remarks follow the list and fill the width of the page, as any paragraph does.")):
+        page.insert_text((x, y), text, fontsize=10)
+    old = ["**DESCRIPTION**\n\n", "VARIABLE DESCRIPTION MID Material identification: a unique number or a label which must be "
+           "given. RO Mass density\n\n", "N Coupling flag:\n\n", "- EQ.0: none,\n\n- EQ.1: coupled to the ellipsoid of this "
+           "number, whatever its sign.\n\n", "Remarks follow the list and fill the width of the page, as any paragraph does.\n\n"]
+    frames = [("section-header", (296, 90, 370, 104)), ("text", (85, 88, 460, 165)), ("text", (100, 176, 250, 189)),
+              ("list-item", (190, 191, 440, 231)), ("text", (70, 250, 440, 264))]
+    boxes, at = [], 0
+    for index, ((kind, bbox), written) in enumerate(zip(frames, old)):
+        boxes.append({"index": index, "class": kind, "bbox": bbox, "pos": (at, at + len(written))})
+        at += len(written)
+    return page, {"text": "".join(old), "page_boxes": boxes}
+
+
+def test_a_list_of_names_is_known_by_its_headings_its_rule_and_its_two_columns():
+    page, chunk = name_list_page()
+    (members, rows), = pdf2md.name_lists(page, chunk["page_boxes"])
+    assert [box["index"] for box in members] == [0, 1, 2, 3]
+
+    def words(rect):
+        return " ".join(word[4] for word in page.get_text("words") if pdf2md.in_boxes(word, [tuple(rect)]))
+
+    assert [(name and words(name), [words(piece) for piece in pieces]) for name, pieces in rows] == [
+        ("VARIABLE", ["DESCRIPTION"]),
+        ("MID", ["Material identification: a unique number or a label which must be given."]),
+        ("RO", ["Mass density"]),
+        ("N", ["Coupling flag:", "EQ.0: none,", "EQ.1: coupled to the ellipsoid of this number, whatever its sign."])]
+    # Not a list: one name only; a rule under both headings (a table's); a box of the layout
+    # that is not text; headings over a paragraph that fills the width.
+    boxes = chunk["page_boxes"]
+    assert pdf2md.name_lists(page, [{**box, "class": "table"} if box["index"] == 1 else box for box in boxes]) == []
+    assert pdf2md.name_lists(page, [box for box in boxes if box["index"] != 1] + [
+        {"index": 1, "class": "text", "bbox": (85, 88, 460, 140), "pos": (0, 0)},
+        {"index": 5, "class": "picture", "bbox": (85, 150, 460, 165), "pos": (0, 0)}]) == []
+    page.draw_line((80, 107), (540, 107))
+    assert len(pdf2md.name_lists(page, boxes)) == 1  # the rule under the descriptions is still there
+    doc = pymupdf.open()
+    other = doc.new_page()
+    other.insert_text((90, 100), "VARIABLE", fontsize=10)
+    other.insert_text((300, 100), "DESCRIPTION", fontsize=10)
+    other.draw_line((80, 106), (540, 106))
+    other.insert_text((100, 125), "MID", fontsize=10)
+    other.insert_text((182, 125), "Material identification", fontsize=10)
+    other.insert_text((104, 140), "RO", fontsize=10)
+    other.insert_text((182, 140), "Mass density", fontsize=10)
+    assert pdf2md.name_lists(other, [{"index": 0, "class": "text", "bbox": (80, 88, 460, 145), "pos": (0, 0)}]) == []
+
+
+def test_a_list_of_names_is_written_as_a_table_its_options_one_to_a_line():
+    page, chunk = name_list_page()
+    text, boxes = pdf2md.set_name_lists(page, chunk)
+    # One box of text for each name and each paragraph, as the renderer writes it; the rest is untouched.
+    assert text.replace(" \n", "\n") == ("VARIABLE\n\nDESCRIPTION\n\nMID\n\nMaterial identification: a unique number or a label which must be given.\n\n"
+                    "RO\n\nMass density\n\nN\n\nCoupling flag:\n\nEQ.0: none,\n\nEQ.1: coupled to the ellipsoid of this number, "
+                    "whatever its sign.\n\nRemarks follow the list and fill the width of the page, as any paragraph does.\n\n")
+    assert [text[slice(*box["pos"])] for box in boxes if "list" not in box] == [
+        "Remarks follow the list and fill the width of the page, as any paragraph does.\n\n"]
+    assert all(box["class"] == "text" for box in boxes)
+    text, boxes = pdf2md.write_name_lists(text, boxes)
+    assert text.replace(" \n", "\n") == ("|VARIABLE|DESCRIPTION|\n|---|---|\n"
+                    "|MID|Material identification: a unique number or a label which must be given.|\n|RO|Mass density|\n"
+                    "|N|Coupling flag:<br>EQ.0: none,<br>EQ.1: coupled to the ellipsoid of this number, whatever its sign.|\n\n"
+                    "Remarks follow the list and fill the width of the page, as any paragraph does.\n\n")
+    assert sorted((box["class"], text[slice(*box["pos"])][:9]) for box in boxes) == [
+        ("name-list", "|VARIABLE"), ("text", "Remarks f")]
+    # A page without such a list comes back as it is.
+    plain = {"text": "Remarks.\n\n", "page_boxes": [{"index": 0, "class": "text", "bbox": (70, 250, 440, 264), "pos": (0, 10)}]}
+    assert pdf2md.set_name_lists(page, plain) == (plain["text"], plain["page_boxes"])
+    assert pdf2md.write_name_lists(plain["text"], plain["page_boxes"]) == (plain["text"], plain["page_boxes"])
+
+
+def test_a_bar_in_a_cell_of_a_list_is_no_column_boundary():
+    assert pdf2md.list_cell("For |CMO| = 2.0, the\nnode with this ID.\n\n") == r"For \|CMO\| = 2.0, the node with this ID."
+    # In a formula an escaped bar would be the double bar of a norm.
+    assert pdf2md.list_cell(r"plane number, $|n|$, or $\|x\|$ and $|\alpha|+|b|$") == (
+        r"plane number, $\vert n\vert$, or $\Vert x\Vert$ and $\vert\alpha\vert+\vert b\vert$")
+    assert pdf2md.list_cell("costs \\$5 | each") == "costs \\$5 \\| each"
+    assert pdf2md.list_cell("```\nMID\n```\n\n") == "`MID`" and pdf2md.list_cell("> lifted\n\n") == "lifted"
+
+
+def test_an_index_stays_on_its_line_and_a_name_may_run_over_two_lines():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((90, 100), "VARIABLE", fontsize=10)
+    page.insert_text((300, 100), "DESCRIPTION", fontsize=10)
+    page.draw_line((180, 106), (540, 106))
+    for x, y, text, size in ((100, 125, "FPC", 10), (182, 125, "Unconfined strength f", 10), (279, 128, "c", 6),
+                             (279, 120, "2", 6), (286, 125, "of the concrete", 10),
+                             (92, 150, "A, B0, GAM-", 10), (182, 150, "Parameters of the model of fracture, which the rate", 10),
+                             (96, 162, "MA, C, N", 10), (182, 162, "of strain changes.", 10),
+                             (104, 187, "RO", 10), (182, 187, "Mass density", 10), (104, 199, "E", 10), (182, 199, "Modulus", 10)):
+        page.insert_text((x, y), text, fontsize=size)
+    boxes = [{"index": 0, "class": "text", "bbox": (85, 88, 460, 205), "pos": (0, 0)}]
+    (members, rows), = pdf2md.name_lists(page, boxes)
+
+    def words(rect):
+        return " ".join(word[4] for word in page.get_text("words") if pdf2md.in_boxes(word, [tuple(rect)]))
+
+    # The index and the exponent are of the line of their letter, not two lines of their own;
+    # "MA, C, N" ends the name "GAM-" began, where "E" under "RO" is another name.
+    assert [(words(name), len(pieces)) for name, pieces in rows] == [
+        ("VARIABLE", 1), ("FPC", 1), ("A, B0, GAM- MA, C, N", 1), ("RO", 1), ("E", 1)]
+    assert sorted(words(rows[1][1][0]).split()) == sorted("Unconfined strength f c 2 of the concrete".split())
+
+
+def test_a_formula_alone_in_a_cell_is_read_with_the_size_of_the_text_of_its_list():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    math_fonts(page)
+    set_text(page, 90, 100, "VARIABLE")
+    set_text(page, 300, 100, "DESCRIPTION")
+    page.draw_line((180, 106), (540, 106))
+    set_text(page, 100, 125, "EU")
+    set_text(page, 182, 125, "The modulus kept when the load comes off, a share of the first one:")
+    x = set_text(page, 220, 143, "E", font="MI")
+    x = set_text(page, x, 145, "unload", 7)
+    x = set_text(page, x, 143, " = ", font="MR")
+    x = set_text(page, x, 143, "c", font="MI")
+    x = set_text(page, x, 145, "fac", 7)
+    set_text(page, x, 143, "E", font="MI")
+    set_text(page, 104, 168, "RO")
+    set_text(page, 182, 168, "Mass density of the material, in the units of the model, whatever they")
+    set_text(page, 182, 180, "are.")
+    old = ("VARIABLE DESCRIPTION EU The modulus kept when the load comes off, a share of the first one: "
+           "_E_ unload = _c_ fac _E_ RO Mass density of the material, in the units of the model, whatever they are.\n\n")
+    chunk = {"text": old, "page_boxes": [{"index": 0, "class": "text", "bbox": (85, 88, 520, 185), "pos": (0, len(old))}]}
+    text, boxes = pdf2md.set_name_lists(page, chunk)
+    assert [text[slice(*box["pos"])].strip() for box in boxes] == [
+        "VARIABLE", "DESCRIPTION", "EU", "The modulus kept when the load comes off, a share of the first one:",
+        "_E_ unload = _c_ fac _E_", "RO", "Mass density of the material, in the units of the model, whatever they are."]
+    assert boxes[4]["around"] != boxes[4]["bbox"]
+    # Alone, the line has more small letters than others, and its indices are not known as
+    # such; the column of the descriptions gives the size of the text.
+    written = pdf2md.inline_formulas(page, {"text": text, "page_boxes": boxes})[0]
+    assert "$E_{\\text{unload}}=c_{\\text{fac}}E$" in written and "$" not in written.replace("$E_{\\text{unload}}=c_{\\text{fac}}E$", "")
+    alone = [{key: value for key, value in box.items() if key != "around"} for box in boxes]
+    assert "_{\\text{unload}}" not in pdf2md.inline_formulas(page, {"text": text, "page_boxes": alone})[0]
+    table = pdf2md.write_name_lists(written, pdf2md.inline_formulas(page, {"text": text, "page_boxes": boxes})[1])[0]
+    assert "|EU|The modulus kept when the load comes off, a share of the first one:<br>$E_{\\text{unload}}=c_{\\text{fac}}E$|" in table.replace(" |", "|")
+
+
+def test_a_formula_is_delimited_so_that_a_markdown_reader_takes_it_for_one():
+    # A bracket the text opened is closed by the text, not inside the formula.
+    assert pdf2md.delimited("in units of [time $]^{-1}$. See") == "in units of [time]$^{-1}$. See"
+    assert pdf2md.delimited("a flux in [length $]^{3}/$ ([length $]^{2}$ [time])") == "a flux in [length]$^{3}/$ ([length]$^{2}$ [time])"
+    assert pdf2md.delimited("x [b $c$ d] z") == "x [b $c$ d] z"
+    # A star of the text would pair with the star of a formula: the formula writes "\ast".
+    assert pdf2md.delimited(r"the “*” mark, then $\dot{e}^{*}$ and $a*b$") == r"the “*” mark, then $\dot{e}^{\ast}$ and $a\ast b$"
+    assert pdf2md.delimited(r"the note $\text{a*b}*c$") == r"the note $\text{a*b}\ast c$"
+    # An underscore inside a word would pair with the one of an index: it is escaped where
+    # there is one, and only there; an emphasis, code and an address keep theirs.
+    assert (pdf2md.delimited(r"on CARD_ONE_TWO (and the $a_{i}$): see _this_, `A_B` and https://x.y/a_b")
+            == r"on CARD\_ONE\_TWO (and the $a_{i}$): see _this_, `A_B` and https://x.y/a_b")
+    assert pdf2md.delimited("on CARD_ONE_TWO (and the $a$): bare") == "on CARD_ONE_TWO (and the $a$): bare"
+    assert pdf2md.delimited("first CARD_ONE line\nthen $x_{1}$\n\nnext CARD_ONE") == "first CARD\\_ONE line\nthen $x_{1}$\n\nnext CARD_ONE"
+    # In a table, cell by cell.
+    assert pdf2md.delimited("|CARD_ONE|the $a_{i}$ of CARD_ONE|see CARD_ONE|") == r"|CARD_ONE|the $a_{i}$ of CARD\_ONE|see CARD_ONE|"
+    # Code, a displayed formula and the text of a picture are left as they are.
+    for text in ("```\n$ A_B is $x_{i}*y$\n```", "$$a_{i}*b$$",
+                 "<!-- Start of picture text -->\nA_B $x_{i}*y$<br><!-- End of picture text -->"):
+        assert pdf2md.delimited(text) == text
+
+
+def test_a_formula_a_model_writes_with_a_space_inside_its_dollars_loses_it():
+    clean = pdf2md.clean_model_output
+    assert clean(r"| $ \alpha_{11} $ | $ L $ | $x$ | $12.5 $ |") == r"| $\alpha_{11}$ | $L$ | $x$ | $12.5$ |"
+    assert clean(r"$ \text{two words} + a_{1} $") == r"$\text{two words} + a_{1}$"
+    # Words between two dollars are no formula: prices, the comment marks of a data set, a lone brace.
+    for text in ("costs $ 5 and $ 6", "$ node set of the part $", "$ { $", "$ node set $ and more"):
+        assert clean(text) == text
+    assert clean("$ node set $ and $ a = b $") == "$ node set $ and $a = b$"
+
+
+def test_a_title_is_found_in_a_line_whose_underscores_are_escaped():
+    text = pdf2md.delimited("*CARD_ONE_TWO — The law of the $a_{i}$ is given here.\n\nMore.")
+    assert text.startswith(r"*CARD\_ONE\_TWO — The law")
+    lines, missing = pdf2md.mark_headings(text, [(0, "*CARD_ONE_TWO")])
+    assert missing == [] and lines[0] == 0 and lines[1].startswith(r"*CARD\_ONE\_TWO — The law")

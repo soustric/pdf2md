@@ -1,0 +1,198 @@
+[English version](details.md)
+
+# pdf2md en détail
+
+[`README.fr.md`](../README.fr.md) dit ce que fait pdf2md et comment le lancer. Cette page donne
+chacune des règles qu'il applique, avec ses limites.
+
+## Ce que la lecture directe répare
+
+- `<!-- p. 78 -->` repère chaque page du PDF, pour retrouver l'original. Quand une phrase
+  court d'une page à la suivante, le repère termine la ligne qu'il coupe, pour que le
+  paragraphe reste entier.
+- Un paragraphe que la mise en page a coupé en deux au sein d'une page, là où une ligne porte
+  des signes plus hauts comme les flèches des vecteurs, est recollé quand sa première partie
+  s'arrête sans finir sa phrase et que la seconde continue par une minuscule, juste en dessous.
+- Les mots qu'une justification serrée a collés (« asimultaneouspair » : un PDF produit par
+  TeX n'écrit pas d'espace, il décale seulement le mot suivant) sont séparés là où le PDF
+  laisse un écart entre eux.
+- Le texte qui suit un indice placé plus bas en début de ligne (« D » puis « AB ») est marqué
+  en exposant par MuPDF, et la lecture directe en colle les mots
+  (« <sup>becausethesetwovectorshavedifferentdirections</sup> »). Composé aussi grand que le
+  texte de la page et sur la ligne de base de sa ligne, il redevient du texte, avec les espaces
+  du PDF. Un vrai exposant est plus petit, et le reste.
+- Une formule composée dans un paragraphe en police mathématique (STIX, celles de TeX,
+  MathTime…) est écrite en LaTeX entre dollars, reconstruite d'après les caractères et les
+  traits du PDF : indices et exposants, accents (la flèche d'un vecteur, une barre, un point),
+  fractions et racines, lettres grecques et styles des alphabets mathématiques, comme
+  `$\vec{\mathbf{D}}_{AB}$` ou `$\bar{v}=\frac{\Delta x}{\Delta t}$`. Une lettre dans l'italique
+  du texte qui porte un indice en est une aussi, dans un paragraphe qui contient une police
+  mathématique (`$\frac{1}{2}m_{1}v_{1}^{2}$`). Un nombre ou une lettre grecque seuls restent du
+  texte, un signe dollar du texte est échappé (`\$5`), et une formule qui laisserait dans le
+  texte un de ses caractères reste du texte, telle que le PDF la donne.
+- Une formule est délimitée de façon qu'un lecteur Markdown la prenne pour une formule. Du
+  LaTeX valide entre deux dollars ne suffit pas à Obsidian, et chacun de ces cas a été
+  contrôlé sur son rendu : une formule qui ferme un crochet ouvert par le texte
+  (« [time]⁻¹ » lu `[time $]^{-1}$`) rend le crochet au texte, `[time]$^{-1}$` ; une formule
+  en ligne écrit son étoile `\ast`, le même signe, car une étoile du texte s'apparierait avec
+  elle comme les deux marques d'un italique ; un tiret bas à l'intérieur d'un mot
+  (« INITIAL_STRESS ») s'apparie de même avec celui d'un indice : dans un paragraphe, ou une
+  case de tableau, qui porte une formule à indice, les tirets bas à l'intérieur des mots du
+  texte sont échappés (`INITIAL\_STRESS`). Partout ailleurs ils restent nus : une recherche
+  lit le fichier, pas ce qu'il affiche, et « MAT_024 » se retrouve tel qu'on le tape — mais
+  pas dans ces paragraphes-là. Une formule qu'un modèle écrit avec une espace à l'intérieur
+  de ses dollars (`$ \alpha_{11} $`) perd cette espace, quand ce qui se trouve entre eux est
+  une formule et non des mots. Le code, les formules hors ligne et le texte des images sont
+  laissés tels quels.
+- Un trait bas que LaTeX dessine comme un filet et non comme un caractère, et que la lecture
+  directe prend pour un barré (« linear ~~e~~ lastic »), est rétabli : « linear_elastic ».
+- Le tiret entre deux nombres qu'un saut de ligne sépare (« pp. 451- » puis « 465 ») n'est pas
+  la césure d'un mot : la lecture directe le supprime (« 451465 »), il est remis. Quand la page
+  imprime aussi ailleurs le nombre collé en entier, rien ne dit lequel est lequel : le texte
+  reste tel qu'il a été lu, et le compte rendu signale les deux nombres comme manquants.
+- Le titre d'un signet est écrit de façon à s'afficher lettre pour lettre :
+  « *KEY_010/*KEY_NAME » garde ses astérisques, dans son titre et dans le sommaire, au lieu de
+  passer en italique.
+- Un titre composé en tête de son paragraphe (« 4.1.7 OBSOLETE ALLOYS – Table 4.1.7
+  includes… ») reçoit son signet juste avant ce paragraphe, qui reste entier.
+- Les en-têtes et pieds de page courants conservent les règles éprouvées : récurrence exacte sur
+  au moins trois pages, nombre suivant la page du PDF avec le même décalage sur au moins trois
+  pages, numéros de page et nom de la section en cours. Les folios explicites non linéaires en
+  marge sont aussi reconnus. Les lignes numérotées retirées par la règle de décalage sont signalées
+  pour relecture, sans liste de mots interdits. Chaque occurrence est consignée dans `report.json`
+  avec `--review` ; les résumés Markdown sont groupés par raison, sans note par page.
+- Les listings de code (le texte en police à chasse fixe) restent dans des blocs de code,
+  ligne à ligne, même là où la mise en page a pris certaines de leurs lignes pour des
+  éléments de liste.
+- Dans un tableau, les mots que la lecture directe colle (« seeRemark »), coupe à une colonne
+  (« |Card 2.T|his card is r|equired.| ») ou laisse coupés en fin de ligne d'une cellule sont
+  réparés d'après les mots que le PDF y donne. Une ligne dont les cellules tiennent sur
+  plusieurs lignes est refaite d'après les lignes du PDF qui la composent : une phrase dans une
+  cellule, une ligne de valeurs dans ses colonnes. Une valeur centrée sur deux colonnes et
+  coupée à leur frontière (« |6|.5| ») est recollée dans la première.
+
+## Le recours aux modèles
+
+- **Les formules** sont découpées et lues une à une. Si l'une d'elles reste illisible, c'est
+  la page entière qui est confiée au modèle. Une lecture à laquelle manquent des mots, des
+  chiffres ou des symboles (lettres grecques, primes, points, barres, dérivées partielles, signes) que le PDF
+  imprime dans la zone de la formule (un terme ou une ligne perdus, une lettre mal lue, un
+  tableau pris pour une formule) est refaite à 150 dpi, puis à 400 dpi, et la lecture à
+  laquelle il manque le moins est gardée ; si quelque chose manque encore, elle est signalée
+  pour relecture, dans le compte rendu et par un commentaire `<!-- pdf2md: … -->` placé juste
+  avant la formule, qui dit combien des chiffres imprimés manquent. Ce que le PDF imprime à côté
+  d'une formule, dans la même zone, reste celui du PDF : une étiquette (« where »,
+  « EQ.0.0: ») omise par le modèle est remise, et une phrase qu'il a écrite dans la formule
+  en lettres collées est rendue avec les mots du PDF. Une ligne de texte que la page donne
+  déjà n'est ni cherchée dans la lecture, ni répétée dedans ; entre deux formules que la mise
+  en page a réunies, elle revient entre elles. Une ligne de texte que la mise en page a prise
+  pour une formule (« EQ.2.0: Linear hardening ») reste celle du PDF, sans modèle. Une lecture qui perd encore une phrase fait lire la page entière.
+- **Les tableaux à formules** sont relus par le modèle des formules : une lettre grecque
+  voisine d'un opérateur ou composée en italique compte, pas celle qui nomme une grandeur
+  (ω pour une masse volumique dans un tableau de valeurs). Sa lecture ne remplace
+  le tableau du PDF que si elle en garde la forme, tous les nombres, au moins 90 % des mots
+  et un alignement démontrable des lignes et colonnes. Une permutation prouvée, une alternative
+  spatiale ambiguë et un contenu de cellule ou une notation incompatibles empêchent la lecture
+  entière de remplacer le PDF, avec des notes distinctes. Seuls les deux refus spatiaux invalident
+  toutes les lignes de repli ; les cellules incompatibles sont refusées individuellement. À défaut,
+  ses lignes à formules remplacent celles du PDF une à une, chacune repérée par une clé normalisée
+  unique de première cellule, ou de seconde cellule si la première est vide dans les deux lectures.
+  Elle doit avoir autant de cellules et garder les mots de sa ligne. Une ligne cache qui fusionne
+  une ligne native et sa continuation à première cellule vide remplace les deux seulement si leurs
+  cellules combinées passent les mêmes contrôles ; sinon les contrôles ordinaires ligne par ligne
+  s'appliquent, sans dupliquer la continuation aplatie. La prose ajoutée, les commandes inconnues
+  et les changements d'opérateurs reconnus sont refusés. Les apostrophes de prose appariées, les
+  signes de relation pleine chasse, les césures de fin de ligne démontrées et les écritures reconnues
+  `\circ`, `\dots`, `\ln` et `\sin` sont comparées par leur
+  sens, sans masquer une prime ailleurs dans la cellule. Un tiret demi-cadratin en exposant natif
+  compte comme une barre et n'est canonisé que si l'autre lecture porte le `\bar`/`\overline`
+  correspondant ; les exposants `-` et `−` ne sont pas réparés. Un en-tête majuscule tronqué n'est complété
+  que dans la ligne d'en-tête, avec un suffixe exact, un préfixe de une ou deux majuscules et des
+  mots du PDF qui contiennent le mot complété mais pas le fragment tronqué ; sans ce témoin du
+  compteur PDF, la complétion reste refusée. Ce contrôle ne prouve pas toute la sémantique LaTeX
+  et ne corrige pas globalement l'orthographe : les compteurs de symboles n'établissent pas l'ordre
+  des opérateurs, et les structures de fractions ou de mise en page hors des contrôles reconnus
+  restent une limite de relecture, pas une garantie de fidélité.
+- **Les tableaux que la mise en page a réunis** sont séparés d'après les filets de la page,
+  sans modèle.
+- **Un tableau dessiné avec des filets** que la lecture directe n'écrit pas case pour case est
+  réécrit comme ses filets le découpent : une rangée est ce que les filets ferment, quelles
+  que soient ses lignes de texte (« ALIAS or » au-dessus de « RE » est une seule case d'une
+  carte de mots-clés), et une carte d'une rangée est un tableau d'une rangée, champs vides
+  compris. Seul le découpage change : chaque ligne d'une case reste celle que la lecture
+  directe a écrite, avec son gras et ses indices, et un tableau dont elle n'a pas écrit une
+  ligne (une formule mise en LaTeX, des mots collés) est laissé tel que lu. Là où les lignes
+  de plusieurs cases d'une rangée tombent sur les mêmes lignes, dans une grille qui ne trace
+  aucune rangée ou sur quatre lignes et plus qui tiennent l'essentiel du tableau, chaque ligne
+  reste une rangée : un tableau de valeurs qui n'a de filets que sur ses côtés se lit comme
+  avant. Une grille où des mots s'écartent dans une case comme le font des colonnes n'est pas
+  le tableau, et rien n'en est tiré.
+- **Les tableaux que la mise en page a pris pour une image ou un paragraphe, ou fusionnés avec
+  ce qui les sépare** : là où des filets dessinent des cases fermées dans une telle zone, elle
+  est écrite partie par partie, de haut en bas : chaque tableau d'après ses filets, une liste
+  de noms face à leurs descriptions en deux colonnes, une phrase entre deux tableaux (« Card 2.
+  The flag of the first card calls for this one. ») en paragraphe. Les mots viennent du PDF,
+  donc la réécriture n'est gardée que si elle n'en perd pas plus que la lecture directe une
+  fois son tableau réparé, et aucun nombre — pour une image, dont le contrôle ne compte pas le
+  texte autrement, pas un seul mot — et les mots de la zone sont alors comptés comme ceux de
+  n'importe quel tableau. Des rangées distantes de moins de 8 points sont un seul tableau : un
+  en-tête séparé de ses rangées par un double filet reste avec elles. Quand
+  la mise en page encadre aussi la phrase seule, ses mots sont ceux de cette boîte : le
+  paragraphe que la lecture a écrit après le tableau revient entre les deux tableaux. Restent
+  tels quels : une figure (elle a une courbe ou un trait oblique), une image dont les cases
+  portent des formules (l'image les montre telles qu'elles sont composées), une zone que la
+  lecture a écrite avec du gras, des indices, un lien ou une formule (les filets ne les
+  rendraient pas), une zone où un mot se trouve à côté d'un tableau, dans aucune de ses cases,
+  ou qui porte plus de trois lignes de texte qui ne sont pas une liste. Le compte rendu les
+  compte toujours.
+- **Une liste de noms face à leurs descriptions**, composée en texte courant, est écrite en
+  tableau à deux colonnes : une rangée par nom, les paragraphes de sa description — ses
+  options — un par ligne (`<br>`). Elle est reconnue à son dessin, pas à ses mots : deux
+  en-têtes sur une ligne (« VARIABLE », « DESCRIPTION »), un filet sous le second seulement,
+  puis des lignes qui tiennent dans les deux colonnes, chaque nom seul à gauche du début du
+  filet. Elle s'arrête à la première ligne qui n'y tient pas (un paragraphe sur toute la
+  largeur, un mot seul qui ne termine aucun nom), et à la première que la mise en page range
+  dans un tableau, une image ou un titre ; une boîte de la mise en page est prise entière ou
+  la liste s'arrête avant elle. Chaque case est écrite comme l'est un paragraphe, à partir
+  des mêmes caractères, donc ses formules sont en LaTeX (la taille du texte, qui distingue un
+  indice d'une lettre, est lue dans toute la colonne : une case peut n'être qu'une formule) ;
+  une barre s'écrit `\vert` dans une formule et `\|` dans le texte, une barre nue fermerait
+  la case. Limites : à moins de deux
+  noms, pas de tableau (la fin d'une liste en haut de page, avec un nom ou aucun, reste telle
+  que lue) ; rien n'est reporté d'une page à la suivante, et une description coupée par le
+  saut de page ouvre le tableau suivant avec un nom vide ; une liste que la mise en page a
+  prise pour un tableau est laissée aux règles des tableaux ; le tableau n'est gardé que s'il
+  ne perd aucun mot que les boîtes donnaient.
+- **Les tableaux dessinés que la conversion ne rend pas tels qu'ils sont dessinés** sont comptés
+  dans le compte rendu, par page, et leurs pages signalées pour relecture : une image ou un bloc
+  de texte qui contient une grille de filets dont les cases portent des mots du PDF, et un
+  tableau qui n'écrit pas autant de cases que sa grille en ferme. Aucun mot ne manque sur une
+  telle page, le contrôle des mots n'y voit donc rien. Une figure a des filets elle aussi, ses
+  axes et son cadre : elle a également des courbes ou des traits obliques, et n'est pas comptée.
+  Une grille demande trois filets verticaux : un tableau qui n'a que des filets horizontaux
+  n'est pas mesuré, pas plus qu'une liste sur deux colonnes sans filets. Une page qu'un modèle a
+  lue en entier n'est pas comptée : le modèle a écrit ses tableaux lui-même.
+- **Les pages scannées** sont lues entières par le modèle des scans. Une réponse coupée avant
+  sa fin garde ce qui a été lu, mais la page compte comme une lecture en échec (code `3`) :
+  rien sur un scan ne mesure ce qui manque. La réponse coupée est gardée en cache ; seul un
+  autre modèle la relit. Une réponse coupée qui ne contient rien laisse la page non lue
+  (code `2`).
+- Une page qui a du texte et qu'un modèle lit en entier (en repli, ou avec `--ocr-pages`)
+  garde le texte du PDF si la lecture perd plus de 10 % des mots que porte le PDF, ou un seul
+  nombre. La mesure se fait sur les mots du PDF, et non sur sa lecture directe, qui écrit les
+  indices d'une formule comme un nombre (« v 20 » pour v₀²). Un numéro d'équation que la
+  lecture a perdu est repris du PDF quand la page a autant de numéros que de formules ;
+  sinon, le compte rendu le signale. Une phrase que le modèle a écrite dans une formule
+  centrée revient dans le texte ; une formule où reste un `$` égaré est signalée dans le
+  compte rendu. Les mots de trois lettres ou plus que la lecture contient et que la page ne
+  porte pas (une phrase inventée par le modèle, un paragraphe lu deux fois, mais aussi le
+  texte d'une figure que le PDF ne porte qu'en image) sont nommés dans le compte rendu, sans
+  faire rejeter la lecture. Les figures extraites de la page reprennent place là où le modèle
+  a écrit pour elles un lien à lui, s'il en a écrit un par figure, sinon après la ligne qui
+  les précédait dans le PDF ; un lien qui ne mène nulle part laisse place à son texte.
+- **Les scans à couche OCR** (un texte invisible posé sur l'image de la page) dont la lecture
+  directe perd plusieurs mots sont lus entiers par le modèle des formules. La couche n'est
+  qu'une ancienne lecture de l'image (« 7 » pour « I ») : la lecture est gardée sauf si elle
+  perd plus de 10 % des mots de trois lettres ou plus de la couche, titre courant omis mis à
+  part ; un nombre perdu ne la fait pas rejeter. Ses formules ne comptent pas parmi les mots
+  qu'ajoute la lecture : la couche les lit comme des lettres.

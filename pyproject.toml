@@ -1,0 +1,31 @@
+# pdf2md stays one file, run as is (`uv run pdf2md.py`). This only lets it be installed as a
+# command: `uv tool install git+https://github.com/soustric/pdf2md`, or `pipx install` the same.
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdf2md"
+description = "Turns a PDF into Markdown notes, with its formulas in LaTeX"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+# Neither is written here: the version is pdf2md.py's, the pinned dependencies are requirements.txt's.
+dynamic = ["version", "dependencies"]
+
+[project.urls]
+Repository = "https://github.com/soustric/pdf2md"
+
+[project.scripts]
+pdf2md = "pdf2md:main"
+
+[tool.setuptools]
+py-modules = ["pdf2md"]
+
+[tool.setuptools.dynamic]
+version = { attr = "pdf2md.__version__" }
+dependencies = { file = ["requirements.txt"] }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
