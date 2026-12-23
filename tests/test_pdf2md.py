@@ -3279,12 +3279,262 @@ def test_two_boxes_of_a_listing_are_not_joined_as_a_sentence():
     assert pdf2md.join_code_blocks(joined) == "```\n*DEFINE_SOMETHING\nvalue(a,b)=a+b\n```\n\n"
 
 
+def test_a_sentence_is_not_joined_to_the_listing_below_it(tmp_path):
+    # Joined, the fence no longer opened its line: the code read as text, and the text after it as code.
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 90), "The rotor on its two bearings is then described by the command", fontsize=10)
+    for i, line in enumerate(("rotor overhung", "  blades 64", "  length 0.35")):
+        page.insert_text((72, 106 + 12 * i), line, fontname="cour", fontsize=10)
+    page.insert_text((72, 170), "The units are those of the mesh, and nothing checks them.", fontsize=10)
+    head, tail = "The rotor is described by the command\n\n", "```\nrotor overhung\n```\n\n"
+    boxes = [{"index": 0, "class": "text", "bbox": (70, 80, 400, 93), "pos": (0, len(head))},
+             {"index": 1, "class": "text", "bbox": (70, 97, 300, 133), "pos": (len(head), len(head + tail))}]
+    assert pdf2md.join_paragraphs(page, head + tail, boxes)[0] == head + tail
+    pdf = tmp_path / "law.pdf"
+    doc.save(pdf)
+    pdf2md.convert(pdf, tmp_path / "out", ocr=None, log=lambda message: None)
+    note = read(tmp_path / "out")["0 - law.md"]
+    assert "\n```\nrotor overhung\n  blades 64\n  length 0.35\n```\n" in note
+
+
 def test_code_blocks_that_only_blank_lines_separate_are_joined():
     assert pdf2md.join_code_blocks("```\na\n```\n\n```\nb\n```\n") == "```\na\nb\n```\n"
     # A block with a language, or text between, keeps them apart.
     assert pdf2md.join_code_blocks("```\na\n```\n\n```c\nb\n```") == "```\na\n```\n\n```c\nb\n```"
     assert pdf2md.join_code_blocks("```\na\n```\nx\n```\nb\n```") == "```\na\n```\nx\n```\nb\n```"
     assert pdf2md.join_code_blocks("```\na\n```\n\n") == "```\na\n```\n\n"
+
+
+# --- fonts without Unicode ---------------------------------------------------------
+
+NUMBERED = {code: f"C{code}" for code in range(33, 256)}  # the glyphs of a 3B2 font: "C65" for "A"
+
+
+def silence(doc, font, name, glyphs):
+    """Has a font of the PDF keep its characters to itself, as some typesetters do: called `name`, its
+    glyphs named by `glyphs`, {code: name}, and no table to tell what they stand for."""
+    xref = next(entry[0] for entry in doc.get_page_fonts(0) if entry[4] == font)
+    widths = " ".join(str(round(1000 * pymupdf.Font(font).glyph_advance(code))) for code in range(32, 256))
+    differences = " ".join(f"{code}/{glyph}" for code, glyph in glyphs.items())
+    for key, value in (("BaseFont", f"/ABCDEF+{name}"), ("FirstChar", "32"), ("LastChar", "255"),
+                       ("Widths", f"[{widths}]"), ("Encoding", f"<</Type/Encoding/Differences[{differences}]>>")):
+        doc.xref_set_key(xref, key, value)
+
+
+def test_fonts_whose_pdf_gives_no_unicode_are_read_all_the_same(tmp_path):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_textbox((72, 72, 500, 200), "the turbo\xc2 \xb1machine carries its blades on a disc whose stiffness sets "
+                        "the first critical speed `of the whole machine'.", fontname="tiro", fontsize=11)
+    page.insert_text((72, 230), "The thickness is", fontname="tiro", fontsize=11)
+    page.insert_text((150, 230), "$", fontname="symb", fontsize=11)
+    page.insert_text((160, 230), "0.5 inch at the rim of the disc.", fontname="tiro", fontsize=11)
+    silence(doc, "tiro", "AdvTimes", NUMBERED)
+    silence(doc, "symb", "WPMathA", {36: "dollar"})
+    pdf = tmp_path / "disc.pdf"
+    doc.save(pdf)
+    before = pdf.read_bytes()
+    report = pdf2md.convert(pdf, tmp_path / "out", ocr=None, log=lambda message: None)
+    note = read(tmp_path / "out")["0 - disc.md"]
+    # Codes 194 and 177: a mark that draws nothing, which MuPDF follows by a space, then the en dash.
+    assert ("the turbo–machine carries its blades on a disc whose stiffness sets the first critical speed "
+            "‘of the whole machine’.") in " ".join(note.split())
+    assert "The thickness is ≥ 0.5 inch at the rim of the disc." in note
+    assert not any("missing" in message for _, message in report.notes)
+    assert pdf.read_bytes() == before
+
+
+def test_a_glyph_nothing_is_known_of_is_not_guessed():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    lines = {"tiro": "a disc carries the rotor of a turbine", "tibo": "Vp", "helv": "abgdwp", "symb": "$%", "cour": "$% ab",
+             "tiit": "rotor"}
+    for i, (font, line) in enumerate(lines.items()):
+        page.insert_text((72, 72 + 40 * i), line, fontname=font)
+    silence(doc, "tiro", "AdvTimes", NUMBERED)
+    silence(doc, "tibo", "AdvTimes-b", {86: "C86", 112: "C112"})  # two letters: its family tells it is text
+    silence(doc, "helv", "AdvPi9", {ord(letter): f"C{ord(letter)}" for letter in "abgdwp"})  # α β γ δ ω π
+    silence(doc, "symb", "WPMathA", {36: "dollar", 37: "percent"})
+    silence(doc, "tiit", "Other", {code: f"C{code - 32}" for code in range(33, 256)})  # numbered as they come
+    pdf2md.mend_fonts(doc)
+    # Without flags, as the note is read: by default, MuPDF gives the bare code of an unknown character.
+    assert doc[0].get_text(flags=0).split("\n")[:6] == [lines["tiro"], "Vp", "\ufffd" * 6, "≥\ufffd", "$% ab", "\ufffd" * 5]
+
+
+def test_fonts_that_cannot_be_listed_do_not_stop_the_conversion(tmp_path, monkeypatch):
+    def stumble(doc, number, full=False):
+        raise ValueError("'utf-8' codec can't encode character")
+
+    make_pdf(tmp_path / "manual.pdf")
+    monkeypatch.setattr(pymupdf.Document, "get_page_fonts", stumble)
+    said = []
+    report = pdf2md.convert(tmp_path / "manual.pdf", tmp_path / "out", pages="1", log=said.append)
+    assert report.code == 0 and any(line.startswith("Fonts left as the PDF gives them") for line in said)
+
+
+def test_a_page_whose_text_cannot_be_read_is_treated_as_a_scan(tmp_path):
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 90), "The first page is set in a font that says its characters.", fontsize=11)
+    page = doc.new_page()
+    page.insert_textbox((72, 90, 500, 200), "the rotor of a turbine carries its blades on a disc whose stiffness sets "
+                        "the first critical speed of the whole machine", fontname="tiro", fontsize=11)
+    xref = next(entry[0] for entry in doc.get_page_fonts(1) if entry[4] == "tiro")
+    silent = " ".join(f"{code}/x{code}" for code in range(33, 127))  # names no reader knows, no Unicode
+    doc.xref_set_key(xref, "Encoding", f"<</Type/Encoding/Differences[{silent}]>>")
+    pdf = tmp_path / "rotor.pdf"
+    doc.save(pdf)
+    report = pdf2md.convert(pdf, tmp_path / "alone", ocr=None, log=lambda message: None)
+    note = read(tmp_path / "alone")["0 - rotor.md"]
+    assert (report.unread, report.code) == ([2], 2)
+    assert "*Page 2: its fonts give no readable text, not converted.*" in note and "\ufffd" not in note
+    report = pdf2md.convert(pdf, tmp_path / "read", ocr=lambda model, png: ("The rotor of a turbine.", False),
+                            log=lambda message: None)
+    assert report.by_model == [(2, "qwen3.6:35b", "page without readable text")] and report.code == 0
+    assert "The rotor of a turbine." in read(tmp_path / "read")["0 - rotor.md"]
+
+
+def test_a_sign_nothing_tells_is_not_written_as_its_code():
+    # Rewritten from the words of the PDF, a table or a line beside a formula would show "0.5 6 0.1" for "0.5 ± 0.1".
+    doc = pymupdf.open()
+    page = doc.new_page()
+    for x in (72, 172, 272):
+        page.draw_line((x, 100), (x, 140))
+    for y in (100, 120, 140):
+        page.draw_line((72, y), (272, y))
+    for x, y, cell in ((80, 114, "Radius"), (180, 114, "Width"), (80, 134, "0.5"), (110, 134, "0.1"), (180, 134, "2.0")):
+        page.insert_text((x, y), cell, fontname="tiro", fontsize=11)
+    page.insert_text((98, 134), "6", fontname="symb", fontsize=11)
+    page.insert_text((72, 200), "where the radius is known to 0.1", fontname="tiro", fontsize=11)
+    page.insert_text((240, 200), "6", fontname="symb", fontsize=11)
+    for x, y, line in ((72, 230, "R = a + b"), (72, 260, "so that we have"), (72, 290, "R = c + d"), (72, 330, "TOL"),
+                       (180, 330, "Tolerance of the radius,"), (72, 350, "RO"), (180, 350, "Density")):
+        page.insert_text((x, y), line, fontname="tiro", fontsize=11)
+    for x, y in ((150, 260), (293, 330)):
+        page.insert_text((x, y), "6", fontname="symb", fontsize=11)
+    for x, piece, font in ((400, "(1.", "tiro"), (411.9, "6", "symb"), (417.4, ")", "tiro")):  # an equation number
+        page.insert_text((x, 230), piece, fontname=font, fontsize=11)
+    page.insert_text((72, 380), "x = a", fontname="cour", fontsize=11)
+    page.insert_text((111.6, 380), "6", fontname="cobo", fontsize=11)
+    silence(doc, "symb", "AdvPi9", {54: "C54"})
+    silence(doc, "cobo", "AdvCourier", {54: "C54"})
+    grid = pdf2md.drawn_cells(page, pymupdf.Rect(72, 100, 272, 140), page.get_drawings())
+    assert "|0.5 \ufffd 0.1|2.0|" in pdf2md.grid_tables(grid)[0][2]
+    parts = pdf2md.formula_parts(page, (70, 185, 300, 235), (60, 180, 310, 240))
+    assert parts[0] == ("text", "where the radius is known to 0.1 \ufffd")
+    parts = pdf2md.given_parts(page, (70, 218, 300, 295), (60, 215, 310, 300), [(70, 248, 300, 264)])
+    assert parts[1] == ("given", "so that we have \ufffd")
+    assert "|TOL|Tolerance of the radius, \ufffd|" in pdf2md.list_table(page, pymupdf.Rect(60, 318, 400, 355))
+    assert [word[4] for word in pdf2md.zone_words(page, (70, 248, 300, 264))] == ["so", "that", "we", "have", "\ufffd"]
+    assert pdf2md.pdf_tags(page, [(60, 215, 450, 240)]) == []
+    assert pdf2md.monospaced_lines(page, (70, 368, 300, 384)) == ["x = a \ufffd"]
+
+
+@pytest.mark.parametrize("line, unread", [("fig. one", []), ("the only line of its page, above the figure", [1])])
+def test_unreadable_text_taken_back_does_not_pass_for_another(tmp_path, line, unread):
+    # The layout discards the line, and MuPDF gives by default the bare codes of its characters. A few
+    # of them do not cost the page its figure.
+    doc = pymupdf.open()
+    page = doc.new_page()
+    picture = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 200, 120), False)
+    picture.set_rect(picture.irect, (200, 60, 60))
+    page.insert_image(pymupdf.Rect(100, 150, 400, 330), pixmap=picture)
+    page.insert_text((100, 60), line, fontname="tiro", fontsize=11)
+    silence(doc, "tiro", "Other", {code: f"x{code}" for code in range(33, 127)})
+    for _ in range(3):  # three pages end with an empty line: a line without letters is not the same one again
+        doc.new_page()
+    doc.save(tmp_path / "figure.pdf")
+    report = pdf2md.convert(tmp_path / "figure.pdf", tmp_path / "out", ocr=None, log=lambda message: None)
+    note = read(tmp_path / "out")["0 - figure.md"]
+    assert report.unread == unread and line not in note
+    assert (note.count("\ufffd"), report.images) == ((0, 0) if unread else (len("fig.one"), 1))
+
+
+def test_unreadable_text_the_layout_kept_is_not_taken_back(tmp_path):
+    # It holds no word, as the text of a page the layout emptied, and it came out twice.
+    doc = pymupdf.open()
+    page = doc.new_page()
+    for y, line in ((150, "• one"), (170, "• two"), (190, "• six")):
+        page.insert_text((72, y), line, fontname="tiro", fontsize=11)
+    silence(doc, "tiro", "Other", {code: f"x{code}" for code in range(33, 127)})
+    doc.save(tmp_path / "list.pdf")
+    report = pdf2md.convert(tmp_path / "list.pdf", tmp_path / "out", ocr=None, log=lambda message: None)
+    assert read(tmp_path / "out")["0 - list.md"].count("\ufffd") == len("onetwosix")
+    assert not any("taken back" in note for _, note in report.notes)
+
+
+def test_the_unreadable_text_of_a_picture_does_not_count():
+    # LS-DYNA manual, Vol. II, p. 256: a flow chart whose labels give no Unicode, shown as it is drawn.
+    labels = "<!-- Start of picture text -->\n" + "\ufffd" * 300 + "<br>\n<!-- End of picture text -->\n"
+    page = "![](images/chart-p0256-01.png)\n\n" + labels + "\nFigure M2-2. Flow chart \ufffd \uf8f1\n"
+    assert pdf2md.unreadable(page) == (2, len("FigureM2-2.Flowchart??"))
+
+
+# --- what a Markdown reader shows of a note -----------------------------------------
+
+
+@pytest.mark.parametrize("text, closed", [
+    ("Listing:\n```\nx = 1", "```"),                        # an answer cut before the end of its code
+    ("````python\nx = 1\n```", "````"),                     # three marks do not close four
+    ("```\nx = 1\n```python\ny = 2", "```"),                # a mark followed by a word closes nothing
+    ("$$\nE = mc^2", "$$"),
+    ("```\ncost: $$\n```\n$$\nE = mc^2", "$$"),              # the dollars of a listing do not pair with a formula
+    ("```\nx = 1\n```\n$$E = mc^2$$", ""),
+    ("```\nx = 1\n```python\ny = 2\n```\nText.", ""),
+    ("```x = 1``` is a line of code.", ""),
+    ("1. Do this:\n   ```\n   x = 1\n   ```\n- ```\n  y = 2\n  ```\nText.", ""),
+    (r"A price of \$\$ and a formula, $$E = mc^2$$", ""),
+])
+def test_a_block_left_open_is_closed_with_its_page(text, closed):
+    assert pdf2md.displayable(text) == ((f"{text}\n{closed}", ["open"]) if closed else (text, []))
+
+
+@pytest.mark.parametrize("table, shown, found", [
+    # As in the LS-DYNA manual, Vol. II, p. 220: the bars are the text's, and a reader drops the cells beyond the header.
+    ("|NAME|USE|\n|---|---|\n||below 0: |LAW|gives a table|",
+     "|NAME|USE|\n|---|---|\n||below 0: \\|LAW\\|gives a table|", ["row"]),
+    # MMPDS-08, p. 534: a head written again on two rows, and the rule under the last.
+    ("|Minimum|Data|\n|Size|Lots|\n|---|---|\n|20|10|", "|Minimum|Data|\n|---|---|\n|Size|Lots|\n|20|10|", []),
+    ("|Title|\n|Size|Lots|\n|---|---|\n|20|10|", "|Title||\n|---|---|\n|Size|Lots|\n|20|10|", []),
+    ("|a|b|\n|:---|---:|\n|1|\n|1|2|", "|a|b|\n|:---|---:|\n|1|\n|1|2|", []),
+    ("|x| < 1 and |y| < 2\n|z| < 3", "|x| < 1 and |y| < 2\n|z| < 3", []),
+    ("```\n|a|\n|---|\n|1|2|\n```", "```\n|a|\n|---|\n|1|2|\n```", []),
+])
+def test_a_table_is_shown_with_all_its_cells(table, shown, found):
+    assert pdf2md.displayable(f"Above.\n\n{table}\n\nBelow.") == (f"Above.\n\n{shown}\n\nBelow.", found)
+
+
+def test_what_no_word_check_sees_is_in_the_report(tmp_path):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 90), "The first page shows signs its font keeps to itself:", fontname="tiro", fontsize=11)
+    page.insert_text((330, 90), "$" * 24, fontname="symb", fontsize=11)
+    page.insert_textbox((72, 130, 500, 300), "The paragraph that follows makes a page of it, and not a line the layout "
+                        "takes for a running header.", fontname="tiro", fontsize=11)
+    page = doc.new_page()
+    page.insert_image(page.rect, pixmap=pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 40), False))
+    doc.new_page().insert_text((72, 90), "The third page follows the listing.", fontsize=11)
+    silence(doc, "symb", "AdvPi9", {36: "C36"})
+    doc.save(tmp_path / "signs.pdf")
+    report = pdf2md.convert(tmp_path / "signs.pdf", tmp_path / "out", log=lambda message: None,
+                            ocr=lambda model, png: ("A listing:\n```\nx = 1", False))
+    note = read(tmp_path / "out")["0 - signs.md"]
+    assert note.index("x = 1\n```\n") < note.index("<!-- p. 3 -->")
+    assert report.structure == [(1, "signs"), (2, "open")]
+    assert ["Code blocks or formulas left open, closed at the end of their page: 1 on p. 2",
+            'Pages with unreadable characters ("\ufffd" or a private code): 1 on p. 1'] == report.lines()[-3:-1]
+
+
+def test_the_tables_of_a_page_a_model_read_whole_are_not_those_of_the_direct_reading(tmp_path, monkeypatch):
+    monkeypatch.setattr(pdf2md, "drawn_structure", lambda page, boxes, tables: ["cells"])
+    doc = pymupdf.open()
+    doc.new_page().insert_text((72, 90), "A page whose drawn table came out wrong.", fontsize=11)
+    doc.save(tmp_path / "table.pdf")
+    for ocr, structure in ((None, [(1, "cells")]),
+                           (lambda model, png: ("A page whose drawn table came out wrong.", False), [])):
+        report = pdf2md.convert(tmp_path / "table.pdf", tmp_path / "out", ocr_pages="1", ocr=ocr, overwrite=True,
+                                log=lambda message: None)
+        assert report.structure == structure
 
 
 # --- margins, equation numbers, report ---------------------------------------------

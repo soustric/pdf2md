@@ -10,6 +10,11 @@ holds.
 
 - `<!-- p. 78 -->` marks each page of the PDF, to find the original. When a sentence runs on
   from one page to the next, the marker ends the line it cuts, so that the paragraph stays one.
+- Some fonts do not say in the PDF which characters they draw, or say it wrong: those of the 3B2
+  typesetter only number their glyphs (a whole book read "����"), and the symbols of WordPerfect
+  read as the key they stand on ("≥ 0.5" as "$ 0.5"). Their characters are given back from a table of
+  signs, each checked on a page of two books; a sign the table does not hold is written "�", never
+  guessed. The PDF is not changed, nor are the images of its pages.
 - A paragraph the layout cut in two within a page, where a line holds taller marks such as
   the arrows of vectors, is whole again when its first part stops without ending its sentence
   and the second goes on with a small letter, right below it.
@@ -165,10 +170,20 @@ holds.
   A grid needs three vertical rules: a table ruled with horizontal lines only is not measured,
   and neither is a list set in two columns without rules. A page a model read whole is not
   counted: the model wrote its tables itself.
+- **What a Markdown reader would not show** is put right in the final text of each page, read from
+  the PDF or by a model alike, and counted in the report. A reader drops the cells a row has
+  beyond its header, which the bars of the text make ("|LAW| gives a table…"): they go back in the
+  last column with their bars. A block of code or a formula a model left open would take in the
+  pages that follow: it is closed with its page. Pages with unreadable characters ("�" or a
+  private code) are only counted, the text of their pictures aside. The rule of a table whose
+  header was written on several rows goes under the first one, without being counted: nothing is
+  lost there.
 - **Scanned pages** are read whole by the scan model. An answer cut before its end keeps
   what was read, but the page counts as a failed reading (exit `3`): nothing on a scan
   measures what is missing. The cut answer is cached; only another model reads it again. A
-  cut answer that holds nothing leaves the page unread (exit `2`).
+  cut answer that holds nothing leaves the page unread (exit `2`). A page more than half of
+  whose text is "�", since its fonts do not say their characters, is read in the same way: without
+  a model it is left unread, rather than given as converted.
 - A page that has text and is read whole (fallback, `--ocr-pages`) keeps the PDF text if
   the reading loses more than 10 % of the words the PDF carries, or a single number. The
   measure is the PDF's words, not its direct reading, which writes the indices of a formula
@@ -216,7 +231,8 @@ The "Conversion" section of the entry note lists the pages to check: those read 
 model, with the words a whole reading adds, those where PDF words are missing (with the
 words), unread pages, and bookmarks not found. It also counts, by page, the drawn tables the conversion
 did not give as drawn: left as pictures, written as plain text, or written with other cells than
-the ruled ones. Pages that lose several words (of three letters or more) are given as an
+the ruled ones; and what a Markdown reader would not show: rows longer than their header, code or
+formulas left open, unreadable characters. Pages that lose several words (of three letters or more) are given as an
 `--ocr-pages` option, to have a model read them whole in a second run; a page whose whole
 reading was already rejected is not. An index the PDF sets against its letter ("DAB" for D with
 the index AB) counts as a word of its own where the readings write it apart: in a formula's
@@ -243,5 +259,5 @@ the pages read by a model against the PDF.
   as it did. `--ocr-pages` sends such a page to the model.
 - Two consecutive tables without ruling lines stay merged.
 - A PDF without bookmarks gives a single file.
-- The figures of a scanned page are not extracted, nor are those of a scan with an OCR
-  layer read whole; its captions may be lost with them.
+- The figures of a scanned page are not extracted, nor are those of a page whose fonts give no
+  readable text, or of a scan with an OCR layer read whole; its captions may be lost with them.

@@ -48,7 +48,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.56"
+__version__ = "0.9.61"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -171,12 +171,16 @@ REMARK_RE = re.compile(r"(?<=[A-Za-z0-9}])\s*\((?=\\mathrm\s*\{[A-Za-z] ?(?:[a-z
 LINE_TOLERANCE = 3.5  # in points: two words are on the same line if their middles are closer than this
 COLUMN_GAP = 12  # in points: horizontal blank that separates two columns of a list without rules
 MIN_GRID = 20  # in points: height below which rules are only an underline
-# What the rules of a page show that its conversion did not give as drawn. No word is missing
-# there, so the word check sees nothing: on a manual of keyword cards, one note in two.
+# What the word check does not see, no word being missing. The rules of a page show the first three,
+# drawn tables its conversion did not give as drawn (`drawn_structure`): on a manual of keyword cards,
+# one note in two. The text of the page shows the others, once final (`displayable`, `unreadable`).
 STRUCTURE = {
     "picture": "Drawn tables left as pictures, their cells not converted",
     "text": "Drawn tables written as plain text",
     "cells": "Tables whose written cells are not the drawn ones",
+    "row": "Table rows longer than their header, their last cells joined",
+    "open": "Code blocks or formulas left open, closed at the end of their page",
+    "signs": "Pages with unreadable characters (\"\ufffd\" or a private code)",
 }
 REVIEW_DPI = 110  # image of a page in the review: readable, and light over six hundred pages
 DEFAULT_PROMPT = (
@@ -259,7 +263,7 @@ class Page:
     ocr_layer: bool = False  # its text is the invisible OCR layer of a scan, not the PDF's own
     # Every margin decision, including certain drops: margin boxes are outside the word check.
     margin_lines: list = dataclasses.field(default_factory=list)
-    structure: list = dataclasses.field(default_factory=list)  # a key of STRUCTURE per drawn table not given as drawn
+    structure: list = dataclasses.field(default_factory=list)  # a key of STRUCTURE per defect the word check misses
 
 
 @dataclasses.dataclass
@@ -285,7 +289,7 @@ class Report:
     notes: list = dataclasses.field(default_factory=list)  # (page, message)
     reread: list = dataclasses.field(default_factory=list)  # pages a reading of the whole page may mend
     margin_lines: list = dataclasses.field(default_factory=list)  # every dropped or ambiguous margin line
-    structure: list = dataclasses.field(default_factory=list)  # (page, key of STRUCTURE), one per drawn table
+    structure: list = dataclasses.field(default_factory=list)  # (page, key of STRUCTURE), one per defect
 
     @property
     def code(self):
@@ -400,6 +404,97 @@ def parse_pages(spec, count):
         # Bounded before enumerating: "1-1000000000" must not build a billion pages.
         numbers.update(range(max(first, 1), min(last, count) + 1))
     return sorted(numbers)
+
+
+# --- fonts without Unicode ---------------------------------------------------------
+
+# What the glyphs of some symbol fonts draw, whose PDF gives them no character, or a wrong one: the name
+# of the glyph in the PDF, then its sign. The fonts named "Adv…" are those of the 3B2 typesetter, which
+# only numbers its glyphs: "AdvP4C4E74", "51", "59" and "46" are TeX's symbols, italic, roman and extension.
+# WordPerfect's ("WP…") are named by the key they stand on, "dollar" for "≥". Each sign was read on its page,
+# in Boyce's Gas Turbine Engineering Handbook or in MMPDS-08 (2026-12-23): look at it there before adding
+# one. Two arrows are left out on purpose, C32 of "AdvP4C4E74" and C231 of "AdvZap": the book draws them
+# turned, its "↓" is the glyph of "←". "\u2060", a character without width, stands for a glyph that draws no
+# sign: the bar of a radical is a stroke, which other PDFs keep out of their text; it leaves the page at the end.
+SYMBOL_FONTS = {family: dict(glyph.split(":", 1) for glyph in glyphs.split()) for family, glyphs in {
+    "AdvP4C4E74": "C0:− C2:× C3:∗ C6:± C14:° C17:≡ C20:≤ C21:≥ C25:≈ C28:≪ C29:≫ C33:→ C34:↑ C35:↓ C36:↔ "
+                  "C48:′ C49:∞ C54:\u0338 C102:{ C103:} C106:| C112:√ C133:( C134:) C135:+ C136:= C137:[ C138:]",
+    "AdvP4C4E51": "C11:α C12:β C13:γ C14:δ C15:ϵ C16:ζ C17:η C18:θ C22:μ C23:ν C24:ξ C25:π C26:ρ C27:σ C28:τ C30:ϕ "
+                  "C32:ψ C33:ω C42:⇀ C58:. C59:, C60:< C61:/ C62:> C64:∂",
+    "AdvP4C4E59": "C0:Γ C1:Δ C2:Θ C6:Σ C10:Ω C22:¯ C35:# C37:% C46:. C58:: C95:˙ C127:¨",
+    "AdvP4C4E46": "C0:( C1:) C2:[ C3:] C16:( C17:) C18:( C19:) C20:[ C21:] C26:{ C27:} C30:/ C34:[ C35:] C40:{ C41:} "
+                  "C46:/ C48:⎛ C49:⎞ C50:⎡ C51:⎤ C52:⎣ C53:⎦ C54:⎢ C55:⎥ C56:⎧ C57:⎫ C58:⎩ C59:⎭ C60:⎨ C61:⎬ C62:⎪ "
+                  "C64:⎝ C65:⎠ C66:⎜ C67:⎟ C80:∑ C82:∫ C88:∑ C90:∫ C104:[ C105:] C112:√ C113:√ C114:√ C115:√ C129:\u2060",
+    "AdvPi1": "C46:• C56:° C68:Δ C109:μ", "AdvPi3": "C35:©", "AdvSymb": "C61:= C68:Δ C104:η C176:° C227:©",
+    "AdvP9725": "C50:2", "AdvP9794": "C78:N",
+    "WPMathA": "numbersign:≤ dollar:≥ period:≈ four:∞ at:· E:° F:μ N:′ tilde:≺ ellipsis:≠",
+    "WPMathB": "percent:+ ampersand:− quotesingle:=", "WPMathExtendedA": "percent:√ o:√ ampersand:\u2060 j:∑",
+    "WPIconicSymbolsA": "slash:√", "WPTypographicSymbols": "A:“ at:”", "WPGreekCentury": "g:ε",
+    "WPPhonetic": "three:´",
+}.items()}
+# The text fonts of 3B2 number their glyphs as Adobe's standard encoding does: ASCII but for the quotes, then
+# a few signs. The last one draws nothing: it stands between a word and the en dash that follows it.
+TEXT_GLYPHS = {f"C{code}": chr(code) for code in range(33, 127)} | {
+    "C39": "’", "C96": "‘", "C137": "½", "C164": "⁄", "C177": "–", "C208": "—", "C194": "\u2060"}
+
+
+# By default, MuPDF gives a character its font does not tell as its bare code, which passes for another
+# one: "0.5 6 0.1" for "0.5 ± 0.1". What goes into the note is read with these flags: it is "\ufffd".
+NOTE_FLAGS = pymupdf.TEXTFLAGS_WORDS & ~pymupdf.TEXT_CID_FOR_UNKNOWN_UNICODE
+
+
+def glyph_names(doc, xref):
+    """{code: name} of the glyphs a font names in the PDF; nothing if the PDF gives their Unicode."""
+    if doc.xref_get_key(xref, "ToUnicode")[0] != "null":
+        return {}
+    kind, value = doc.xref_get_key(xref, "Encoding/Differences")
+    if kind == "xref":
+        value = doc.xref_object(int(value.split()[0]))
+    names, code = {}, 0
+    for token in re.findall(r"/[^\s/\[\]]+|\d+", value):  # "[ 36 /dollar /percent 52 /four ]"
+        if token[0] == "/":
+            names[code] = token[1:]
+            code += 1
+        else:
+            code = int(token)
+    return names
+
+
+def mend_fonts(doc):
+    """Gives their characters to the fonts whose PDF gives none, or wrong ones, before anything is read.
+
+    3B2 only numbers its glyphs ("C65" for "A"), and a whole book read "\ufffd\ufffd\ufffd": 802 pages
+    of 816, without a word in the report (Boyce). The symbols of WordPerfect read as the key they
+    stand on, "≥ 0.5" as "$ 0.5" (MMPDS-08). The table a PDF may hold to tell them, ToUnicode, is
+    written in the open document: whatever reads its text finds the characters, the pages are drawn
+    as before, and the file is not touched. A glyph nothing is known of is "\ufffd", never a guess.
+    """
+    listed = {font[0]: font[3] for number in range(doc.page_count if doc.is_pdf else 0)
+              for font in doc.get_page_fonts(number) if font[0]}
+    fonts = [(xref, name.split("+")[-1].split("-")[0], glyphs) for xref, name in listed.items()
+             if (glyphs := glyph_names(doc, xref))]
+    numbered = collections.defaultdict(set)  # the glyphs of a family that only numbers them, all its styles together
+    for _, family, glyphs in fonts:
+        if all(re.fullmatch(r"C\d+", glyph) for glyph in glyphs.values()):
+            numbered[family].update(glyphs.values())
+    for xref, family, glyphs in fonts:
+        if family in SYMBOL_FONTS:
+            signs = SYMBOL_FONTS[family]
+        elif numbered[family].issuperset(glyphs.values()):
+            # A text has all of these letters. A font of Greek ones, numbered alike, has no i and no o:
+            # iota and omicron are in no formula. Glyphs numbered as they come, from C1 on, follow no encoding.
+            text = (numbered[family].issuperset(f"C{ord(letter)}" for letter in "aeinors")
+                    and numbered[family].isdisjoint(f"C{code}" for code in range(33)))
+            signs = TEXT_GLYPHS if text else {}
+        else:
+            continue
+        rows = "\n".join(f"<{code:02X}> <{signs.get(glyph, chr(0xFFFD)).encode('utf-16-be').hex()}>"
+                         for code, glyph in glyphs.items())
+        table = doc.get_new_xref()
+        doc.update_object(table, "<<>>")
+        doc.update_stream(table, (f"begincmap 1 begincodespacerange <00> <FF> endcodespacerange {len(glyphs)} "
+                                  f"beginbfchar\n{rows}\nendbfchar endcmap").encode())
+        doc.xref_set_key(xref, "ToUnicode", f"{table} 0 R")
 
 
 # --- direct reading ----------------------------------------------------------------
@@ -999,9 +1094,9 @@ def unlift(text, lifted):
     return "".join(out) + text[last:]
 
 
-def page_words(page, repair=False):
+def page_words(page, repair=False, flags=None):
     """The page's words, glued words cut apart and cut math repaired from its context."""
-    words = page.get_text("words")
+    words = page.get_text("words", flags=flags)
     glued = glued_words(page)
     if glued:
         words = [(*word[:4], glued.get(word[4], word[4]), *word[5:]) for word in words]
@@ -1177,7 +1272,7 @@ def drawn_cells(page, rect, drawings):
         return None
     grid = Grid({}, [], edges, False)
     zone = tuple(rect + (-3, -1, 3, 1))
-    for word in page.get_text("words"):
+    for word in page.get_text("words", flags=NOTE_FLAGS):
         if not in_boxes(word, [zone]):  # whole words: a clip would cut "Card" down to "ard"
             continue
         x, y = (word[0] + word[2]) / 2, (word[1] + word[3]) / 2
@@ -1431,7 +1526,7 @@ def ruled_parts(page, rect, drawings, theirs=()):
 
 def list_table(page, rect):
     """A "name, description" list without rules: two columns, separated by a vertical blank."""
-    words = page.get_text("words", clip=rect)
+    words = page.get_text("words", clip=rect, flags=NOTE_FLAGS)
     spans = []
     for x0, x1 in sorted((word[0], word[2]) for word in words):
         if spans and x0 - spans[-1][1] < COLUMN_GAP:
@@ -1700,7 +1795,7 @@ def monospaced_lines(page, bbox):
     The dots that stand for lines left out of a listing are set in another font: they are its
     own all the same."""
     rect, lines = pymupdf.Rect(bbox), []
-    for block in page.get_text("dict", clip=rect)["blocks"]:
+    for block in page.get_text("dict", clip=rect, flags=NOTE_FLAGS)["blocks"]:
         for line in block.get("lines", []):
             x0, y0, x1, y1 = line["bbox"]
             if not rect.contains(pymupdf.Point((x0 + x1) / 2, (y0 + y1) / 2)):
@@ -1825,8 +1920,11 @@ def join_paragraphs(page, text, boxes):
         head, tail = text[first["pos"][0]:first["pos"][1]], text[second["pos"][0]:second["pos"][1]]
         above, below = pymupdf.Rect(first["bbox"]), pymupdf.Rect(second["bbox"])
         overlap = min(above.x1, below.x1) - max(above.x0, below.x0)
-        # Two boxes of one listing are joined as code blocks (`join_code_blocks`), not as a sentence.
-        if (not head.strip() or head.rstrip().endswith("```") or CLOSED_RE.search(head) or head.rstrip().endswith("-")
+        # A listing is no part of a sentence. Its boxes are joined as code blocks (`join_code_blocks`), and
+        # a fence that no longer opens its line is none: the code then read as text, and the text after it
+        # as code, down to the next listing (Z-mat manual, 44 pages, 2026-12-23).
+        if (not head.strip() or head.rstrip().endswith("```") or tail.lstrip().startswith("```")
+                or CLOSED_RE.search(head) or head.rstrip().endswith("-")
                 or re.fullmatch(r"\s*\*\*[^*]+\*\*\s*", head) or not opens_lower(tail)
                 or not -2 <= below.y0 - above.y1 <= size or overlap < 0.5 * min(above.width, below.width)):
             continue
@@ -2096,6 +2194,8 @@ def margin_decision(line, repeated):
     if CAPTION_RE.match(line):
         return False, "caption-like line", False
     key = line_key(line)
+    if not key and "\ufffd" in line:  # what nothing can read is neither a page number nor a line seen before
+        return False, "unreadable line", False
     if is_page_number(key):
         return True, "page number", False
     if key in repeated:
@@ -2128,7 +2228,7 @@ def rescue_text(page, pdf_page, boxes, repeated):
     kept = []
     rect = pdf_page.rect
     height = rect.height or 1
-    for block in pdf_page.get_text("blocks"):
+    for block in pdf_page.get_text("blocks", flags=NOTE_FLAGS):
         if block[6] != 0 or any(rect.contains(pymupdf.Rect(block[:4])) for rect in figures):
             continue
         lines = [" ".join(line.split()) for line in block[4].split("\n")]
@@ -2231,18 +2331,22 @@ def margin_text(pdf_page, boxes, repeated, body, titles=frozenset(), page=None):
             return "already present in the page text"
         return "running bookmark title"
 
-    words = page_words(pdf_page)
+    def lines_in(words, bbox):
+        a, b, c, d = bbox
+        grouped = {}
+        for x0, y0, x1, y1, word, block, line, _ in words:
+            if a <= (x0 + x1) / 2 < c and b <= (y0 + y1) / 2 < d:
+                grouped.setdefault((block, line), []).append(word)
+        return [" ".join(line) for line in grouped.values()]
+
+    # A running line is known by its codes, the same from page to page, even where nothing tells its characters.
+    words, told = page_words(pdf_page), page_words(pdf_page, flags=NOTE_FLAGS)
     known = norm(body)
     above, below = [], []
     for box in boxes:
         if box["class"] not in {"page-header", "page-footer"}:
             continue
-        a, b, c, d = box["bbox"]
-        grouped = {}
-        for x0, y0, x1, y1, word, block, line, _ in words:
-            if a <= (x0 + x1) / 2 < c and b <= (y0 + y1) / 2 < d:
-                grouped.setdefault((block, line), []).append(word)
-        lines = [" ".join(line) for line in grouped.values()]
+        lines = lines_in(words, box["bbox"])
         if not lines:
             continue
         # A long running title wraps: its lines are only known together. As in 0.9.42, a mixed
@@ -2264,7 +2368,7 @@ def margin_text(pdf_page, boxes, repeated, body, titles=frozenset(), page=None):
                     reason, ambiguous = "mixed margin box", True
                 record_margin(page, line, "kept", reason, box["class"], ambiguous)
         (above if box["class"] == "page-header" else below).append(
-            repair_page_text(pdf_page, " ".join(lines)))
+            repair_page_text(pdf_page, " ".join(lines_in(told, box["bbox"]))))
     return "\n\n".join(above), "\n\n".join(below)
 
 
@@ -3683,6 +3787,17 @@ def mended(text, glued, rules, lifted=None, pdf_page=None):
     return re.sub("\x00(\\d+)\x00", lambda match: formulas[int(match.group(1))], text)
 
 
+def unreadable(text):
+    """How many characters of a page's text stand for nothing, and out of how many: "\ufffd", private codes.
+
+    The text of its pictures is left aside, since they show what it says: on two pages of the
+    LS-DYNA manual, 74 and 82 % of the characters are the labels of a flow chart, whose font
+    gives no Unicode, and the note is right.
+    """
+    shown = "".join(PICTURE_TEXT_RE.sub("", IMAGE_RE.sub("", text)).split())
+    return sum(char == "\ufffd" or unicodedata.category(char) in ("Cc", "Cn", "Co") for char in shown), len(shown)
+
+
 def read_native(doc, numbers, image_dir, slug, dpi, log):
     """Reads the pages that have text. Returns the pages and the image → original file table."""
     import pymupdf4llm  # late import: it loads the layout model
@@ -3744,9 +3859,11 @@ def read_native(doc, numbers, image_dir, slug, dpi, log):
                     page.notes.append("table with ambiguous Hangul/math characters kept as PDF text; "
                                       "not sent for formula reading without positive math context")
             margins = any(box["class"] in {"page-header", "page-footer"} for box in chunk["page_boxes"])
-            if repeated is None and (margins or not all_words(page.text)):
+            # A page left without a word has been emptied by the layout, unless it shows what nothing can read.
+            emptied = not all_words(page.text) and not unreadable(page.text)[0]
+            if repeated is None and (margins or emptied):
                 repeated = repeated_lines(doc)
-            if not all_words(page.text):
+            if emptied:
                 rescue_text(page, doc[number - 1], chunk["page_boxes"], repeated)
             elif margins:
                 above, below = margin_text(doc[number - 1], chunk["page_boxes"], repeated, page.text, titles, page)
@@ -3755,6 +3872,12 @@ def read_native(doc, numbers, image_dir, slug, dpi, log):
                     page.expected += collections.Counter(all_words(f"{above} {below}"))
             report_ambiguity(page, doc[number - 1])
             page.structure = drawn_structure(doc[number - 1], seen, tables)
+            lost, shown = unreadable(page.text)
+            if lost >= MIN_CHARS and lost > shown / 2:
+                # Its fonts give no Unicode, and `mend_fonts` does not know them: only a model can read it.
+                # Such pages were unreadable at 89 % or more (Boyce), those of twelve other PDFs at 2 % or less.
+                page = Page(number, f"*Page {number}: its fonts give no readable text, not converted.*",
+                            reader=UNREAD, reason="page without readable text")
             pages[number] = page
         log(f"  direct reading: {min(start + BATCH, len(numbers))}/{len(numbers)} pages")
     return pages, sources
@@ -3816,7 +3939,7 @@ def formula_parts(pdf_page, bbox, zone):
     Returns [] for a box of formulas alone. Otherwise its parts top to bottom: ("text", line)
     for a line of sentence, given by the PDF, and ("formula", zone) for what lies between.
     """
-    words = [w for w in pdf_page.get_text("words") if in_boxes(w, [bbox])]
+    words = [w for w in pdf_page.get_text("words", flags=NOTE_FLAGS) if in_boxes(w, [bbox])]
     if not words:
         return []
     body = body_height(pdf_page)
@@ -3851,7 +3974,7 @@ def given_parts(pdf_page, bbox, zone, text_boxes):
     page's text (`without_given_line`).
     """
     a, b, c, d = bbox
-    page_words = pdf_page.get_text("words")
+    page_words = pdf_page.get_text("words", flags=NOTE_FLAGS)
     formula = [w for w in page_words if in_boxes(w, [bbox]) and not in_boxes(w, text_boxes)]
     parts, top, last = [], zone[1], b
     for box in sorted(text_boxes, key=lambda box: box[1]):
@@ -4417,6 +4540,53 @@ def delimited(text):
     return "\n".join(lines)
 
 
+# A block of code, from its opening mark to the one that closes it as CommonMark pairs them, or the lines of a table.
+CODE_BLOCK_RE = re.compile(r"^(`{3,}|~{3,})[^`~\n]*\n(?:.*\n)*? {0,3}\1[`~]*[ \t]*$", re.M)
+OPEN_BLOCK_RE = re.compile(r"^(`{3,}|~{3,})[^`~\n]*$", re.M)
+TABLE_RE = re.compile(CODE_BLOCK_RE.pattern + r"|^\|.*(?:\n\|.*)+", re.M)
+
+
+def displayable(text):
+    """A page's text as a Markdown reader shows it whole, and what was wrong with it: keys of STRUCTURE.
+
+    - The cells a row has beyond its header are not shown. The direct reading leaves the bars of
+      the text bare, "|LAW| gives a table…" (as in LS-DYNA, Vol. II, p. 220), and they pass for the edges
+      of cells: the cells beyond the last column go back in it, with their bars.
+    - A table starts at the row above its rule. `mend_table` may write a head again on several
+      rows, the rule under the last one (MMPDS-08, p. 534): the rule goes under the first.
+    - A block of code or a formula left open takes in the pages that follow, up to the next mark,
+      and turns inside out all those of the note. It is closed with its page.
+    """
+    found = []
+
+    def whole(match):
+        lines = match[0].split("\n")
+        rule = next((i for i, line in enumerate(lines) if TABLE_RULE_RE.fullmatch(line.strip())), None)
+        if match[1] or rule is None:  # code, or lines of text between bars
+            return match[0]
+        lines.insert(1, lines.pop(rule))
+        width = len(table_cells(lines[1]))
+        for i, line in enumerate(lines):
+            cells = table_cells(line)
+            if len(cells) > width:
+                cells[width - 1:] = [r"\|".join(cells[width - 1:])]
+                found.append("row")
+            elif i == 0:  # a reader wants as many cells above the rule as in it
+                cells += [""] * (width - len(cells))
+            else:
+                continue
+            lines[i] = "|" + "|".join(cells) + "|"
+        return "\n".join(lines)
+
+    text = TABLE_RE.sub(whole, text)
+    prose = CODE_BLOCK_RE.sub("", text)
+    left = OPEN_BLOCK_RE.search(prose)
+    if left or len(re.findall(r"(?<!\\)\$\$", prose)) % 2:
+        text += "\n" + (left[1] if left else "$$")
+        found.append("open")
+    return text, found
+
+
 # Markup is no word of the page: the target of a link ("![…](image)"), an HTML tag and its
 # attributes, the name of a LaTeX environment and the columns of an array ("\begin{array}{rcl}").
 # A tag's name is followed by a space or its end: "$a<b$ and $c>d$" holds none.
@@ -4697,7 +4867,7 @@ def attach_lone_tags(text):
 def pdf_tags(pdf_page, zones):
     """The equation numbers the PDF prints in the formulas' zones, top to bottom: "1.20"."""
     tags = []
-    for x0, y0, x1, y1, word, *_ in sorted(pdf_page.get_text("words"), key=lambda w: (w[1], w[0])):
+    for x0, y0, x1, y1, word, *_ in sorted(pdf_page.get_text("words", flags=NOTE_FLAGS), key=lambda w: (w[1], w[0])):
         match = TAG_WORD_RE.fullmatch(word)
         if match and any(a <= (x0 + x1) / 2 < c and b <= (y0 + y1) / 2 < d for a, b, c, d in zones):
             tags.append(match.group(1))
@@ -4989,7 +5159,7 @@ def losses_note(model, words, digits, total, symbols, context=""):
 def zone_words(pdf_page, zone):
     """The PDF's words in a zone, in the PDF's order, mathematical letters repaired: (x0, y0, x1, y1, word)."""
     return [(*word[:4], repair_page_text(pdf_page, word[4]))
-            for word in pdf_page.get_text("words") if in_boxes(word, [zone])]
+            for word in pdf_page.get_text("words", flags=NOTE_FLAGS) if in_boxes(word, [zone])]
 
 
 def body_height(pdf_page):
@@ -6036,6 +6206,7 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
                               + ", ".join(f"({tag})" for tag in lost))
         page.text, orphans = anchor_images(text, page.text, page.formula_boxes)
         page.reader = model
+        page.structure = []  # the model wrote the tables itself: the direct reading's are gone
         if orphans:
             page.notes.append(f"{orphans} figure(s) put at the end of the page for want of an anchor")
     if reused:
@@ -6423,6 +6594,11 @@ def convert(pdf, out=None, level=1, pages=None, ocr_pages=None, ocr=None, models
 
     doc = pymupdf.open(pdf)
     try:
+        try:
+            mend_fonts(doc)
+        except (RuntimeError, TypeError, ValueError, pymupdf.mupdf.FzErrorBase) as error:
+            # In a damaged PDF, PyMuPDF may stumble on the name of a font and still read the pages.
+            log(f"Fonts left as the PDF gives them: {error}")
         return convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, log, zones, review, tables)
     finally:
         doc.close()
@@ -6529,7 +6705,9 @@ def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, l
         read_with_models(doc, ordered, models, ocr, dpi, log, zones, tables)
         for page in ordered:
             drop_unknown_images(page, sources)
-            page.text = delimited(page.text)
+            # What draws no sign (SYMBOL_FONTS, TEXT_GLYPHS) has no width: MuPDF may see a space after it.
+            page.text, found = displayable(delimited(re.sub("\u2060 ?", "", page.text)))
+            page.structure += found + ["signs"] * (unreadable(page.text)[0] > 0)
         for page in ordered:
             if page.expected is None or page.reader == UNREAD:
                 continue
@@ -6565,9 +6743,6 @@ def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, l
             if page.failed:
                 report.failed.append(page.number)
             report.notes += [(page.number, note) for note in page.notes]
-            # A model that read the whole page wrote its tables itself: the direct reading's are gone.
-            if page.reader != "pdf" and not page.reason.endswith("read one by one"):
-                page.structure = []
             report.structure += [(page.number, kind) for kind in page.structure]
         report.bookmarks, report.toc = len(marked), len(toc)
 

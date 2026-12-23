@@ -11,6 +11,12 @@ et ce que contient le compte rendu.
 - `<!-- p. 78 -->` repère chaque page du PDF, pour retrouver l'original. Quand une phrase
   court d'une page à la suivante, le repère termine la ligne qu'il coupe, pour que le
   paragraphe reste entier.
+- Certaines polices ne disent pas dans le PDF quels caractères elles dessinent, ou le disent
+  mal : celles du logiciel de composition 3B2 ne font que numéroter leurs signes (un livre entier
+  se lisait « ���� »), et les symboles de WordPerfect se lisent comme la touche qui les porte
+  (« ≥ 0.5 » donnait « $ 0.5 »). Leurs caractères sont rendus d'après une table de signes, chacun
+  contrôlé sur une page de deux livres ; un signe absent de la table s'écrit « � », il n'est jamais
+  deviné. Le PDF n'est pas modifié, ni l'image de ses pages.
 - Un paragraphe que la mise en page a coupé en deux au sein d'une page, là où une ligne porte
   des signes plus hauts comme les flèches des vecteurs, est recollé quand sa première partie
   s'arrête sans finir sa phrase et que la seconde continue par une minuscule, juste en dessous.
@@ -185,11 +191,22 @@ et ce que contient le compte rendu.
   Une grille demande trois filets verticaux : un tableau qui n'a que des filets horizontaux
   n'est pas mesuré, pas plus qu'une liste sur deux colonnes sans filets. Une page qu'un modèle a
   lue en entier n'est pas comptée : le modèle a écrit ses tableaux lui-même.
+- **Ce qu'un lecteur Markdown ne montrerait pas** est rétabli dans le texte final de chaque page,
+  qu'elle soit lue dans le PDF ou par un modèle, et compté dans le compte rendu. Un lecteur
+  abandonne les cases qu'une rangée a de plus que son en-tête, et les barres du texte en font
+  (« |LOI| donne une table… ») : elles reviennent dans la dernière colonne, avec leurs barres. Un
+  bloc de code ou une formule qu'un modèle a laissés ouverts avaleraient les pages suivantes :
+  ils sont fermés avec leur page. Les pages qui ont des caractères illisibles (« � » ou un code
+  privé) sont seulement comptées, sans regarder le texte de leurs images. Le trait d'un tableau
+  dont l'en-tête a été écrit sur plusieurs rangées passe sous la première, sans être compté :
+  rien ne s'y perd.
 - **Les pages scannées** sont lues entières par le modèle des scans. Une réponse coupée avant
   sa fin garde ce qui a été lu, mais la page compte comme une lecture en échec (code `3`) :
   rien sur un scan ne mesure ce qui manque. La réponse coupée est gardée en cache ; seul un
   autre modèle la relit. Une réponse coupée qui ne contient rien laisse la page non lue
-  (code `2`).
+  (code `2`). Une page dont plus de la moitié du texte est « � », parce que ses polices ne disent
+  pas leurs caractères, est lue de la même façon : sans modèle, elle reste non lue, plutôt que
+  donnée pour convertie.
 - Une page qui a du texte et qu'un modèle lit en entier (en repli, ou avec `--ocr-pages`)
   garde le texte du PDF si la lecture perd plus de 10 % des mots que porte le PDF, ou un seul
   nombre. La mesure se fait sur les mots du PDF, et non sur sa lecture directe, qui écrit les
@@ -240,7 +257,9 @@ La section « Conversion » de la note d'entrée liste les pages à vérifier : 
 un modèle, avec les mots qu'ajoute une lecture entière, celles où manquent des mots du PDF
 (avec ces mots), les pages non lues, et les signets introuvables. Elle compte aussi, par page, les tableaux
 dessinés que la conversion ne rend pas tels qu'ils sont dessinés : laissés en image, écrits en
-texte simple, ou écrits avec d'autres cases que celles des filets. Les pages qui perdent plusieurs mots (de trois lettres ou plus) sont
+texte simple, ou écrits avec d'autres cases que celles des filets ; et ce qu'un lecteur Markdown ne
+montrerait pas : rangées plus longues que leur en-tête, code ou formules laissés ouverts, caractères
+illisibles. Les pages qui perdent plusieurs mots (de trois lettres ou plus) sont
 données sous la forme d'une option `--ocr-pages`, pour les faire lire en entier par un
 modèle à une seconde passe ; une page dont la lecture entière a déjà été rejetée ne l'est pas.
 Un indice que le PDF colle à sa lettre (« DAB » pour D d'indice AB) compte comme un mot à part
@@ -272,5 +291,6 @@ manquante : relisez en regard du PDF les pages lues par un modèle.
   l'ont fait. `--ocr-pages` confie alors sa page au modèle.
 - Deux tableaux consécutifs sans filets restent réunis.
 - Un PDF sans signets donne un seul fichier.
-- Les figures d'une page scannée ne sont pas extraites, ni celles d'un scan à couche OCR lu
-  entier ; ses légendes peuvent se perdre avec elles.
+- Les figures d'une page scannée ne sont pas extraites, ni celles d'une page dont les polices ne
+  donnent aucun texte lisible, ou d'un scan à couche OCR lu entier ; ses légendes peuvent se
+  perdre avec elles.
