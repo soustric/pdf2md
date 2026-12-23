@@ -132,8 +132,9 @@ guide/
   mots qu'une justification serrée a collés sont séparés, les paragraphes et les lignes de
   tableau que la mise en page a coupés sont recollés, une formule composée dans un paragraphe
   en police mathématique est écrite en LaTeX (`$\bar{v}=\frac{\Delta x}{\Delta t}$`), les
-  listings de code restent des blocs de code, et les en-têtes et pieds de page sont retirés,
-  chaque retrait étant consigné.
+  listings de code restent des blocs de code, une liste de noms face à leurs descriptions
+  devient un tableau, et les en-têtes et pieds de page sont retirés, chaque retrait étant
+  consigné.
 - **Rien n'est jamais effacé** dans le dossier de sortie, même avec `--overwrite`.
 
 ## Le recours aux modèles
@@ -190,8 +191,11 @@ Le modèle doit accepter les images. Quand le service n'a pas le sien, désignez
 
 - **Mistral OCR** est fait pour lire des documents : il prend l'image seule et rend son
   Markdown, à un prix par page. `mistral-eu` est l'adresse qui garde les pages dans l'Union
-  européenne. Ses lectures passent par les mêmes contrôles que celles de tout modèle ; elles
-  n'ont pas encore été mesurées au banc des formules.
+  européenne. Ses lectures passent par les mêmes contrôles que celles de tout modèle. Au banc
+  des formules, il lit exactement 21 formules isolées sur 29, et 23 quand on lui donne la page
+  entière, en 2 à 3 secondes par page, contre 26 pour `glm-ocr` en 31 secondes ; interrogé sur
+  une seule formule, il répond avec le texte voisin quand la zone en contient, et cette
+  lecture est refusée.
 - Le `lightonocr-3-0.8b` de **Scaleway** reçoit l'image seule, la seule demande qu'il accepte,
   mais on ne peut pas s'y fier ici : aucune des 29 formules seules au banc, et sur huit pages
   entières du même manuel il a perdu de 4 à 15 % des mots selon la résolution, des nombres

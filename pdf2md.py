@@ -48,7 +48,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.53"
+__version__ = "0.9.56"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -1695,7 +1695,10 @@ def join_cut_words(markdown, words):
 
 
 def monospaced_lines(page, bbox):
-    """The lines of a zone, spaces kept, if all its text is in a monospaced font; else None."""
+    """The lines of a zone, spaces kept, if all its text is in a monospaced font; else None.
+
+    The dots that stand for lines left out of a listing are set in another font: they are its
+    own all the same."""
     rect, lines = pymupdf.Rect(bbox), []
     for block in page.get_text("dict", clip=rect)["blocks"]:
         for line in block.get("lines", []):
@@ -1704,27 +1707,49 @@ def monospaced_lines(page, bbox):
                 continue
             spans = [span for span in line["spans"] if span["text"].strip()]
             if any(not span["flags"] & pymupdf.TEXT_FONT_MONOSPACED and not MONO_FONT_RE.search(span["font"])
-                   for span in spans):
+                   and span["text"].strip(" \u22ee\u22ef\u2026.") for span in spans):
                 return None
             if spans:
                 lines.append((y0, "".join(span["text"] for span in line["spans"]).rstrip()))
     return [text for _, text in sorted(lines)] or None
 
 
-def fence_code(page, chunk):
-    """The page text where a listing the layout took for list items is code again.
+def drawn_over(page, bbox):
+    """Whether a zone holds an image, or a drawing other than a straight rule or a frame."""
+    rect = pymupdf.Rect(bbox)
+    if any(pymupdf.Rect(image["bbox"]).intersects(rect) for image in page.get_image_info()):
+        return True
+    for drawing in page.get_drawings():
+        if pymupdf.Rect(drawing["rect"]).intersects(rect) and any(item[0] not in ("l", "re") for item in drawing["items"]):
+            return True
+    return False
+
+
+# The boxes a listing may come in, besides those of text, which the direct reading already fences;
+# and those its first or last line may come in, alone, taken for a heading or a caption.
+LISTING_CLASSES = ("list-item", "table", "picture")
+LISTING_LINE_CLASSES = ("section-header", "caption")
+
+
+def fence_code(page, chunk, fenced=None):
+    """The page text where a listing the layout took for something else is code again.
 
     The layout takes the lines of a listing that start with "$" (comments of an LS-DYNA
     input deck) for list items: they came out as bullets, several lines run into one, out
-    of the code block around them (three times in an LS-DYNA manual, 2026-12-07). A list
-    item all in a monospaced font is code. Returns the text and the boxes, with their
-    positions in the text moved to match.
+    of the code block around them (three times in an LS-DYNA manual, 2026-12-07). It takes
+    a listing whose columns line up for a table, its lines cut into cells, and a short one
+    for a picture, its lines joined by "<br>" under an image of them (eight pages of the same
+    manual, 2026-12-23). A box all in a monospaced font is code; a picture, only if nothing
+    is drawn there but rules. A line of a listing that opens with stars comes out as a heading:
+    a heading all in a monospaced font is code where it stands against a code block, not
+    elsewhere, where it may be the title of a command. Returns the text and the boxes, with
+    their positions in the text moved to match; `fenced` receives the index of each table,
+    picture or heading written as code.
     """
     text, boxes = chunk["text"], [dict(box) for box in chunk["page_boxes"]]
-    for box in sorted(boxes, key=lambda box: box["pos"][0], reverse=True):
-        lines = monospaced_lines(page, box["bbox"]) if box["class"] == "list-item" else None
-        if not lines:
-            continue
+
+    def write(box, lines):
+        nonlocal text
         start, end = box["pos"]
         code = "```\n" + "\n".join(lines) + "\n```\n\n"
         text = text[:start] + code + text[end:]
@@ -1732,6 +1757,27 @@ def fence_code(page, chunk):
             if other["pos"][0] >= end:
                 other["pos"] = (other["pos"][0] + len(code) - (end - start), other["pos"][1] + len(code) - (end - start))
         box["pos"] = (start, start + len(code))
+        if box["class"] != "list-item":
+            box["class"] = "text"
+            if fenced is not None:
+                fenced.append(box["index"])
+
+    for box in sorted(boxes, key=lambda box: box["pos"][0], reverse=True):
+        lines = (monospaced_lines(page, box["bbox"])
+                 if box["class"] in LISTING_CLASSES and box["pos"][1] > box["pos"][0] else None)
+        if lines and not (box["class"] == "picture" and drawn_over(page, box["bbox"])):
+            write(box, lines)
+    placed = sorted((box for box in boxes if box["pos"][1] > box["pos"][0]), key=lambda box: box["pos"][0])
+    reach = None
+    for order in (placed, placed[::-1]):  # down from the block above, then up from the block below
+        for first, second in zip(order, order[1:]):
+            if second["class"] not in LISTING_LINE_CLASSES or not text[slice(*first["pos"])].lstrip().startswith("```"):
+                continue
+            above, below = sorted((first["bbox"], second["bbox"]), key=lambda bbox: bbox[1])
+            reach = reach or 2 * (body_size(page.get_text("dict")["blocks"]) or 10)
+            lines = monospaced_lines(page, second["bbox"]) if -2 <= below[1] - above[3] <= reach else None
+            if lines:
+                write(second, lines)
     return text, boxes
 
 
@@ -1779,7 +1825,8 @@ def join_paragraphs(page, text, boxes):
         head, tail = text[first["pos"][0]:first["pos"][1]], text[second["pos"][0]:second["pos"][1]]
         above, below = pymupdf.Rect(first["bbox"]), pymupdf.Rect(second["bbox"])
         overlap = min(above.x1, below.x1) - max(above.x0, below.x0)
-        if (not head.strip() or CLOSED_RE.search(head) or head.rstrip().endswith("-")
+        # Two boxes of one listing are joined as code blocks (`join_code_blocks`), not as a sentence.
+        if (not head.strip() or head.rstrip().endswith("```") or CLOSED_RE.search(head) or head.rstrip().endswith("-")
                 or re.fullmatch(r"\s*\*\*[^*]+\*\*\s*", head) or not opens_lower(tail)
                 or not -2 <= below.y0 - above.y1 <= size or overlap < 0.5 * min(above.width, below.width)):
             continue
@@ -2577,7 +2624,14 @@ def row_atoms(glyphs, structures, marks, baseline, main, scripts=None):
             script = (g is not None and baseline is not None and g.c not in MATH_PIECES
                       and g.size < SCRIPT_SIZE * size and abs(g.oy - baseline) > SCRIPT_SHIFT * size)
         if script and host is not None and baseline is not None:
-            (host.sub if g.oy > baseline else host.sup).append(atom)
+            # The script of a script, smaller again and off its line, hangs on it: "p" over "ε", "n" over "p".
+            inner = max(host.sub + host.sup, key=lambda a: a.x1, default=None)
+            if (inner is not None and inner.kind == "glyph" and g.c not in ".,;:" and g.size < SCRIPT_SIZE * inner.base.size
+                    and abs(g.oy - inner.base.oy) > SCRIPT_SHIFT * inner.base.size):
+                (inner.sub if g.oy > inner.base.oy else inner.sup).append(atom)
+                inner.x1 = max(inner.x1, atom.x1)
+            else:
+                (host.sub if g.oy > baseline else host.sup).append(atom)
             host.x1 = max(host.x1, atom.x1)
             continue
         out.append(atom)
@@ -2633,6 +2687,10 @@ def scripts_of(glyphs, spaces=(), marks=None):
             if (abs(left.oy - g.oy) < 0.15 * g.size and abs(left.size - g.size) < 0.5
                     and g.x0 - left.x1 < 0.4 * g.size):
                 scripts.add(g)
+            # The script of a script: smaller again, off the line of the first and against it.
+            elif (g.c not in ".,;:" and g.size < SCRIPT_SIZE * left.size and g.x0 - left.x1 < 0.4 * left.size
+                    and SCRIPT_SHIFT * left.size < abs(g.oy - left.oy) < 0.75 * left.size):
+                scripts.add(g)
             continue
         # OpenStax sets a vector's index half an em after its arrow.
         edge = max(left.x1, marks[left].x1) if left in marks else left.x1
@@ -2671,7 +2729,10 @@ def box_rows(blocks, rect, strokes):
                  .most_common(1)[0][0] for row in rows]
     members = collections.defaultdict(list)
     for g in rest + spaces:
-        nearest = min(baselines, key=lambda b: abs(g.oy - b))
+        # An exponent climbs higher than an index goes down: the exponent of an exponent stands
+        # halfway to the line above, where an index of that line would never reach.
+        deep = 1.5 if g.size < 0.9 * body else 1
+        nearest = min(baselines, key=lambda b: (g.oy - b) * deep if g.oy > b else b - g.oy)
         if abs(g.oy - nearest) <= 0.8 * body:
             members[nearest].append(g)
     framed = collections.defaultdict(list)
@@ -3229,7 +3290,7 @@ def whole_runs(runs, glyphs):
 # The classes of layout boxes a list of names may be set in: its headings, then its lines.
 LIST_HEAD_CLASSES = ("text", "list-item", "section-header", "caption")
 LIST_BODY_CLASSES = ("text", "list-item")
-MIN_NAMES = 2  # a list of names has at least this many: one name and its text may be anything
+MIN_NAMES = 1  # a list of names has at least this many: its headings and their rule already tell it
 
 
 def name_lists(page, boxes):
@@ -3248,7 +3309,8 @@ def name_lists(page, boxes):
     between them, then lines that keep to the two columns. It stops at the first line that
     does not — a paragraph that fills the width, a name without a description — and at the
     first one a table, a picture or a title of the layout holds. A box of the layout is taken
-    whole or the list stops before it. Fewer than `MIN_NAMES` names: no list.
+    whole or the list stops before it. One name is enough, the last of a list at the top of
+    its page; lines of description alone, the end of one the page before began, are no list.
     """
     words = [word for word in page.get_text("words") if word[4].strip()]
     if not words:
@@ -3317,7 +3379,10 @@ def name_lists(page, boxes):
         for below, words_below in lines[k:]:
             name = [word for word in words_below if word[2] < edge - 2]
             text = [word for word in words_below if word[0] >= edge - 3]
-            if len(name) + len(text) != len(words_below) or not held(words_below, LIST_BODY_CLASSES):
+            # The layout takes a name for a title now and then: a line that keeps to the two columns
+            # is of the list whatever it is called, a lone word left of the descriptions is not.
+            kinds = LIST_HEAD_CLASSES if text else LIST_BODY_CLASSES
+            if len(name) + len(text) != len(words_below) or not held(words_below, kinds):
                 break
             if name and text:
                 # The description starts where the rule does, a blank away from the name.
@@ -3638,12 +3703,14 @@ def read_native(doc, numbers, image_dir, slug, dpi, log):
             text, boxes = set_name_lists(doc[number - 1], chunk)
             text, boxes, taken = inline_formulas(doc[number - 1], {**chunk, "text": text, "page_boxes": boxes})
             text, boxes = write_name_lists(text, boxes)
-            text, boxes = fence_code(doc[number - 1], {**chunk, "text": text, "page_boxes": boxes})
+            fenced = []
+            text, boxes = fence_code(doc[number - 1], {**chunk, "text": text, "page_boxes": boxes}, fenced)
             text, boxes = join_paragraphs(doc[number - 1], text, boxes)
             rewritten = []
             text, tables = separate_tables(doc[number - 1], {**chunk, "text": text, "page_boxes": boxes}, rewritten)
-            # A picture written again as tables is text like any other: its words are counted.
-            seen = [{**box, "class": "table"} if box["index"] in rewritten else box for box in chunk["page_boxes"]]
+            # A picture written again as tables, or as code, is text like any other: its words are counted.
+            seen = [{**box, "class": "table"} if box["index"] in rewritten
+                    else {**box, "class": "text"} if box["index"] in fenced else box for box in chunk["page_boxes"]]
             glued, rules = glued_words(doc[number - 1], taken), drawn_underscores(doc[number - 1])
             lifted = lifted_runs(doc[number - 1])
             page = Page(number, relink_images(mended(text, glued, rules, lifted, doc[number - 1]), slug, sources))

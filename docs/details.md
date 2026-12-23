@@ -25,7 +25,10 @@ it applies, with its limits.
   exponents, accents (the arrow of a vector, a bar, a dot), fractions and radicals, Greek
   letters and the styles of math alphabets, as in `$\vec{\mathbf{D}}_{AB}$` or
   `$\bar{v}=\frac{\Delta x}{\Delta t}$`. A letter in the italic of the text that carries an
-  index is one too, in a paragraph that holds a math font (`$\frac{1}{2}m_{1}v_{1}^{2}$`). A
+  index is one too, in a paragraph that holds a math font (`$\frac{1}{2}m_{1}v_{1}^{2}$`). The
+  script of a script, smaller again and off the line of the first, hangs on it (`$e_{V_{0}}$`,
+  `$x^{p^{n}}$`): the exponent of an exponent, which stands halfway to the line above, stays
+  on its own line. A
   number or a Greek letter alone stays text, a dollar sign of the text is escaped (`\$5`), and a
   formula that would leave a character of its own in the text stays text, as the PDF gives it.
 - A formula is delimited so that a Markdown reader takes it for one. Valid LaTeX between two
@@ -57,7 +60,14 @@ it applies, with its limits.
   blacklist. Every occurrence is recorded in `report.json` with `--review`; Markdown summaries
   are grouped by reason, not written as one note per page.
 - Code listings (text in a monospaced font) stay in code blocks, line by line, even where
-  the layout took some of their lines for list items.
+  the layout took some of their lines for list items, a listing whose columns line up for a
+  table, or a short one for a picture. A box all in a monospaced font is code, its lines
+  given whole and its spaces kept; the dots that stand for lines left out may be in another
+  font. A picture is code only if nothing is drawn there but straight rules: a curve among
+  monospaced labels stays a figure. A line of a listing the layout took for a heading is code
+  where it stands against a code block; elsewhere a heading in a monospaced font stays a
+  heading. A listing that holds a formula in another font is left
+  as the layout gave it.
 - In a table, the words the direct reading runs together ("seeRemark"), cuts at a column
   ("|Card 2.T|his card is r|equired.|") or leaves hyphenated across the lines of a cell are
   mended against the words the PDF gives there. A row whose cells hold several lines is rebuilt
@@ -136,12 +146,13 @@ it applies, with its limits.
   ("VARIABLE", "DESCRIPTION"), a rule under the second one only, then lines that keep to the
   two columns, each name alone left of where the rule starts. It stops at the first line that
   does not (a paragraph that fills the width, a lone word that ends no name), and at the first
-  one the layout holds in a table, a picture or a title; a box of the layout is taken whole
+  one the layout holds in a table or a picture, or in a title that does not keep to the two
+  columns (the layout takes a name for a title now and then); a box of the layout is taken whole
   or the list stops before it. Each cell is written as a paragraph is, from the same
   characters, so its formulas are in LaTeX (the size of the text, which tells an index from a
   letter, is read in the whole column: a cell may be one formula and nothing else); a bar is
-  `\vert` in a formula and `\|` in the text, a bare one would close the cell. Limits: with fewer than two names there is no table
-  (the end of a list at the top of a page, with one name or none, stays as read); nothing is
+  `\vert` in a formula and `\|` in the text, a bare one would close the cell. Limits: one name is enough, but with none there is no table
+  (the end of a description alone at the top of a page stays as read); nothing is
   carried from a page to the next, and a description the page break cuts opens the next
   table with an empty name; a list the layout took for a table is left to the rules of
   tables; the table is kept only if it loses no word the boxes gave.

@@ -128,8 +128,9 @@ guide/
 - **The direct reading is mended from what the PDF itself gives**, without a model: words a
   tight justification glued are cut apart, paragraphs and table rows the layout cut are whole
   again, a formula set inside a paragraph in a math font is written in LaTeX
-  (`$\bar{v}=\frac{\Delta x}{\Delta t}$`), code listings stay in code blocks, and running
-  headers and footers are dropped, each removal recorded.
+  (`$\bar{v}=\frac{\Delta x}{\Delta t}$`), code listings stay in code blocks, a list of names
+  facing their descriptions becomes a table, and running headers and footers are dropped,
+  each removal recorded.
 - **Nothing is ever deleted** in the output folder, even with `--overwrite`.
 
 ## How models are used
@@ -185,8 +186,10 @@ The model must accept images. Where the service has none of its own, name it wit
 
 - **Mistral OCR** is made for reading documents: it takes the image alone and returns its
   Markdown, at a price per page. `mistral-eu` is the address that keeps the pages in the
-  European Union. Its readings go through the same checks as any model's; they have not been
-  measured on the formula bench yet.
+  European Union. Its readings go through the same checks as any model's. On the formula
+  bench it reads 21 of 29 lone formulas exactly, and 23 when it is given the whole page, in 2
+  to 3 seconds a page, against 26 for `glm-ocr` in 31 seconds; asked for one formula, it
+  answers with the text around it when the zone holds some, and that reading is refused.
 - **Scaleway**'s `lightonocr-3-0.8b` is asked with the image alone, the only request it
   accepts, but is not one to rely on here: none of 29 lone formulas on the bench, and on eight
   whole pages of the same textbook it lost 4 to 15 % of the words, numbers among them, depending

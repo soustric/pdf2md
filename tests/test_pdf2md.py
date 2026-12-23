@@ -3202,6 +3202,83 @@ def test_a_listing_the_layout_took_for_list_items_is_code_again():
         "```\n*DEFINE_FUNCTION\n$ stress components\n  float s1, float s2,\n```\n\nText")
 
 
+def listing_page():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 90), "*KEYWORD_OF_MINE", fontname="cour", fontsize=10)
+    page.insert_text((72, 101), "$    FIRST    SECOND", fontname="cour", fontsize=10)
+    page.insert_text((72, 112), "       1.0       2.5", fontname="cour", fontsize=10)
+    return doc, page
+
+
+def test_a_listing_the_layout_took_for_a_table_or_a_picture_is_code_again():
+    code = "```\n*KEYWORD_OF_MINE\n$    FIRST    SECOND\n       1.0       2.5\n```\n\n"
+    table = "|`*KEYWORD_OF_MINE`<br>`$    FIRST`|`SECOND`|\n|---|---|\n|`1.0`|`2.5`|\n\n"
+    picture = ("![](listing-1-0.png)\n\n<!-- Start of picture text -->\n*KEYWORD_OF_MINE<br>$    FIRST    SECOND<br>"
+               "       1.0       2.5<br><!-- End of picture text -->\n\n")
+    for kind, written in (("table", table), ("picture", picture)):
+        doc, page = listing_page()
+        text = written + "After.\n"
+        boxes = [{"index": 0, "class": kind, "bbox": (70, 80, 300, 115), "pos": (0, len(written))},
+                 {"index": 1, "class": "text", "bbox": (70, 130, 300, 143), "pos": (len(written), len(text))}]
+        indexes = []
+        fenced, moved = pdf2md.fence_code(page, {"text": text, "page_boxes": boxes}, indexes)
+        assert fenced == code + "After.\n" and indexes == [0]
+        # No longer a table to separate nor a picture to skip: its words are counted as text.
+        assert moved[0]["class"] == "text" and fenced[slice(*moved[1]["pos"])] == "After.\n"
+    # Dots in another font stand for the lines left out: the listing is still one.
+    doc, page = listing_page()
+    page.insert_text((120, 123), ". . .", fontsize=10)
+    boxes = [{"index": 0, "class": "table", "bbox": (70, 80, 300, 126), "pos": (0, len(table))}]
+    assert pdf2md.fence_code(page, {"text": table, "page_boxes": boxes})[0].startswith("```\n*KEYWORD_OF_MINE\n")
+    # A word in a proportional font: a table like any other.
+    doc, page = listing_page()
+    page.insert_text((72, 123), "Total", fontsize=10)
+    assert pdf2md.fence_code(page, {"text": table, "page_boxes": boxes})[0] == table
+    # A curve drawn among monospaced labels is a figure, and stays one.
+    doc, page = listing_page()
+    page.draw_bezier((80, 85), (120, 60), (160, 130), (200, 100))
+    boxes = [{"index": 0, "class": "picture", "bbox": (70, 80, 300, 115), "pos": (0, len(picture))}]
+    assert pdf2md.fence_code(page, {"text": picture, "page_boxes": boxes})[0] == picture
+    # A frame around the listing is no figure.
+    doc, page = listing_page()
+    page.draw_rect((71, 81, 299, 114))
+    assert pdf2md.fence_code(page, {"text": picture, "page_boxes": boxes})[0] == code
+
+
+def test_a_line_of_a_listing_taken_for_a_heading_is_code_against_a_code_block_only():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 90), "***opening", fontname="cour", fontsize=10)
+    page.insert_text((72, 102), " *value 1.0", fontname="cour", fontsize=10)
+    page.insert_text((72, 114), "***closing", fontname="cour", fontsize=10)
+    page.insert_text((72, 200), "***command", fontname="cour", fontsize=10)
+    parts = ["### `***opening` \n\n", "```\n *value 1.0\n```\n\n", "### `***closing` \n\n", "### `***command` \n\n"]
+    rects = [(70, 80, 300, 92), (70, 93, 300, 104), (70, 105, 300, 116), (70, 190, 300, 202)]
+    boxes, at = [], 0
+    for index, (part, rect) in enumerate(zip(parts, rects)):
+        boxes.append({"index": index, "class": "text" if index == 1 else "section-header", "bbox": rect,
+                      "pos": (at, at + len(part))})
+        at += len(part)
+    indexes = []
+    fenced, moved = pdf2md.fence_code(page, {"text": "".join(parts), "page_boxes": boxes}, indexes)
+    assert pdf2md.join_code_blocks(fenced) == "```\n***opening\n *value 1.0\n***closing\n```\n\n### `***command` \n\n"
+    assert sorted(indexes) == [0, 2] and moved[3]["class"] == "section-header"
+
+
+def test_two_boxes_of_a_listing_are_not_joined_as_a_sentence():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 90), "*DEFINE_SOMETHING", fontname="cour", fontsize=10)
+    page.insert_text((72, 102), "value(a,b)=a+b", fontname="cour", fontsize=10)
+    first, second = "```\n*DEFINE_SOMETHING\n```\n\n", "```\nvalue(a,b)=a+b\n```\n\n"
+    boxes = [{"index": 0, "class": "text", "bbox": (70, 80, 300, 92), "pos": (0, len(first))},
+             {"index": 1, "class": "text", "bbox": (70, 93, 300, 105), "pos": (len(first), len(first + second))}]
+    joined, _ = pdf2md.join_paragraphs(page, first + second, boxes)
+    assert joined == first + second
+    assert pdf2md.join_code_blocks(joined) == "```\n*DEFINE_SOMETHING\nvalue(a,b)=a+b\n```\n\n"
+
+
 def test_code_blocks_that_only_blank_lines_separate_are_joined():
     assert pdf2md.join_code_blocks("```\na\n```\n\n```\nb\n```\n") == "```\na\nb\n```\n"
     # A block with a language, or text between, keeps them apart.
@@ -3997,6 +4074,30 @@ def test_a_radical_sign_without_unicode_against_its_bar_is_a_radical():
     found = pdf2md.find_structures(glyphs, [(94.5, 114.6, 148.3)], [], set(), glyphs)
     assert [atom.kind for atom in found] == ["sqrt"] and found[0].base is sign
     assert [atom.base.c for atom in found[0].num] == ["ω", "−", "α"]
+
+
+def test_the_script_of_a_script_hangs_on_it_and_stays_on_its_line():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    math_fonts(page)
+    italic = next(alias for alias, (name, _) in MATH_FONTS.items() if "Italic" in name)
+    set_text(page, 72, 100, "The upper line of the paragraph ends here", 12)
+    x = set_text(page, 72, 117.3, "and the term ", 12)
+    x = set_text(page, x, 117.3, "x", 12, italic)
+    x = set_text(page, x, 112.2, "p", 8.5, italic)
+    # Halfway between the two lines: the exponent of an exponent, not an index of the line above.
+    x = set_text(page, x, 108.6, "n", 6.5, italic)
+    x = set_text(page, x, 117.3, " goes on with ", 12)
+    x = set_text(page, x, 117.3, "y", 12, italic)
+    x = set_text(page, x, 119.5, "k", 8.5, italic)
+    x = set_text(page, x, 121, "0", 6.5, italic)
+    # A comma set small after an index is no index of it.
+    set_text(page, x, 119.5, ",", 6.5, italic)
+    blocks, strokes = pdf2md.raw_text_blocks(page), pdf2md.math_strokes(page)
+    rows = pdf2md.box_rows(blocks, pymupdf.Rect(70, 85, 500, 125), strokes)
+    written = {round(baseline): [pdf2md.latex_of(run) for run in pdf2md.formula_runs(atoms)] for baseline, atoms in rows}
+    assert written[100] == []
+    assert written[117] == ["x^{p^{n}}", "y_{k_{0}}"]
 
 
 def test_a_bar_over_an_index_is_the_superscript_of_its_base():
@@ -5047,13 +5148,21 @@ def test_a_list_of_names_is_known_by_its_headings_its_rule_and_its_two_columns()
         ("MID", ["Material identification: a unique number or a label which must be given."]),
         ("RO", ["Mass density"]),
         ("N", ["Coupling flag:", "EQ.0: none,", "EQ.1: coupled to the ellipsoid of this number, whatever its sign."])]
-    # Not a list: one name only; a rule under both headings (a table's); a box of the layout
-    # that is not text; headings over a paragraph that fills the width.
+    # Not a list: a rule under both headings (a table's); a box of the layout that is not text;
+    # headings over a paragraph that fills the width.
     boxes = chunk["page_boxes"]
     assert pdf2md.name_lists(page, [{**box, "class": "table"} if box["index"] == 1 else box for box in boxes]) == []
-    assert pdf2md.name_lists(page, [box for box in boxes if box["index"] != 1] + [
+    # One name is a list, the last of one that ends at the top of its page: it stops at the picture.
+    (_, rows), = pdf2md.name_lists(page, [box for box in boxes if box["index"] != 1] + [
         {"index": 1, "class": "text", "bbox": (85, 88, 460, 140), "pos": (0, 0)},
-        {"index": 5, "class": "picture", "bbox": (85, 150, 460, 165), "pos": (0, 0)}]) == []
+        {"index": 5, "class": "picture", "bbox": (85, 150, 460, 165), "pos": (0, 0)}])
+    assert [name and words(name) for name, _ in rows] == ["VARIABLE", "MID"]
+    # A name the layout took for a title is a name all the same, on a line that keeps to the two columns.
+    titled = [box for box in boxes if box["index"] != 1] + [
+        {"index": 1, "class": "text", "bbox": (85, 88, 460, 140), "pos": (0, 0)},
+        {"index": 5, "class": "section-header", "bbox": (85, 150, 460, 165), "pos": (0, 0)}]
+    (_, rows), = pdf2md.name_lists(page, titled)
+    assert [name and words(name) for name, _ in rows] == ["VARIABLE", "MID", "RO", "N"]
     page.draw_line((80, 107), (540, 107))
     assert len(pdf2md.name_lists(page, boxes)) == 1  # the rule under the descriptions is still there
     doc = pymupdf.open()

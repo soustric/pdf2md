@@ -27,7 +27,10 @@ chacune des règles qu'il applique, avec ses limites.
   fractions et racines, lettres grecques et styles des alphabets mathématiques, comme
   `$\vec{\mathbf{D}}_{AB}$` ou `$\bar{v}=\frac{\Delta x}{\Delta t}$`. Une lettre dans l'italique
   du texte qui porte un indice en est une aussi, dans un paragraphe qui contient une police
-  mathématique (`$\frac{1}{2}m_{1}v_{1}^{2}$`). Un nombre ou une lettre grecque seuls restent du
+  mathématique (`$\frac{1}{2}m_{1}v_{1}^{2}$`). L'indice ou l'exposant d'un autre, plus petit
+  encore et hors de la ligne du premier, s'accroche à lui (`$e_{V_{0}}$`, `$x^{p^{n}}$`) :
+  l'exposant d'un exposant, qui se tient à mi-chemin de la ligne du dessus, reste sur sa
+  ligne. Un nombre ou une lettre grecque seuls restent du
   texte, un signe dollar du texte est échappé (`\$5`), et une formule qui laisserait dans le
   texte un de ses caractères reste du texte, telle que le PDF la donne.
 - Une formule est délimitée de façon qu'un lecteur Markdown la prenne pour une formule. Du
@@ -63,7 +66,15 @@ chacune des règles qu'il applique, avec ses limites.
   avec `--review` ; les résumés Markdown sont groupés par raison, sans note par page.
 - Les listings de code (le texte en police à chasse fixe) restent dans des blocs de code,
   ligne à ligne, même là où la mise en page a pris certaines de leurs lignes pour des
-  éléments de liste.
+  éléments de liste, un listing aux colonnes alignées pour un tableau, ou un listing court
+  pour une image. Une boîte entièrement en police à chasse fixe est du code, ses lignes
+  rendues entières et ses espaces gardés ; les points qui tiennent lieu de lignes omises
+  peuvent être dans une autre police. Une image n'est du code que si rien n'y est dessiné
+  hormis des traits droits : une courbe parmi des étiquettes à chasse fixe reste une figure.
+  Une ligne de listing que la mise en page a prise pour un titre est du code là où elle
+  touche un bloc de code ; ailleurs, un titre en police à chasse fixe reste un titre.
+  Un listing qui porte une formule dans une autre police est laissé tel que la mise en page
+  l'a donné.
 - Dans un tableau, les mots que la lecture directe colle (« seeRemark »), coupe à une colonne
   (« |Card 2.T|his card is r|equired.| ») ou laisse coupés en fin de ligne d'une cellule sont
   réparés d'après les mots que le PDF y donne. Une ligne dont les cellules tiennent sur
@@ -152,13 +163,14 @@ chacune des règles qu'il applique, avec ses limites.
   puis des lignes qui tiennent dans les deux colonnes, chaque nom seul à gauche du début du
   filet. Elle s'arrête à la première ligne qui n'y tient pas (un paragraphe sur toute la
   largeur, un mot seul qui ne termine aucun nom), et à la première que la mise en page range
-  dans un tableau, une image ou un titre ; une boîte de la mise en page est prise entière ou
+  dans un tableau ou une image, ou dans un titre qui ne tient pas dans les deux colonnes (la
+  mise en page prend parfois un nom pour un titre) ; une boîte de la mise en page est prise entière ou
   la liste s'arrête avant elle. Chaque case est écrite comme l'est un paragraphe, à partir
   des mêmes caractères, donc ses formules sont en LaTeX (la taille du texte, qui distingue un
   indice d'une lettre, est lue dans toute la colonne : une case peut n'être qu'une formule) ;
   une barre s'écrit `\vert` dans une formule et `\|` dans le texte, une barre nue fermerait
-  la case. Limites : à moins de deux
-  noms, pas de tableau (la fin d'une liste en haut de page, avec un nom ou aucun, reste telle
+  la case. Limites : un nom suffit, mais sans
+  aucun nom, pas de tableau (la fin d'une description seule en haut de page reste telle
   que lue) ; rien n'est reporté d'une page à la suivante, et une description coupée par le
   saut de page ouvre le tableau suivant avec un nom vide ; une liste que la mise en page a
   prise pour un tableau est laissée aux règles des tableaux ; le tableau n'est gardé que s'il
