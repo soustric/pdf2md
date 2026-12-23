@@ -162,11 +162,12 @@ seconds each.
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-dark.svg">
   <img src="docs/images/bench-light.svg" width="100%"
-       alt="Bar chart of formulas read exactly out of 29 by local models; the numbers are in bench/results.md.">
+       alt="Bar chart of formulas read exactly out of 29 by local models and by Mistral OCR; the numbers are in bench/results.md.">
 </picture>
 
-Every measurement, local or remote, is in [`bench/results.md`](bench/results.md). They were
-made with pdf2md 0.9.6 to 0.9.9; formula reading has changed since.
+Every measurement, local or remote, is in [`bench/results.md`](bench/results.md). Those of
+the chart were made with pdf2md 0.9.6 to 0.9.9, but for Mistral OCR (0.9.53); formula reading has
+changed since.
 
 ### Remote services
 

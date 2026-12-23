@@ -167,11 +167,12 @@ essayés en local, à raison de quelques secondes par formule.
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-fr-dark.svg">
   <img src="docs/images/bench-fr-light.svg" width="100%"
-       alt="Graphique en barres : nombre de formules lues sans faute, sur 29, par des modèles locaux. Les chiffres sont dans bench/results.md.">
+       alt="Graphique en barres : nombre de formules lues sans faute, sur 29, par des modèles locaux et par Mistral OCR. Les chiffres sont dans bench/results.md.">
 </picture>
 
 Toutes les mesures, locales ou distantes, figurent dans [`bench/results.md`](bench/results.md).
-Elles ont été prises avec pdf2md 0.9.6 à 0.9.9 ; la lecture des formules a changé depuis.
+Celles du graphique ont été prises avec pdf2md 0.9.6 à 0.9.9, sauf celle de Mistral OCR (0.9.53) ;
+la lecture des formules a changé depuis.
 
 ### Services distants
 
