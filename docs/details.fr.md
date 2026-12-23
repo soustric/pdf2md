@@ -3,7 +3,8 @@
 # pdf2md en détail
 
 [`README.fr.md`](../README.fr.md) dit ce que fait pdf2md et comment le lancer. Cette page donne
-chacune des règles qu'il applique, avec ses limites.
+chacune des règles qu'il applique, avec ses limites, ce qui a été mesuré des services distants,
+et ce que contient le compte rendu.
 
 ## Ce que la lecture directe répare
 
@@ -208,3 +209,68 @@ chacune des règles qu'il applique, avec ses limites.
   perd plus de 10 % des mots de trois lettres ou plus de la couche, titre courant omis mis à
   part ; un nombre perdu ne la fait pas rejeter. Ses formules ne comptent pas parmi les mots
   qu'ajoute la lecture : la couche les lit comme des lettres.
+- Les lectures sont mises en cache : une conversion interrompue, relancée avec la même
+  commande, reprend sans rappeler le modèle pour les pages déjà lues. Un cache impossible à
+  écrire (disque plein) est signalé une fois, et la conversion continue sans lui.
+
+## Services distants
+
+[`README.fr.md`](../README.fr.md) nomme les services et leurs clés.
+
+- **Mistral OCR** est fait pour lire des documents : il prend l'image seule et rend son
+  Markdown, à un prix par page. `mistral-eu` est l'adresse qui garde les pages dans l'Union
+  européenne. Ses lectures passent par les mêmes contrôles que celles de tout modèle. Au banc
+  des formules, il lit exactement 21 formules isolées sur 29, et 23 quand on lui donne la page
+  entière, en 2 à 3 secondes par page, contre 26 pour `glm-ocr` en 31 secondes ; interrogé sur
+  une seule formule, il répond avec le texte voisin quand la zone en contient, et cette
+  lecture est refusée.
+- Le `lightonocr-3-0.8b` de **Scaleway** reçoit l'image seule, la seule demande qu'il accepte,
+  mais on ne peut pas s'y fier ici : aucune des 29 formules seules au banc, et sur huit pages
+  entières du même manuel il a perdu de 4 à 15 % des mots selon la résolution, des nombres
+  compris. Rien ne mesure la lecture d'un scan : préférez-y un modèle généraliste.
+- **`--jobs 4`** demande quatre lectures à la fois, quand un service en sert plusieurs : les
+  pages restent traitées dans l'ordre, et le résultat est le même. Seule la première lecture de
+  chaque formule, tableau ou page est demandée d'avance, le gain dépend donc du nombre de
+  relectures : 34 s ramenées à 22 s sur sept pages de formules chez Scaleway. Un service qui
+  répond 429 en veut moins.
+
+## Le compte rendu
+
+La section « Conversion » de la note d'entrée liste les pages à vérifier : celles lues par
+un modèle, avec les mots qu'ajoute une lecture entière, celles où manquent des mots du PDF
+(avec ces mots), les pages non lues, et les signets introuvables. Elle compte aussi, par page, les tableaux
+dessinés que la conversion ne rend pas tels qu'ils sont dessinés : laissés en image, écrits en
+texte simple, ou écrits avec d'autres cases que celles des filets. Les pages qui perdent plusieurs mots (de trois lettres ou plus) sont
+données sous la forme d'une option `--ocr-pages`, pour les faire lire en entier par un
+modèle à une seconde passe ; une page dont la lecture entière a déjà été rejetée ne l'est pas.
+Un indice que le PDF colle à sa lettre (« DAB » pour D d'indice AB) compte comme un mot à part
+là où les lectures l'en séparent : dans le LaTeX d'une formule, ou composé en police
+mathématique ou dans un style propre, mais pas dans un tableau. Une puissance reste un seul
+nombre (« 10⁴ » compte pour 104).
+`--review DIR` y ajoute `review.html`, qui montre chaque page signalée
+à côté de sa conversion, et `report.json`, destiné à un programme. La liste `margin_lines` de ce
+dernier consigne chaque occurrence de marge retirée ou ambiguë ; les lignes ambiguës conservées dans
+le texte signalent aussi leur page pour relecture. Le compte rendu Markdown groupe seulement ces
+décisions par raison. Gardez ce dossier hors d'un coffre synchronisé.
+
+La vérification des mots ne voit ni un symbole de formule, ni une page scannée, ni une figure
+manquante : relisez en regard du PDF les pages lues par un modèle.
+
+## Limites
+
+- Un caractère dont le plan mathématique a été tronqué n'est réparé que si son span ou le contexte de la page courante fournit une preuve positive de police mathématique. Les caractères ambigus entre hangul et mathématiques sont conservés tels qu'imprimés et signalés dans le rapport ; une police inconnue ou personnalisée, ou un conflit dans la même page, peut donc laisser le caractère non réparé.
+- Une légende et une ligne courante peuvent avoir le même texte, la même position et la même police.
+  Une ligne numérotée qui correspond à la règle de décalage peut être retirée, mais chaque retrait
+  est consigné dans `margin_lines` et signalé pour relecture. Les autres numérotations ambiguës sont
+  conservées et signalées ; une ligne exactement récurrente est toujours retirée après trois
+  occurrences, avec chaque retrait consigné plutôt que silencieux.
+- Une formule composée dans un paragraphe n'est reconstruite que si ce paragraphe contient une
+  police mathématique : une variable composée seule dans l'italique du texte reste telle que le
+  PDF la donne, de même qu'une formule que la mise en page prend pour une image, une formule que
+  la lecture ne peut écrire entière (un symbole auquel le PDF ne donne pas d'Unicode), ou celle
+  d'un bloc que les fonctions mêmes de pymupdf4llm ne réécriraient pas exactement comme elles
+  l'ont fait. `--ocr-pages` confie alors sa page au modèle.
+- Deux tableaux consécutifs sans filets restent réunis.
+- Un PDF sans signets donne un seul fichier.
+- Les figures d'une page scannée ne sont pas extraites, ni celles d'un scan à couche OCR lu
+  entier ; ses légendes peuvent se perdre avec elles.

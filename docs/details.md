@@ -3,7 +3,8 @@
 # pdf2md in detail
 
 [`README.md`](../README.md) says what pdf2md does and how to run it. This page gives each rule
-it applies, with its limits.
+it applies, with its limits, what was measured of the remote services, and what the report
+holds.
 
 ## What the direct reading mends
 
@@ -186,3 +187,61 @@ it applies, with its limits.
   the layer's words of three letters or more, a running head it leaves out aside; a lost
   number does not reject it. Its formulas do not count among the words the reading adds:
   the layer reads them as letters.
+- Readings are cached: an interrupted conversion, run again with the same command, resumes
+  without calling the model for pages already read. A cache that cannot be written (a full
+  disk) is reported once, and the conversion goes on without it.
+
+## Remote services
+
+[`README.md`](../README.md) names the services and their keys.
+
+- **Mistral OCR** is made for reading documents: it takes the image alone and returns its
+  Markdown, at a price per page. `mistral-eu` is the address that keeps the pages in the
+  European Union. Its readings go through the same checks as any model's. On the formula
+  bench it reads 21 of 29 lone formulas exactly, and 23 when it is given the whole page, in 2
+  to 3 seconds a page, against 26 for `glm-ocr` in 31 seconds; asked for one formula, it
+  answers with the text around it when the zone holds some, and that reading is refused.
+- **Scaleway**'s `lightonocr-3-0.8b` is asked with the image alone, the only request it
+  accepts, but is not one to rely on here: none of 29 lone formulas on the bench, and on eight
+  whole pages of the same textbook it lost 4 to 15 % of the words, numbers among them, depending
+  on the resolution. Nothing measures the reading of a scan: prefer a general model there.
+- **`--jobs 4`** asks four readings at once, where a service answers several: the pages are
+  still worked on in order, and the result is the same. Only the first reading of each formula,
+  table or page is asked ahead, so the gain depends on how many are read again: 34 s down to
+  22 s on seven pages of formulas at Scaleway. A service that answers 429 wants fewer.
+
+## The report
+
+The "Conversion" section of the entry note lists the pages to check: those read by a
+model, with the words a whole reading adds, those where PDF words are missing (with the
+words), unread pages, and bookmarks not found. It also counts, by page, the drawn tables the conversion
+did not give as drawn: left as pictures, written as plain text, or written with other cells than
+the ruled ones. Pages that lose several words (of three letters or more) are given as an
+`--ocr-pages` option, to have a model read them whole in a second run; a page whose whole
+reading was already rejected is not. An index the PDF sets against its letter ("DAB" for D with
+the index AB) counts as a word of its own where the readings write it apart: in a formula's
+LaTeX, or set in a math font or in a style of its own, but not in a table. A power stays one
+number ("10⁴" counts as 104). `--review DIR` adds `review.html`, each flagged page next to its
+conversion, and `report.json` for a program. The latter's `margin_lines` list records every dropped
+or ambiguous margin occurrence; ambiguous lines kept in the text also flag their page for review.
+The Markdown report only groups these decisions by reason. Keep that folder outside a synced vault.
+
+The word check cannot see a formula symbol, a scanned page, or a missing figure: review
+the pages read by a model against the PDF.
+
+## Limits
+
+- A character whose mathematical plane was cut is repaired only when its span or current-page context gives positive math-font evidence. Ambiguous Hangul/math characters are kept as printed and named in the report; unknown or custom fonts and conflicts on the same page may therefore remain unrepaired.
+- A caption and a running line can have identical text, position and font. A numbered line that
+  matches the page-offset rule may be dropped, but every removal is recorded in `margin_lines`
+  and flagged for review. Other ambiguous numbering is kept and flagged; an exactly recurrent
+  line is still dropped after three occurrences, with each removal recorded rather than silent.
+- A formula inside a paragraph is rebuilt only when the paragraph holds a math font: a variable
+  set alone in the italic of the text stays as the PDF text gives it, and so does a formula the
+  layout takes for a picture, one the reading cannot write whole (a symbol the PDF gives no
+  Unicode for), or one in a box that pymupdf4llm's own functions would not write again exactly
+  as it did. `--ocr-pages` sends such a page to the model.
+- Two consecutive tables without ruling lines stay merged.
+- A PDF without bookmarks gives a single file.
+- The figures of a scanned page are not extracted, nor are those of a scan with an OCR
+  layer read whole; its captions may be lost with them.

@@ -26,26 +26,12 @@ pdf2md converts a manual, a guide or a textbook into a folder of Markdown notes,
 chapter, ready for [Obsidian](https://obsidian.md) or any Markdown tool.
 
 - **The text comes from the PDF**, read by [pymupdf4llm](https://pymupdf.readthedocs.io/en/latest/pymupdf4llm/):
-  exact and fast, no model needed.
+  exact and fast, no vision model needed.
 - **The bookmarks give the structure**: headings, levels, and the split into files.
 - **A vision model reads only what the text cannot give**: formulas, tables that carry
-  symbols, scanned pages. Locally through Ollama, or through an OpenAI-compatible service.
-- **The conversion checks itself**: every PDF word missing from the result, every word a
-  model's reading of a whole page adds, and every page read by a model, is reported.
-
-## How it works
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-dark.svg">
-  <img src="docs/images/how-it-works-light.svg" width="100%"
-       alt="The PDF gives its bookmarks and its text. The text and its layout go straight into the Markdown notes; only formulas, symbol tables and scanned pages go to a vision model, whose LaTeX takes their place. A word check then produces the report.">
-</picture>
-
-Each formula is cropped and read on its own; its LaTeX replaces the formula in the PDF's
-text, and the text around it does not go through the model. Only scanned pages, and a page
-whose formulas cannot be read one by one or that `--ocr-pages` names, are sent to the model
-whole, text included: with `--api`, that text leaves the machine. A formula set inside a paragraph in a
-math font needs no model: its LaTeX is written from the characters and strokes of the PDF.
+  symbols, scanned pages. Locally through Ollama, or through a remote service.
+- **The conversion checks itself**: every PDF word missing from the result is reported, and
+  every page a model read.
 
 ## Quick start
 
@@ -55,24 +41,17 @@ With [uv](https://docs.astral.sh/uv/), nothing to install, nor even to download:
 uv run https://raw.githubusercontent.com/soustric/pdf2md/main/pdf2md.py guide.pdf
 ```
 
-From a copy of the file, `uv run pdf2md.py guide.pdf` does the same. To have it as a command:
-
-```
-uv tool install https://github.com/soustric/pdf2md/archive/refs/heads/main.zip
-pdf2md guide.pdf
-```
-
-`pipx install` takes the same address. Without uv:
-`pip install -r requirements.txt`, then `python pdf2md.py guide.pdf`. Python 3.11 or
-later: pymupdf4llm requires it. pymupdf4llm and PyMuPDF are pinned to the version tested: a new
-one changes the text, so it comes in only after a comparison with `bench/replay.py`.
-
-The models are only needed for formulas and scans:
+A PDF of text needs nothing more. Formulas and scans are read by two models, by default
+through [Ollama](https://ollama.com):
 
 ```
 ollama pull glm-ocr        # formulas and tables
 ollama pull qwen3.6:35b    # scanned pages
 ```
+
+To have it as a command: `uv tool install https://github.com/soustric/pdf2md/archive/refs/heads/main.zip`
+(`pipx install` takes the same address). Without uv: `pip install -r requirements.txt`, then
+`python pdf2md.py guide.pdf`, with Python 3.11 or later.
 
 ## Usage
 
@@ -125,39 +104,32 @@ guide/
 ```
 
 - `<!-- p. 78 -->` marks each page of the PDF, to find the original.
-- **The direct reading is mended from what the PDF itself gives**, without a model: words a
-  tight justification glued are cut apart, paragraphs and table rows the layout cut are whole
-  again, a formula set inside a paragraph in a math font is written in LaTeX
-  (`$\bar{v}=\frac{\Delta x}{\Delta t}$`), code listings stay in code blocks, a list of names
-  facing their descriptions becomes a table, and running headers and footers are dropped,
-  each removal recorded.
+- The entry note ends with the conversion report: the pages to check, and why.
 - **Nothing is ever deleted** in the output folder, even with `--overwrite`.
 
-## How models are used
+## How it works
 
-- **Formulas** are cropped and read one by one; the text around them stays the PDF's. A
-  reading that lacks words, digits or symbols the PDF prints there is read again at other
-  resolutions, and flagged for review if it still lacks something.
-- **Tables** that carry formulas are reread. The reading replaces the PDF's table, or only
-  its rows with formulas, when it keeps the table's shape, its numbers and its words.
-- **Scanned pages** are read whole by the scan model. An answer cut before its end counts
-  as a failed reading (exit `3`).
-- **A page with text that is read whole** (a formula that cannot be read alone,
-  `--ocr-pages`, a scan with an OCR layer) keeps the PDF text if the reading loses a number,
-  or more than 10 % of the words.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-dark.svg">
+  <img src="docs/images/how-it-works-light.svg" width="100%"
+       alt="The PDF gives its bookmarks and its text. The text and its layout go straight into the Markdown notes; only formulas, symbol tables and scanned pages go to a vision model, whose LaTeX takes their place. A word check then produces the report.">
+</picture>
 
-[`docs/details.md`](docs/details.md) gives each of these rules, and each repair of the direct
-reading, with its limits.
+- **Without a model**, the reading is mended from what the PDF itself gives: glued words cut
+  apart, cut paragraphs and table rows made whole, a formula inside a paragraph written in
+  LaTeX, code listings kept as code, running headers and footers dropped.
+- **Each formula is cropped and read on its own**; the text around it stays the PDF's. Tables
+  that carry formulas are reread, scanned pages are read whole.
+- **The PDF text wins over a model's**: a reading that loses a number, or more than 10 % of the
+  words, is rejected.
+- **Readings are cached**: an interrupted conversion, run again, resumes where it stopped.
 
-Readings are cached: an interrupted conversion, run again with the same command, resumes
-without calling the model for pages already read. A cache that cannot be written (a full
-disk) is reported once, and the conversion goes on without it.
+[`docs/details.md`](docs/details.md) gives each rule, with its limits.
 
-### Which formula model
+## Models
 
-`glm-ocr`, the default, is a small model made for reading documents. On the [formula bench](bench/README.md),
-it reads more formulas exactly than any other model tried locally, in a few
-seconds each.
+`glm-ocr`, the default, is a small model made for reading documents. On the
+[formula bench](bench/README.md), it reads more formulas exactly than any other model tried locally.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-dark.svg">
@@ -165,14 +137,12 @@ seconds each.
        alt="Bar chart of formulas read exactly out of 29 by local models and by Mistral OCR; the numbers are in bench/results.md.">
 </picture>
 
-Every measurement, local or remote, is in [`bench/results.md`](bench/results.md). Those of
-the chart were made with pdf2md 0.9.6 to 0.9.9, but for Mistral OCR (0.9.53); formula reading has
-changed since.
+Every measurement is in [`bench/results.md`](bench/results.md). Those of the chart were made
+with pdf2md 0.9.6 to 0.9.9, but for Mistral OCR (0.9.53); formula reading has changed since.
 
-### Remote services
-
-With `--api`, the pages a model reads **leave the machine** as images. The key is read from
-the environment only:
+With `--api`, what a model reads **leaves the machine** as images: formulas and tables one by
+one, and whole pages, text included, for scans, for `--ocr-pages` and for a page whose formulas
+cannot be read alone. The key is read from the environment only:
 
 | `--api` | Key | Model when none is named |
 | --- | --- | --- |
@@ -183,70 +153,46 @@ the environment only:
 | an address | `PDF2MD_API_KEY` (optional) | |
 
 The model must accept images. Where the service has none of its own, name it with
-`--formula-model` or `--scan-model`.
-
-- **Mistral OCR** is made for reading documents: it takes the image alone and returns its
-  Markdown, at a price per page. `mistral-eu` is the address that keeps the pages in the
-  European Union. Its readings go through the same checks as any model's. On the formula
-  bench it reads 21 of 29 lone formulas exactly, and 23 when it is given the whole page, in 2
-  to 3 seconds a page, against 26 for `glm-ocr` in 31 seconds; asked for one formula, it
-  answers with the text around it when the zone holds some, and that reading is refused.
-- **Scaleway**'s `lightonocr-3-0.8b` is asked with the image alone, the only request it
-  accepts, but is not one to rely on here: none of 29 lone formulas on the bench, and on eight
-  whole pages of the same textbook it lost 4 to 15 % of the words, numbers among them, depending
-  on the resolution. Nothing measures the reading of a scan: prefer a general model there.
-- **`--jobs 4`** asks four readings at once, where a service answers several: the pages are
-  still worked on in order, and the result is the same. Only the first reading of each formula,
-  table or page is asked ahead, so the gain depends on how many are read again: 34 s down to
-  22 s on seven pages of formulas at Scaleway. A service that answers 429 wants fewer.
+`--formula-model` or `--scan-model`. `mistral-eu` keeps the pages in the European Union.
 
 ## Reviewing a conversion
 
-The "Conversion" section of the entry note lists the pages to check: those read by a
-model, with the words a whole reading adds, those where PDF words are missing (with the
-words), unread pages, and bookmarks not found. It also counts, by page, the drawn tables the conversion
-did not give as drawn: left as pictures, written as plain text, or written with other cells than
-the ruled ones. Pages that lose several words (of three letters or more) are given as an
-`--ocr-pages` option, to have a model read them whole in a second run; a page whose whole
-reading was already rejected is not. An index the PDF sets against its letter ("DAB" for D with
-the index AB) counts as a word of its own where the readings write it apart: in a formula's
-LaTeX, or set in a math font or in a style of its own, but not in a table. A power stays one
-number ("10⁴" counts as 104). `--review DIR` adds `review.html`, each flagged page next to its
-conversion, and `report.json` for a program. The latter's `margin_lines` list records every dropped
-or ambiguous margin occurrence; ambiguous lines kept in the text also flag their page for review.
-The Markdown report only groups these decisions by reason. Keep that folder outside a synced vault.
+The report lists the pages to check: those a model read, those where PDF words are missing
+(with the words), and the pages left unread. `--review DIR` adds `review.html`, each flagged
+page next to its conversion, and `report.json` for a program.
 
 <p align="center">
   <img src="docs/images/review.png" width="760"
        alt="The review page: a summary of the conversion, then a flagged page shown as the PDF image next to its Markdown with rendered formulas, and the PDF words found missing.">
 </p>
 
-The word check cannot see a formula symbol, a scanned page, or a missing figure: review
-the pages read by a model against the PDF.
+The word check cannot see a formula symbol, a scanned page, or a missing figure: review the
+pages read by a model against the PDF.
 
-## Limitations
+## Limits
 
-- A character whose mathematical plane was cut is repaired only when its span or current-page context gives positive math-font evidence. Ambiguous Hangul/math characters are kept as printed and named in the report; unknown or custom fonts and conflicts on the same page may therefore remain unrepaired.
-- A caption and a running line can have identical text, position and font. A numbered line that
-  matches the page-offset rule may be dropped, but every removal is recorded in `margin_lines`
-  and flagged for review. Other ambiguous numbering is kept and flagged; an exactly recurrent
-  line is still dropped after three occurrences, with each removal recorded rather than silent.
-- A formula inside a paragraph is rebuilt only when the paragraph holds a math font: a variable
-  set alone in the italic of the text stays as the PDF text gives it, and so does a formula the
-  layout takes for a picture, one the reading cannot write whole (a symbol the PDF gives no
-  Unicode for), or one in a box that pymupdf4llm's own functions would not write again exactly
-  as it did. `--ocr-pages` sends such a page to the model.
-- Two consecutive tables without ruling lines stay merged.
 - A PDF without bookmarks gives a single file.
-- The figures of a scanned page are not extracted, nor are those of a scan with an OCR
-  layer read whole; its captions may be lost with them.
+- Two consecutive tables without ruling lines stay merged.
+- The figures of a scanned page are not extracted.
+- A variable set alone in the italic of the text stays as the PDF text gives it.
 
-## Formula bench
+The others are in [`docs/details.md`](docs/details.md#limits).
 
-`bench/bench.py` measures a model on formulas, against references reviewed by hand, and
-`bench/replay.py` replays a conversion from the cache of the models' readings, to check a
-change to pdf2md on hundreds of real pages without a model: see
-[`bench/README.md`](bench/README.md).
+## Next to Marker and Docling
+
+[Marker](https://github.com/datalab-to/marker) and
+[Docling](https://github.com/docling-project/docling) are the tools to try first for a PDF without
+bookmarks, a complex layout, a scan or another format: they find the structure with layout
+models. Like pdf2md, both can take the text from the PDF itself, and neither rewrites it with an
+LLM unless asked. pdf2md does less, for manuals with bookmarks:
+
+- **Lighter**: one file, no PyTorch, no GPU; its layout models are the few megabytes that
+  PyMuPDF carries.
+- **Bookmarks** make the headings, their levels and the split into one note per chapter.
+- **A word count**, page by page, of what the result lost.
+
+This comes from their documentation, read in December 2026: the three have not been measured
+against each other.
 
 ## Development
 
@@ -255,7 +201,9 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-The tests build their own PDFs and simulate the models.
+The tests build their own PDFs and simulate the models. pymupdf4llm and PyMuPDF are pinned: a
+new version changes the text, so it comes in only after a comparison with `bench/replay.py`
+([`bench/README.md`](bench/README.md)).
 
 ## License
 

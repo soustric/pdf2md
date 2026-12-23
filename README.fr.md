@@ -26,28 +26,12 @@ pdf2md fait d'un manuel, d'un guide ou d'un livre de cours un dossier de notes M
 raison d'un fichier par chapitre, prêt pour [Obsidian](https://obsidian.md) ou pour tout autre outil Markdown.
 
 - **Le texte vient du PDF** : [pymupdf4llm](https://pymupdf.readthedocs.io/en/latest/pymupdf4llm/)
-  le lit tel quel, vite et sans modèle.
+  le lit tel quel, vite et sans modèle de vision.
 - **Les signets donnent la structure** : titres, niveaux, découpage en fichiers.
 - **Un modèle de vision ne lit que ce que le texte ne donne pas** : formules, tableaux à
-  symboles, pages scannées. En local avec Ollama, ou par un service compatible OpenAI.
+  symboles, pages scannées. En local avec Ollama, ou par un service distant.
 - **La conversion se vérifie elle-même** : chaque mot du PDF absent du résultat est signalé,
-  de même que chaque mot qu'ajoute la lecture d'une page entière par un modèle, et chaque
-  page lue par un modèle.
-
-## Comment ça marche
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-fr-dark.svg">
-  <img src="docs/images/how-it-works-fr-light.svg" width="100%"
-       alt="Le PDF fournit ses signets et son texte. Le texte et sa mise en page vont directement dans les notes Markdown ; seuls les formules, les tableaux à symboles et les pages scannées passent par un modèle de vision, dont le LaTeX prend leur place. Une vérification des mots produit ensuite le compte rendu.">
-</picture>
-
-Chaque formule est découpée et lue à part, puis son LaTeX prend sa place dans le texte du
-PDF. Le texte qui l'entoure ne passe pas par le modèle. Seules les pages scannées, et une page
-dont les formules ne peuvent être lues une à une ou que nomme `--ocr-pages`, sont envoyées
-entières au modèle, texte compris : avec `--api`, ce texte quitte la machine. Une formule composée dans un paragraphe en
-police mathématique se passe de modèle : son LaTeX est écrit d'après les caractères et les
-traits du PDF.
+  de même que chaque page lue par un modèle.
 
 ## Démarrage rapide
 
@@ -57,24 +41,17 @@ Avec [uv](https://docs.astral.sh/uv/), rien à installer, ni même à téléchar
 uv run https://raw.githubusercontent.com/soustric/pdf2md/main/pdf2md.py guide.pdf
 ```
 
-Depuis une copie du fichier, `uv run pdf2md.py guide.pdf` fait de même. Pour en faire une commande :
-
-```
-uv tool install https://github.com/soustric/pdf2md/archive/refs/heads/main.zip
-pdf2md guide.pdf
-```
-
-`pipx install` prend la même adresse. Sans uv :
-`pip install -r requirements.txt`, puis `python pdf2md.py guide.pdf`. Python 3.11 ou
-plus récent : pymupdf4llm l'exige. pymupdf4llm et PyMuPDF sont fixés à la version testée : une
-nouvelle version change le texte, elle n'entre qu'après une comparaison avec `bench/replay.py`.
-
-Les modèles ne servent qu'aux formules et aux pages scannées :
+Un PDF de texte ne demande rien de plus. Les formules et les scans sont lus par deux modèles,
+par défaut avec [Ollama](https://ollama.com) :
 
 ```
 ollama pull glm-ocr        # formules et tableaux
 ollama pull qwen3.6:35b    # pages scannées
 ```
+
+Pour en faire une commande : `uv tool install https://github.com/soustric/pdf2md/archive/refs/heads/main.zip`
+(`pipx install` prend la même adresse). Sans uv : `pip install -r requirements.txt`, puis
+`python pdf2md.py guide.pdf`, avec Python 3.11 ou plus récent.
 
 ## Utilisation
 
@@ -128,41 +105,35 @@ guide/
 ```
 
 - `<!-- p. 78 -->` repère chaque page du PDF, pour retrouver l'original.
-- **La lecture directe est réparée d'après ce que le PDF donne lui-même**, sans modèle : les
-  mots qu'une justification serrée a collés sont séparés, les paragraphes et les lignes de
-  tableau que la mise en page a coupés sont recollés, une formule composée dans un paragraphe
-  en police mathématique est écrite en LaTeX (`$\bar{v}=\frac{\Delta x}{\Delta t}$`), les
-  listings de code restent des blocs de code, une liste de noms face à leurs descriptions
-  devient un tableau, et les en-têtes et pieds de page sont retirés, chaque retrait étant
-  consigné.
+- La note d'entrée se termine par le compte rendu de la conversion : les pages à vérifier, et
+  pourquoi.
 - **Rien n'est jamais effacé** dans le dossier de sortie, même avec `--overwrite`.
 
-## Le recours aux modèles
+## Comment ça marche
 
-- **Les formules** sont découpées et lues une à une ; le texte qui les entoure reste celui du
-  PDF. Une lecture à laquelle manquent des mots, des chiffres ou des symboles que le PDF
-  imprime à cet endroit est refaite à d'autres résolutions, et signalée pour relecture s'il lui
-  manque encore quelque chose.
-- **Les tableaux à formules** sont relus. La lecture remplace le tableau du PDF, ou seulement
-  ses lignes à formules, quand elle garde la forme du tableau, ses nombres et ses mots.
-- **Les pages scannées** sont lues entières par le modèle des scans. Une réponse coupée avant
-  la fin compte comme une lecture échouée (code `3`).
-- **Une page qui a du texte et qui est lue entière** (formule illisible seule, `--ocr-pages`,
-  scan à couche OCR) garde le texte du PDF si la lecture perd un nombre, ou plus de 10 % des
-  mots.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-fr-dark.svg">
+  <img src="docs/images/how-it-works-fr-light.svg" width="100%"
+       alt="Le PDF fournit ses signets et son texte. Le texte et sa mise en page vont directement dans les notes Markdown ; seuls les formules, les tableaux à symboles et les pages scannées passent par un modèle de vision, dont le LaTeX prend leur place. Une vérification des mots produit ensuite le compte rendu.">
+</picture>
 
-[`docs/details.fr.md`](docs/details.fr.md) donne chacune de ces règles, et chaque réparation
-de la lecture directe, avec ses limites.
+- **Sans modèle**, la lecture est réparée d'après ce que le PDF donne lui-même : mots collés
+  séparés, paragraphes et lignes de tableau coupés recollés, formule dans un paragraphe écrite
+  en LaTeX, listings gardés en blocs de code, en-têtes et pieds de page retirés.
+- **Chaque formule est découpée et lue à part** ; le texte qui l'entoure reste celui du PDF.
+  Les tableaux à formules sont relus, les pages scannées sont lues entières.
+- **Le texte du PDF l'emporte sur celui d'un modèle** : une lecture qui perd un nombre, ou plus
+  de 10 % des mots, est rejetée.
+- **Les lectures sont mises en cache** : une conversion interrompue, relancée, reprend où elle
+  s'était arrêtée.
 
-Les lectures sont mises en cache : une conversion interrompue, relancée avec la même
-commande, reprend sans rappeler le modèle pour les pages déjà lues. Un cache impossible à
-écrire (disque plein) est signalé une fois, et la conversion continue sans lui.
+[`docs/details.fr.md`](docs/details.fr.md) donne chaque règle, avec ses limites.
 
-### Quel modèle pour les formules ?
+## Les modèles
 
 `glm-ocr`, le modèle par défaut, est un petit modèle conçu pour lire des documents. Sur le
-[banc des formules](bench/README.fr.md), c'est lui qui en lit le plus sans faute parmi les modèles
-essayés en local, à raison de quelques secondes par formule.
+[banc des formules](bench/README.fr.md), c'est lui qui en lit le plus sans faute parmi les
+modèles essayés en local.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-fr-dark.svg">
@@ -170,14 +141,14 @@ essayés en local, à raison de quelques secondes par formule.
        alt="Graphique en barres : nombre de formules lues sans faute, sur 29, par des modèles locaux et par Mistral OCR. Les chiffres sont dans bench/results.md.">
 </picture>
 
-Toutes les mesures, locales ou distantes, figurent dans [`bench/results.md`](bench/results.md).
-Celles du graphique ont été prises avec pdf2md 0.9.6 à 0.9.9, sauf celle de Mistral OCR (0.9.53) ;
-la lecture des formules a changé depuis.
+Toutes les mesures figurent dans [`bench/results.md`](bench/results.md). Celles du graphique
+ont été prises avec pdf2md 0.9.6 à 0.9.9, sauf celle de Mistral OCR (0.9.53) ; la lecture des
+formules a changé depuis.
 
-### Services distants
-
-Avec `--api`, les pages lues par un modèle **quittent la machine**, sous forme d'images. La
-clé n'est lue que dans l'environnement :
+Avec `--api`, ce que lit un modèle **quitte la machine**, sous forme d'images : les formules et
+les tableaux un à un, et des pages entières, texte compris, pour les scans, pour `--ocr-pages`
+et pour une page dont les formules ne peuvent être lues seules. La clé n'est lue que dans
+l'environnement :
 
 | `--api` | Clé | Modèle si aucun n'est désigné |
 | --- | --- | --- |
@@ -188,43 +159,13 @@ clé n'est lue que dans l'environnement :
 | une adresse | `PDF2MD_API_KEY` (facultative) | |
 
 Le modèle doit accepter les images. Quand le service n'a pas le sien, désignez-le par
-`--formula-model` ou `--scan-model`.
-
-- **Mistral OCR** est fait pour lire des documents : il prend l'image seule et rend son
-  Markdown, à un prix par page. `mistral-eu` est l'adresse qui garde les pages dans l'Union
-  européenne. Ses lectures passent par les mêmes contrôles que celles de tout modèle. Au banc
-  des formules, il lit exactement 21 formules isolées sur 29, et 23 quand on lui donne la page
-  entière, en 2 à 3 secondes par page, contre 26 pour `glm-ocr` en 31 secondes ; interrogé sur
-  une seule formule, il répond avec le texte voisin quand la zone en contient, et cette
-  lecture est refusée.
-- Le `lightonocr-3-0.8b` de **Scaleway** reçoit l'image seule, la seule demande qu'il accepte,
-  mais on ne peut pas s'y fier ici : aucune des 29 formules seules au banc, et sur huit pages
-  entières du même manuel il a perdu de 4 à 15 % des mots selon la résolution, des nombres
-  compris. Rien ne mesure la lecture d'un scan : préférez-y un modèle généraliste.
-- **`--jobs 4`** demande quatre lectures à la fois, quand un service en sert plusieurs : les
-  pages restent traitées dans l'ordre, et le résultat est le même. Seule la première lecture de
-  chaque formule, tableau ou page est demandée d'avance, le gain dépend donc du nombre de
-  relectures : 34 s ramenées à 22 s sur sept pages de formules chez Scaleway. Un service qui
-  répond 429 en veut moins.
+`--formula-model` ou `--scan-model`. `mistral-eu` garde les pages dans l'Union européenne.
 
 ## Relire une conversion
 
-La section « Conversion » de la note d'entrée liste les pages à vérifier : celles lues par
-un modèle, avec les mots qu'ajoute une lecture entière, celles où manquent des mots du PDF
-(avec ces mots), les pages non lues, et les signets introuvables. Elle compte aussi, par page, les tableaux
-dessinés que la conversion ne rend pas tels qu'ils sont dessinés : laissés en image, écrits en
-texte simple, ou écrits avec d'autres cases que celles des filets. Les pages qui perdent plusieurs mots (de trois lettres ou plus) sont
-données sous la forme d'une option `--ocr-pages`, pour les faire lire en entier par un
-modèle à une seconde passe ; une page dont la lecture entière a déjà été rejetée ne l'est pas.
-Un indice que le PDF colle à sa lettre (« DAB » pour D d'indice AB) compte comme un mot à part
-là où les lectures l'en séparent : dans le LaTeX d'une formule, ou composé en police
-mathématique ou dans un style propre, mais pas dans un tableau. Une puissance reste un seul
-nombre (« 10⁴ » compte pour 104).
-`--review DIR` y ajoute `review.html`, qui montre chaque page signalée
-à côté de sa conversion, et `report.json`, destiné à un programme. La liste `margin_lines` de ce
-dernier consigne chaque occurrence de marge retirée ou ambiguë ; les lignes ambiguës conservées dans
-le texte signalent aussi leur page pour relecture. Le compte rendu Markdown groupe seulement ces
-décisions par raison. Gardez ce dossier hors d'un coffre synchronisé.
+Le compte rendu liste les pages à vérifier : celles lues par un modèle, celles où manquent des
+mots du PDF (avec ces mots), et les pages non lues. `--review DIR` y ajoute `review.html`, qui
+montre chaque page signalée à côté de sa conversion, et `report.json`, destiné à un programme.
 
 <p align="center">
   <img src="docs/images/review.png" width="760"
@@ -236,29 +177,29 @@ manquante : relisez en regard du PDF les pages lues par un modèle.
 
 ## Limites
 
-- Un caractère dont le plan mathématique a été tronqué n'est réparé que si son span ou le contexte de la page courante fournit une preuve positive de police mathématique. Les caractères ambigus entre hangul et mathématiques sont conservés tels qu'imprimés et signalés dans le rapport ; une police inconnue ou personnalisée, ou un conflit dans la même page, peut donc laisser le caractère non réparé.
-- Une légende et une ligne courante peuvent avoir le même texte, la même position et la même police.
-  Une ligne numérotée qui correspond à la règle de décalage peut être retirée, mais chaque retrait
-  est consigné dans `margin_lines` et signalé pour relecture. Les autres numérotations ambiguës sont
-  conservées et signalées ; une ligne exactement récurrente est toujours retirée après trois
-  occurrences, avec chaque retrait consigné plutôt que silencieux.
-- Une formule composée dans un paragraphe n'est reconstruite que si ce paragraphe contient une
-  police mathématique : une variable composée seule dans l'italique du texte reste telle que le
-  PDF la donne, de même qu'une formule que la mise en page prend pour une image, une formule que
-  la lecture ne peut écrire entière (un symbole auquel le PDF ne donne pas d'Unicode), ou celle
-  d'un bloc que les fonctions mêmes de pymupdf4llm ne réécriraient pas exactement comme elles
-  l'ont fait. `--ocr-pages` confie alors sa page au modèle.
-- Deux tableaux consécutifs sans filets restent réunis.
 - Un PDF sans signets donne un seul fichier.
-- Les figures d'une page scannée ne sont pas extraites, ni celles d'un scan à couche OCR lu
-  entier ; ses légendes peuvent se perdre avec elles.
+- Deux tableaux consécutifs sans filets restent réunis.
+- Les figures d'une page scannée ne sont pas extraites.
+- Une variable composée seule dans l'italique du texte reste telle que le PDF la donne.
 
-## Banc des formules
+Les autres sont dans [`docs/details.fr.md`](docs/details.fr.md#limites).
 
-`bench/bench.py` mesure un modèle sur les formules, en le comparant à des références relues à
-la main, et `bench/replay.py` rejoue une conversion à partir du cache des lectures des
-modèles, pour vérifier une modification de pdf2md sur des centaines de vraies pages sans
-modèle : voir [`bench/README.fr.md`](bench/README.fr.md).
+## À côté de Marker et de Docling
+
+[Marker](https://github.com/datalab-to/marker) et
+[Docling](https://github.com/docling-project/docling) sont les outils à essayer d'abord pour un
+PDF sans signets, une mise en page complexe, un scan ou un autre format : ils trouvent la
+structure avec des modèles de mise en page. Comme pdf2md, tous deux savent prendre le texte dans
+le PDF lui-même, et aucun ne le réécrit par un LLM sans qu'on le demande. pdf2md fait moins,
+pour des manuels à signets :
+
+- **Plus léger** : un seul fichier, pas de PyTorch, pas de GPU ; ses modèles de mise en page
+  sont les quelques mégaoctets que PyMuPDF embarque.
+- **Les signets** font les titres, leurs niveaux et le découpage en une note par chapitre.
+- **Un compte des mots**, page par page, de ce que le résultat a perdu.
+
+Cela vient de leur documentation, lue en décembre 2026 : les trois n'ont pas été mesurés l'un
+contre l'autre.
 
 ## Développement
 
@@ -267,7 +208,9 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-Les tests fabriquent leurs propres PDF et simulent les modèles.
+Les tests fabriquent leurs propres PDF et simulent les modèles. pymupdf4llm et PyMuPDF sont
+fixés à la version testée : une nouvelle version change le texte, elle n'entre qu'après une
+comparaison avec `bench/replay.py` ([`bench/README.fr.md`](bench/README.fr.md)).
 
 ## Licence
 
