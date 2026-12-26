@@ -33,6 +33,7 @@ import html
 import html.parser
 import itertools
 import json
+import math
 import os
 import pathlib
 import queue
@@ -48,7 +49,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.61"
+__version__ = "0.9.65"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -2485,9 +2486,10 @@ class Atom:
         self.x0 = glyph.x0 if glyph else x0
         self.x1 = glyph.x1 if glyph else x1
         self.accent = self.accent_glyph = None
-        self.sub, self.sup, self.num, self.den = [], [], [], []
+        self.sub, self.sup, self.num, self.den = [], [], [], []  # `den` is the index of a radical
         self.size = glyph.size if glyph else 10.0
-        self.rule_y = None
+        self.line = None  # of a fraction or a radical: the baseline of the row it stands on
+        self.top = self.bottom = None  # of a radical: its bar, the foot of its sign
         self.spaces = []  # the spaces inside a radicand, on the row: they go with the radical
 
     def glyphs(self):
@@ -2589,6 +2591,12 @@ def main_size(glyphs):
     return max(sizes) if sizes else common
 
 
+def letter_size(glyphs):
+    """The size of a part's largest letter or figure, however many smaller ones hang on it: for `main_size`,
+    the "l" of "l₀" is a delimiter over its index, and five scripts for two letters set the size of "√(δI² + δII²)"."""
+    return max((g.size for g in glyphs if plain_letters(g.c)), default=main_size(glyphs))
+
+
 def baseline_of(glyphs, size):
     lines = collections.Counter(round(g.oy, 1) for g in glyphs if g.size >= SCRIPT_SIZE * size)
     return lines.most_common(1)[0][0] if lines else None
@@ -2598,60 +2606,105 @@ def without_text_rows(part, everything, x0, x1, size, beside=()):
     """The glyphs of `part` that are not on a line of text running on past the rule: the line above
     a fraction, set close, is no numerator, nor is the line an underline or a radical's bar is under.
 
-    The parts of the fractions `beside`, rules at the same height, are no such line: two fractions
-    side by side have their numerators on one baseline (OpenStax p. 122).
+    `part` may hold radicals too, on the baseline of their row. The parts of the fractions
+    `beside`, rules at the same height, are no such line: two fractions side by side have their numerators
+    on one baseline (OpenStax p. 122). Nor is an exponent, which may stand as high as a numerator (p. 946).
     """
-    rows = {round(g.oy, 1) for g in part}
+    def row(item):
+        return round(item.line if isinstance(item, Atom) else item.oy, 1)
+
+    rows = {}
+    for item in part:
+        rows[row(item)] = max(rows.get(row(item), 0), item.size)
     text = {round(g.oy, 1) for g in everything
-            if round(g.oy, 1) in rows and (g.x1 < x0 - 0.8 * size or g.x0 > x1 + 0.8 * size)
+            if g.size >= SCRIPT_SIZE * rows.get(round(g.oy, 1), math.inf)
+            and (g.x1 < x0 - 0.8 * size or g.x0 > x1 + 0.8 * size)
             and not any(a - 0.5 <= g.xc <= b + 0.5 for _, a, b in beside)}
-    return [g for g in part if round(g.oy, 1) not in text]
+    return [item for item in part if row(item) not in text]
 
 
 def find_structures(glyphs, rules, steep, used, everything):
     """Fractions and radicals among the glyphs: a rule with a numerator above it and a denominator
-    below, or a radicand under a bar that a radical's stroke, or a "√", reaches."""
+    below, or a radicand under a bar that a radical's stroke, or a "√", reaches.
+
+    A radical holds all that stands between its bar and its foot, fractions included, and is read first:
+    a fraction read before it took its glyphs, and "√(F/μ)" came out "√F/μ" (OpenStax p. 817), "√(½ D:D)"
+    "√(D:D) ½" (LS-DYNA Vol. II, p. 2150). A fraction holds the radicals that stand in its parts.
+    """
     found = []
+    free = [g for g in glyphs if g not in used]
+    ink = [(g.c, (g.x0, g.y0, g.x1, g.y1), g.oy, g.size) for g in free]
+    everywhere = (-math.inf, -math.inf, math.inf, math.inf)
+    roots = drawn_roots(ink, (rules, steep), everywhere)
+    for (y, x0, x1, foot), sign in sorted(roots, key=lambda root: root[0][1] - root[0][2]):  # the widest first
+        under = [g for g in glyphs if g not in used and x0 - 0.5 <= g.xc <= x1 + 0.5
+                 and y < g.oy <= foot + 0.2 * g.size]
+        size = letter_size(under)
+        # The tallest root of the corpus is four times its letters (LS-DYNA Vol. I, p. 427): beyond, it is the frame
+        # of a chart, whose side touches its top.
+        if not under or foot - y > 4.5 * size:
+            continue
+        inner = [r for r in rules if y + 1.5 < r[0] < foot and x0 - 2 <= r[1] and r[2] <= x1 + 2]  # less its bar
+        signs = [free[i] for i in sign]
+        used.update(under + signs)
+        atom = Atom("sqrt", x0=min((g.x0 for g in signs), default=x0 - 0.5 * size), x1=x1)
+        if signs:
+            atom.base, *pieces = signs
+            atom.base.pieces = tuple(pieces)
+            # The index of a root, "∛", stands over its sign, and may start before it. It ends in the upper half of
+            # the sign, below the bar (LS-DYNA Vol. I, p. 3565; Peterson, p. 474): a script of the line above does not.
+            small = [g for g in glyphs if g not in used and g.size < SCRIPT_SIZE * size and g.x1 <= atom.base.x1
+                     and y < g.oy < y + 0.55 * (foot - y)]
+            index = [g for g in small if g.xc > atom.base.x0]
+            while index and (more := [g for g in small if g not in index
+                                      and g.x1 > min(i.x0 for i in index) - 0.15 * size]):
+                index += more
+            if index:
+                used.update(index)
+                atom.x0, atom.den = min([atom.x0] + [g.x0 for g in index]), parse_part(index, [], [], size)
+        atom.num = parse_part(under, inner, steep, size)
+        atom.top, atom.bottom, atom.size = y, foot, size
+        atom.line = baseline_of([part.base for part in atom.num if part.kind == "glyph"], size)
+        if atom.line is None:  # a fraction alone, or another radical
+            atom.line = next((part.line for part in atom.num if part.line is not None), y + 0.7 * size)
+        found.append(atom)
     for y, x0, x1 in sorted(rules, key=lambda r: r[2] - r[1]):
         others = [r for r in rules if r != (y, x0, x1)]  # a part is read without the rule that framed it
         inside = [g for g in glyphs if g not in used and x0 - 0.5 <= g.xc <= x1 + 0.5]
-        if not inside:
+        # A radical drawn with strokes starts half an em before its bar, or a little after.
+        held = [s for s in found if s.kind == "sqrt" and x0 - 0.25 * s.size <= s.x0 and s.x1 <= x1 + 0.5]
+        if not inside and not held:
             continue
-        size = main_size(inside)
-        below = [g for g in inside if y + 0.3 * g.size < g.oy < y + 1.6 * size]
-        radical = next((s for s in steep if abs(s[0] - x0) < 1.0 and abs(s[1] - y) < 1.0 and s[2] > 0.5 * size),
-                       None)
-        # MathTime's radical sign has no Unicode: MuPDF gives "�" (Adams).
-        sign = next((g for g in glyphs if (g.c == "√" or g.c == "\ufffd" and g.math) and g not in used
-                     and abs(g.x1 - x0) < 1.5
-                     and g.y0 - 1.5 < y < g.y0 + 0.4 * size), None)
-        # A radicand sits on the line of text, and the text runs on past its bar.
-        if (radical or sign) and below:
-            used.update(below)
-            atom = Atom("sqrt", x0=sign.x0 if sign else x0 - 0.5 * size, x1=x1)
-            if sign:
-                used.add(sign)
-                atom.base = sign
-            atom.num = parse_part(below, others, steep, size)
-            atom.rule_y, atom.size = y, size
-            found.append(atom)
-            continue
+        size = main_size(inside) if inside else max(s.size for s in held)
         if any(g.oy - 0.55 * g.size < y < g.oy - 0.05 * g.size for g in inside):
             continue  # struck through
-        beside = [r for r in others if abs(r[0] - y) < 0.3 * size]
-        above = without_text_rows([g for g in inside if y - 1.2 * size < g.oy < y - 0.05 * size], everything,
-                                  x0, x1, size, beside)
-        below = without_text_rows(below, everything, x0, x1, size, beside)
+
+        def parts(size):
+            """What stands above the rule, and below it, within the reach of letters of this size."""
+            beside = [r for r in others if abs(r[0] - y) < 0.3 * size]
+            return [without_text_rows(part, everything, x0, x1, size, beside) for part in (
+                [g for g in inside if y - 1.2 * size < g.oy < y - 0.05 * size]
+                + [s for s in held if y - 0.6 * size < s.bottom < y + 0.1 * size],
+                [g for g in inside if y + 0.3 * g.size < g.oy < y + 1.6 * size]
+                + [s for s in held if y - 0.1 * size < s.top < y + 0.6 * size])]
+
+        above, below = parts(size)
         if not above or not below:
             continue
-        left, right = min(g.x0 for g in above + below), max(g.x1 for g in above + below)
+        # The indices of its letters may outnumber them, and hang lower than their size reaches:
+        # "m_tracked m_reference" (LS-DYNA Vol. I, p. 2139).
+        letters = letter_size([part for part in above + below if isinstance(part, Glyph)] or inside)
+        if letters > size and all(wider := parts(letters)):
+            size, (above, below) = letters, wider
+        left, right = min(part.x0 for part in above + below), max(part.x1 for part in above + below)
         if left > x0 + 0.6 * size or right < x1 - 0.6 * size:
             continue  # the rule is longer than what it would divide: a table's, a figure's
-        used.update(above + below)
+        found = [s for s in found if s not in above and s not in below]
+        used.update(part for part in above + below if isinstance(part, Glyph))
         atom = Atom("frac", x0=x0, x1=x1)
         atom.num = parse_part(above, others, steep, size)
         atom.den = parse_part(below, others, steep, size)
-        atom.rule_y, atom.size = y, size
+        atom.line, atom.size = y + 0.3 * size, size
         found.append(atom)
     return found
 
@@ -2689,14 +2742,15 @@ def find_accents(glyphs, used):
     return marks
 
 
-def parse_part(glyphs, rules, steep, size):
-    """The atoms of a numerator, a denominator or a radicand: one row."""
-    inner = set()
-    structures = find_structures(glyphs, rules, steep, inner, glyphs)
+def parse_part(part, rules, steep, size):
+    """The atoms of a numerator, a denominator or a radicand: one row. `part` holds its glyphs, and the
+    radicals already read."""
+    inner, glyphs = set(), [g for g in part if isinstance(g, Glyph)]
+    structures = find_structures(glyphs, rules, steep, inner, glyphs) + [s for s in part if isinstance(s, Atom)]
     rest = [g for g in glyphs if g not in inner]
     marks = find_accents(rest, inner)
     rest = [g for g in rest if g not in inner]
-    main = main_size(rest) if rest else size
+    main = letter_size(rest) if rest else size
     return row_atoms(rest, structures, marks, baseline_of(rest, main), main)
 
 
@@ -2841,8 +2895,7 @@ def box_rows(blocks, rect, strokes):
             members[nearest].append(g)
     framed = collections.defaultdict(list)
     for structure in structures:
-        anchor = structure.rule_y + (0.3 if structure.kind == "frac" else 0.7) * body
-        framed[min(baselines, key=lambda b: abs(anchor - b))].append(structure)
+        framed[min(baselines, key=lambda b: abs(structure.line - b))].append(structure)
     out = []
     for b in baselines:
         inked = [g for g in members[b] if g.c.strip()]
@@ -3122,10 +3175,10 @@ def latex_of(atoms, nested=False):
             piece, previous = rf"\frac{{{num}}}{{{den}}}", "other"
             i += 1
         elif atom.kind == "sqrt":
-            inner = latex_of(atom.num, True)
-            if not inner:
+            inner, index = latex_of(atom.num, True), latex_of(atom.den, True) if atom.den else ""
+            if not inner or index is None:
                 return None
-            piece, previous = rf"\sqrt{{{inner}}}", "other"
+            piece, previous = rf"\sqrt[{index}]{{{inner}}}" if index else rf"\sqrt{{{inner}}}", "other"
             i += 1
         else:
             g = atom.base
@@ -5125,6 +5178,486 @@ def formula_losses(pdf_page, zone, latex, given=()):
     return words, {digit: count for digit, count in sorted(digits.items()) if count > 0}, total, dict(symbols)
 
 
+# A root is a sign and a bar, and only the bar says what it covers. A model reads the sign, and may
+# close the root too early: an LS-DYNA manual prints "√(3/2 s:s)", which glm-ocr wrote "√(3/2) s:s" at
+# every resolution (Vol. II, p. 210, seen on 2026-12-24). The formula is another one, and no word, digit
+# or symbol is lacking.
+ROOT_SIGNS = "√⎷"  # the second one is the foot of a tall sign, set as a stack of pieces
+# With accurate boxes, the height of a glyph is that of its ink, not of its font: a sign rises up to
+# its bar. The width stays the advance, which some fonts make wider than the ink.
+INK_FLAGS = NOTE_FLAGS | pymupdf.TEXT_ACCURATE_BBOXES
+LATEX_TOKEN_RE = re.compile(r"\\(?:begin|end)\s*\{[^{}]*\}(?:\s*\{[lcr|\s]*\})?|\\[A-Za-z]+|\\.|\S", re.S)
+ROOT_RE = re.compile(r"\\sqrt(?![A-Za-z])\s*(?:\[[^\]]*\]\s*)?")  # the index of a root, "[3]", is not under its bar
+# The signs a root holds, by one name each, whether the PDF prints them or a reading writes them. Of a
+# tall bracket, its top piece only.
+PRINTED_SIGNS = {**MATH_SYMBOLS, **MATH_RELATIONS, "⎛": "(", "⎞": ")", "⎡": "[", "⎤": "]", "⎧": r"\{", "⎫": r"\}",
+                 "°": r"\circ", "⋯": r"\ldots", "∶": ":", "–": "-", "—": "-", "\u3008": r"\langle", "\u3009": r"\rangle"}
+LATEX_SIGNS = {sign: sign for sign in PRINTED_SIGNS.values()} | {
+    r"\colon": ":", r"\prime": "'", r"\ast": "*", r"\dots": r"\ldots", r"\cdots": r"\ldots", r"\leq": r"\le",
+    r"\geq": r"\ge", r"\lbrace": r"\{", r"\rbrace": r"\}", r"\vert": "|", r"\lvert": "|", r"\rvert": "|", r"\mid": "|",
+    r"\Vert": r"\|", r"\lVert": r"\|", r"\rVert": r"\|", r"\parallel": r"\|",
+    r"\ell": "l", r"\hbar": "ħ"}  # these two are letters for the PDF
+# Left out of both: a stop or a comma, which a bar may run over, the sign of a root in a root, a bar
+# set as glyphs, a brace under a formula, the other pieces of a tall bracket, the "_" of a name.
+UNCOUNTED = frozenset(".,;√⎷\u2060⏞⏟_") | frozenset(MATH_PIECES) - frozenset(PRINTED_SIGNS)
+OPENING, CLOSING = frozenset(("(", "[", r"\{", r"\langle")), frozenset((")", "]", r"\}", r"\rangle"))
+BRACKETS = OPENING | CLOSING | {"|", r"\|"}
+JOINING = frozenset(MATH_RELATIONS.values()) | {":", "/"}  # what a term goes on after
+MAX_WAYS = 256  # of giving the roots of a formula their bars, each tried in some milliseconds
+
+
+def page_ink(pdf_page):
+    """The characters of the page's horizontal text: (character, box of its ink, baseline, size).
+
+    Word writes a mathematical letter in two halves, each of which MuPDF gives as the whole: the second has no width.
+    """
+    return [(char["c"], char["bbox"], char["origin"][1], span["size"])
+            for block in pdf_page.get_text("rawdict", flags=INK_FLAGS)["blocks"] for line in block.get("lines", ())
+            if abs(line["dir"][0] - 1) < 1e-3 for span in line["spans"] for char in span["chars"]
+            if char["c"].strip() and (char["c"] < "\U00010000" or char["bbox"][2] - char["bbox"][0] > 0.01)]
+
+
+def root_bars(ink, strokes, zone):
+    """The bars of the roots a zone prints, each with the foot of its sign: [(y, x0, x1, foot)]."""
+    return [bar for bar, _ in drawn_roots(ink, strokes, zone)]
+
+
+def drawn_roots(ink, strokes, zone):
+    """The roots a zone prints: [((y, x0, x1, foot) of its bar, the places in `ink` of its sign's characters)].
+
+    The bar starts at the top right corner of the sign. The sign is a glyph, or a stack of them when it
+    is tall; its font may give it no character (MathTime). Others draw it with strokes (OpenStax), or
+    its upper part only (MathType). The bar may be a row of glyphs (3B2). A sign without a bar,
+    "√3", says nothing of what it covers.
+    """
+    left, top, right, bottom = zone
+    ink = [(i, *mark) for i, mark in enumerate(ink) if in_boxes(mark[1], [zone])]
+    rules = [rule for rule in strokes[0] if top - 1 <= rule[0] <= bottom + 1 and left <= rule[1] < right]
+    # `mend_fonts` gives the pieces of a bar set as glyphs a character without width.
+    rules += [((y0 + y1) / 2, x0, x1) for _, char, (x0, y0, x1, y1), _, _ in ink
+              if char == "\u2060" and y1 - y0 < 1.2 and x1 - x0 > 1]
+    # By its middle, as a character: the top of a root on the next line may touch the zone.
+    steep = [(x, y, length) for x, y, length in strokes[1] if left <= x < right and top <= y + length / 2 < bottom]
+
+    def bar_from(x, y, before=0.6, after=0.6, above=1):
+        """The rule that starts near a point, with those that go on from it: a bar may be drawn in pieces."""
+        starts = [rule for rule in rules if -before < rule[1] - x < after and -above < rule[0] - y < 1]
+        if not starts:
+            return None
+        y, x0, x1 = min(starts, key=lambda rule: (round(abs(rule[1] - x)), -rule[2]))
+        while further := [end for level, start, end in rules
+                          if abs(level - y) < 0.3 and abs(start - x1) < 0.8 and end > x1]:
+            x1 = max(further)
+        return y, x0, x1
+
+    signs = []  # [x0, y0, x1, y1, has no character, size, the places of its pieces]
+    for i, char, (x0, y0, x1, y1), _, size in sorted(ink, key=lambda mark: mark[2][1]):
+        unknown = char == "\ufffd"
+        if unknown or char in ROOT_SIGNS:
+            piece = next((sign for sign in signs if sign[4] == unknown and abs(sign[0] - x0) < 0.6
+                          and abs(sign[2] - x1) < 1 and y0 <= sign[3] + 1), None)
+            if piece:
+                piece[3] = max(piece[3], y1)
+                piece[6].append(i)
+            else:
+                signs.append([x0, y0, x1, y1, unknown, size, [i]])
+    roots = []
+    for x0, y0, x1, y1, unknown, size, pieces in signs:
+        if not unknown:
+            bar = bar_from(x1, y0, before=(x1 - x0) / 2, after=1, above=2.5)
+        else:  # a glyph without a character is a sign only right against its bar, and as tall as one
+            bar = bar_from(x1, y0) if y1 - y0 > 0.8 * size else None
+        if bar:
+            roots.append(((*bar, y1), pieces))
+    for y, x0, x1 in rules:
+        if any(abs(y - bar[0]) < 1.5 and bar[1] - 2 <= x0 and x1 <= bar[2] + 2 for bar, _ in roots):
+            continue
+        # The longest: a thick stroke is drawn as its outline (LS-DYNA Vol. II, p. 583).
+        climb = max((length for x, level, length in steep if abs(x - x0) < 1 and abs(level - y) < 1),
+                    default=None)
+        if climb is not None:
+            lower = [sign for sign in signs if sign[1] - 2 <= y + climb <= sign[3] + 2 and abs(sign[2] - x0) < 8]
+            foot = max([y + climb] + [sign[3] for sign in lower])
+            roots.append(((*bar_from(x0, y, 0.1, 0.1, 0.1), foot), [i for sign in lower for i in sign[6]]))
+
+    def foot_of(y, x0, x1, foot):
+        """The foot of a root, or the baseline of a fraction's denominator just below it (Peterson, p. 529)."""
+        fractions = [r for r in rules if y + 1.5 < r[0] < foot and x0 - 2 <= r[1] and r[2] <= x1 + 2]
+        return max([foot] + [baseline for _, _, box, baseline, size in ink for level, start, end in fractions
+                             if start - 0.5 <= (box[0] + box[2]) / 2 <= end + 0.5
+                             and level < baseline < foot + 0.5 * size])
+
+    return [((*bar[:3], foot_of(*bar)), pieces) for bar, pieces in roots]
+
+
+def plain_letters(text):
+    """The letters and digits of a text, one way for the PDF and for LaTeX: "ϕ" is "φ", "ﬁ" is "fi", and
+    upsilon a "v", as the LS-DYNA manuals print it."""
+    text = unicodedata.normalize("NFKD", text).replace("\u2206", "Δ").replace("\u0131", "i").replace("\u0237", "j")
+    return [char for char in text.lower().replace("ς", "σ").replace("υ", "v") if char.isalnum()]
+
+
+def printed_content(text):
+    """The letters, digits and signs of a text of the PDF, each with its count. "\ufffd" stands for a
+    character nothing is known of: no reading holds it."""
+    # Three stops are an ellipsis, as the PDF prints it or as NFKC spells it.
+    text = re.sub(r"\.{3}|[·⋅]{3}", "⋯", unicodedata.normalize("NFKC", text))
+    content = collections.Counter(plain_letters(text))
+    for char in text:
+        if not (plain_letters(char) or char in UNCOUNTED or char.isspace() or unicodedata.category(char) in ("Mn", "Sk")):
+            content[PRINTED_SIGNS.get(char, "\ufffd")] += 1
+    return content
+
+
+def token_content(token):
+    """The letters, digits and sign a token of a reading prints, named as `printed_content` does."""
+    if token in UNCOUNTED:
+        return []
+    if token in LATEX_SIGNS:
+        return [LATEX_SIGNS[token]]
+    if token.startswith("\\"):
+        name = token[1:]
+        token = GREEK_COMMANDS.get(name) or (name if name in TEX_OPERATORS else "")
+    return plain_letters(token)
+
+
+def latex_content(latex):
+    return collections.Counter(key for token in LATEX_TOKEN_RE.findall(latex) for key in token_content(token))
+
+
+def letters_of(content):
+    return collections.Counter({key: count for key, count in content.items() if key.isalnum()})
+
+
+def shown_signs(content):
+    """The signs of a content as a note shows them: the PDF's characters, not LaTeX's commands."""
+    return "".join(sign if len(sign) == 1 else next(char for char, name in PRINTED_SIGNS.items() if name == sign)
+                   for sign in content.elements())
+
+
+def root_spans(latex):
+    """Where the content of each root of a reading starts and ends, its braces included."""
+    spans = []
+    for sign in ROOT_RE.finditer(latex):
+        level, end = 0, sign.end()
+        for token in LATEX_TOKEN_RE.finditer(latex, sign.end()):
+            level, end = level + (token.group() == "{") - (token.group() == "}"), token.end()
+            if level <= 0:
+                break
+        spans.append((sign.end(), end))
+    return spans
+
+
+def is_closed(latex, span):
+    """Whether a root of `root_spans` is closed, and before the end of its formula."""
+    tokens = LATEX_TOKEN_RE.findall(latex[slice(*span)])
+    return tokens.count("{") == tokens.count("}") and "$" not in tokens
+
+
+def read_roots(latex):
+    """The letters and digits of a reading, counted with the number of roots each stands in, and those of each root."""
+    spans = root_spans(latex)
+    depths, roots = collections.Counter(), [collections.Counter() for _ in spans]
+    for token in LATEX_TOKEN_RE.finditer(latex):
+        inside = [root for root, (start, end) in zip(roots, spans) if start <= token.start() < end]
+        for letter in filter(str.isalnum, token_content(token.group())):
+            depths[letter, len(inside)] += 1
+            for root in inside:
+                root[letter] += 1
+    return depths, roots
+
+
+def root_ends(latex, start):
+    """Where the root whose content starts at `start` could end, and what it would hold: [(place, content)].
+
+    The brace that closes it now is passed over. A place comes after a whole term, its scripts included,
+    never after an operator, and closes what the root opened. There is none past the group, the cell or
+    the row the root stands in.
+    """
+    tokens = [(token.group(), token.end()) for token in LATEX_TOKEN_RE.finditer(latex, start)]
+    own = latex.startswith("{", start)  # its closing brace is still ahead
+    places, content = [], collections.Counter()
+    level = opened = 0
+    upright = set()  # "|" and "‖" open and close with the same sign
+    before = ""
+    for (token, end), (after, _) in zip(tokens[own:], tokens[own + 1:] + [("", 0)]):
+        if token == "}" and level == 0 and own:
+            own = False
+            continue
+        level += token in ("{", r"\left") or token.startswith(r"\begin")
+        level -= token in ("}", r"\right") or token.startswith(r"\end")
+        sign = LATEX_SIGNS.get(token)
+        if before not in (r"\left", r"\right", r"\middle"):
+            opened += (sign in OPENING) - (sign in CLOSING)
+            upright ^= {sign} & {"|", r"\|"}
+        if level < 0 or opened < 0 or token == "$" or level == 0 and token in ("&", r"\\"):
+            break
+        content.update(token_content(token))
+        if (level == opened == 0 and not upright and token not in ("^", "_", r"\right")
+                and sign not in JOINING and after not in ("^", "_", "'", r"\prime", "{")):
+            places.append((end, content.copy()))
+        before = token
+    return places
+
+
+def roots_and_ends(latex, bars):
+    """For each root of a reading, its content and the bars it would fit if it ended elsewhere: {place of
+    the bar in `bars`, the first of those alike: where the root would end}."""
+    found = []
+    for start, end in root_spans(latex):
+        root, ends = latex_content(latex[start:end]), {}
+        for place, content in root_ends(latex, start):
+            if content != root and content in bars:
+                ends.setdefault(bars.index(content), place)
+        found.append((root, ends))
+    return found
+
+
+def printed_roots(pdf_page, drawn, zone, given=()):
+    """The characters a zone prints, as [(place in the ink, character, number of bars above it)], and for
+    each bar, the places of those it covers and its content. `drawn` is (`page_ink`, `math_strokes`)."""
+    ink, strokes = drawn
+    bars = root_bars(ink, strokes, zone)
+    marks, covered = [], [[] for _ in bars]
+    for i, (char, box, baseline, size) in enumerate(ink if bars else ()):
+        if in_boxes(box, [zone]) and not in_boxes(box, given):
+            x, char = (box[0] + box[2]) / 2, repair_page_text(pdf_page, char)
+            above = [under for under, (y, x0, x1, foot) in zip(covered, bars)
+                     if x0 - 0.5 <= x <= x1 + 0.5 and y < baseline <= foot + 0.2 * size]
+            marks.append((i, char, len(above)))
+            for under in above:
+                under.append((i, char))
+    return marks, [([i for i, _ in under], printed_content("".join(char for _, char in under))) for under in covered]
+
+
+def shown_marks(pdf_page, ink, places):
+    """The characters at these places of the ink, with the signs that stand between them; a blank for anything else,
+    and between two words."""
+    places, shown = sorted(set(places)), ""
+    for last, place in zip(places[:1] + places, places):
+        between = "".join(char for char, *_ in ink[last + 1:place] if char not in "\u2060\ufffd")
+        apart = (not between and plain_letters(ink[last][0]) and plain_letters(ink[place][0])
+                 and ink[place][1][0] - ink[last][1][2] > 0.2 * ink[place][3])
+        shown += (" " if apart or plain_letters(between) else between) + ink[place][0]
+    return repair_page_text(pdf_page, shown)
+
+
+def root_errors(pdf_page, drawn, zone, latex, given=()):
+    """What a reading leaves out of a root, and what it takes in, that the PDF does not: two texts, both
+    empty when its roots are the PDF's.
+
+    Each letter or digit counts with the number of bars above it in the PDF (`drawn`: `page_ink` and
+    `math_strokes`), of roots around it in the reading. One that lacks under a root and is in excess out of
+    it was moved. A letter misread, lost or repeated was not: `formula_losses` sees to it. A sign counts
+    only where every letter stands on its side, and where the root could hold just what its bar covers: the
+    PDF may give a sign another character, or none.
+    """
+    ink = drawn[0]
+    marks, covered = printed_roots(pdf_page, drawn, zone, given)
+    if not covered:
+        return "", ""
+    printed = collections.defaultdict(list)  # (letter, bars above it) → where it stands in `ink`
+    for i, char, depth in marks:
+        for letter in plain_letters(char):
+            printed[letter, depth].append(i)
+    bars = [bar for _, bar in covered]
+    read, roots = read_roots(latex)
+    excess = read - collections.Counter({key: len(places) for key, places in printed.items()})
+    # A root read as printed lost nothing: a letter it shares with another was moved out of the other.
+    whole = {i for under, bar in covered if letters_of(bar) in roots for i in under}
+    left_out, taken_in = [], []
+    for (letter, depth), places in printed.items():
+        lacking = len(places) - read[letter, depth]
+        for wrong in range(len(roots) + 1):
+            count = min(lacking, excess[letter, wrong])
+            if count > 0:
+                if wrong < depth:  # what a root leaves out is its end
+                    left_out += sorted(places, key=lambda i: i not in whole)[-count:]
+                else:
+                    taken_in += places[:count]
+                lacking -= count
+                excess[letter, wrong] -= count
+    if len(roots) > len(bars):
+        taken_in = []  # the bar of a root was not recognised: nothing tells what it covers
+    if not left_out and not taken_in:
+        for root, ends in roots_and_ends(latex, bars):
+            fitting = [bars[n] for n in ends if letters_of(bars[n]) == letters_of(root)]
+            if fitting and root not in bars:
+                return shown_signs(fitting[0] - root), shown_signs(root - fitting[0])
+
+    return shown_marks(pdf_page, ink, left_out), shown_marks(pdf_page, ink, taken_in)
+
+
+def may_move(root, bar):
+    """Whether a root may be ended elsewhere to hold what a bar covers: further on, or on the other side of a bracket."""
+    return letters_of(root) < letters_of(bar) or BRACKETS.issuperset((bar - root) + (root - bar))
+
+
+def roots_ended(latex, places):
+    """A reading, each root of `places` ended elsewhere: {(start, end) of its content: where it ends instead}."""
+    edits = []  # (where, how many characters go, what comes instead)
+    for (start, end), place in places.items():
+        if latex.startswith("{", start):
+            edits.append((end - 1, 1, "" if latex[end:end + 1].isspace() else " "))
+        else:
+            edits.append((start, 0, "{"))
+        edits.append((place, 0, "}"))
+    for where, gone, added in sorted(edits, reverse=True):
+        latex = latex[:where] + added + latex[where + gone:]
+    return latex
+
+
+def mend_roots(pdf_page, drawn, zone, latex, given=()):
+    """A reading whose roots end where the PDF ends their bars, or None where that cannot be told.
+
+    Only the ends move, to where the root holds what its bar covers, letter for letter and sign for sign,
+    and each root has a bar of its own. They move further on, or to the other side of a bracket: a model
+    closes a root too early, and has only been seen to take letters in on a page read whole (LS-DYNA Vol. II,
+    p. 802), and a bar measured too short would look the same. A reading that could be mended in two ways, or
+    would still have a wrong root, is left as it is.
+    """
+    bars = [bar for _, bar in printed_roots(pdf_page, drawn, zone, given)[1]]
+    spans = root_spans(latex)
+    if len(spans) != len(bars):
+        return None  # a bar was not recognised, or a root not read: nothing tells whose bar is whose
+    if not all(is_closed(latex, span) for span in spans):
+        return None  # a reading cut short, or worse
+    ways = []  # for each root, the bars it may have: [(the bar, where the root would then end, None if it stays)]
+    for root, ends in roots_and_ends(latex, bars):
+        moves = [(bar, place) for bar, place in ends.items() if may_move(root, bars[bar])]
+        alike = [bar for bar in bars if letters_of(bar) == letters_of(root)]  # a sign may be misread
+        own = bars.index(root if root in alike else alike[0]) if alike else None
+        ways.append(moves + [(own, None)] * (own is not None or not moves))
+    if math.prod(map(len, ways)) > MAX_WAYS:
+        return None
+
+    found = set()
+    for chosen in itertools.product(*ways):
+        given_out = collections.Counter(bar for bar, _ in chosen if bar is not None)
+        if given_out <= collections.Counter(map(bars.index, bars)):
+            text = roots_ended(latex, {spans[root]: place for root, (_, place) in enumerate(chosen) if place is not None})
+            if not any(root_errors(pdf_page, drawn, zone, text, given)):
+                found.add(text)
+    return found.pop() if len(found) == 1 else None
+
+
+def unpaired(roots, bars, alike):
+    """The roots no bar of their own covers, and the bars that cover no root, each bar given once: two lists of places."""
+    left, free = [], list(range(len(bars)))
+    for root, content in enumerate(roots):
+        bar = next((bar for bar in free if alike(bars[bar]) == alike(content)), None)
+        if bar is None:
+            left.append(root)
+        else:
+            free.remove(bar)
+    return left, free
+
+
+def certain_move(roots, bars):
+    """A root of a reading to end elsewhere, or None: (its place, the place of its bar, where it would end).
+
+    `roots` is what `roots_and_ends` gives. A bar is left without a root, and a root without a bar can only have been
+    meant for it. Of several roots that hold the same, some may be right: the bar is only given if as many of them
+    could be ended there as are wrong.
+    """
+    contents = [root for root, _ in roots]
+    left, free = unpaired(contents, bars, lambda content: content)
+    vacant = collections.Counter(bars.index(bars[bar]) for bar in free)
+    wrong = [contents[root] for root in left]
+    ways = {root: {bar: place for bar, place in ends.items() if vacant[bar] and may_move(content, bars[bar])}
+            for root, (content, ends) in enumerate(roots) if content in wrong}
+    ways = {root: ends for root, ends in ways.items() if ends}
+    for root, ends in ways.items():
+        rivals = [other for other in ways if contents[other] == contents[root]]
+        if len(ends) == 1 and len(rivals) <= wrong.count(contents[root]):
+            (bar, place), = ends.items()
+            if sum(bar in other for other in ways.values()) <= vacant[bar]:
+                return root, bar, place
+    return None
+
+
+def check_roots(pdf_page, drawn, zone, text):
+    """The text of a table or of a page a model read, its roots ended where the PDF ends their bars, and what was
+    wrong with them: [(where the formula of the root starts in the text, (what it left out, what it took in), whether
+    it is put right)].
+
+    `root_errors` counts the letters of a formula read alone. Here there are many, a header or a figure may be left
+    out, and nothing says where on the page a formula was read. So each root is given a bar that covers what it
+    holds, and each bar is given once. A root left without one is wrong when a bar left without a root covers what the
+    reading sets just after the root, or when the PDF prints just past that bar what the root holds. Otherwise its bar
+    was not recognised, or a letter is misread, and nothing is said.
+    """
+    ink = drawn[0]
+    marks, covered = printed_roots(pdf_page, drawn, zone)
+    printed = [(line, under, content) for line, (under, content) in zip(root_bars(*drawn, zone), covered) if letters_of(content)]
+    bars, found = [content for *_, content in printed], []
+
+    def letters_at(place):
+        return collections.Counter(plain_letters(repair_page_text(pdf_page, ink[place][0])))
+
+    def shown(places, letters):
+        """These letters as the PDF prints them, at the first of these places that hold them."""
+        chosen = []
+        for place in places:
+            if letters_at(place) and letters_at(place) <= letters:
+                letters = letters - letters_at(place)
+                chosen.append(place)
+        return shown_marks(pdf_page, ink, chosen)
+
+    def ways():
+        """`roots_and_ends`: a root never closed goes on to the end of the page, and is left as it is."""
+        return [(content, ends if is_closed(text, span) else {})
+                for span, (content, ends) in zip(root_spans(text), roots_and_ends(text, bars))]
+
+    while move := certain_move(ways(), bars):
+        root, bar, place = move
+        span = root_spans(text)[root]
+        held, holds = latex_content(text[slice(*span)]), bars[bar]
+        text = roots_ended(text, {span: place})
+        left_out = shown(reversed(printed[bar][1]), letters_of(holds) - letters_of(held))  # its end
+        found.append((root, (left_out or shown_signs(holds - held), shown_signs(held - holds)), True))
+
+    spans, formulas = root_spans(text), [match.span() for match in MATH_SPAN_RE.finditer(text)]
+    contents = [latex_content(text[slice(*span)]) for span in spans]
+
+    def formula_of(root):
+        start, end = spans[root]
+        return next(((first, last) for first, last in formulas if first <= start < last), (start, end))
+
+    def strays(root, bar):
+        """What changed sides if this bar is the root's, or None: what it covers and the reading sets just after the
+        root, or what the root holds and the PDF prints just past the bar."""
+        held, covers = letters_of(contents[root]), letters_of(bars[bar])
+        lacking, extra = covers - held, held - covers
+        (y, _, x1, foot), under, _ = printed[bar]
+        after = [letter for token in LATEX_TOKEN_RE.findall(text[spans[root][1]:formula_of(root)[1]])
+                 for letter in token_content(token) if letter.isalnum()]
+        left_out = lacking & collections.Counter(after[:lacking.total()])
+        # A letter misread lacks once and is extra once, a letter lost only lacks. Too many of them, and the bar is
+        # another root's.
+        if left_out and extra.total() <= (lacking - left_out).total() <= covers.total() / 4:
+            return shown(reversed(under), left_out), ""
+        past = [place for place, *_ in marks if place not in under and ink[place][1][0] > x1 - 1
+                and y < ink[place][2] <= foot + 0.2 * ink[place][3]]
+        past.sort(key=lambda place: ink[place][1][0])
+        near = [letter for place in past for letter in letters_at(place).elements()][:extra.total() + 2]
+        if not lacking and extra <= collections.Counter(near):
+            return "", shown(past, extra)
+        return None
+
+    left, free = unpaired(contents, bars, lambda content: content)
+    rest, others = unpaired([contents[root] for root in left], [bars[bar] for bar in free], letters_of)  # a sign misread
+    # Of several that hold or cover the same, only what stands beside them tells which is wrong, and whose bar is free.
+    wrong, vacant = [letters_of(contents[left[root]]) for root in rest], [bars[free[bar]] for bar in others]
+    for root, held in enumerate(map(letters_of, contents)):
+        if held in wrong:
+            fitting = [((letters_of(content) - held).total(), moved) for bar, content in enumerate(bars)
+                       if content in vacant and (moved := strays(root, bar))]
+            if fitting:
+                found.append((root, min(fitting)[1], False))
+    return text, [(formula_of(root)[0], *what) for root, *what in sorted(found, key=lambda what: what[0])]
+
+
 def line_above(pdf_page, zone, count=6):
     """The last words of the line the PDF prints just above a zone: where to find it on the page."""
     x0, y0, x1, y1 = zone
@@ -5137,11 +5670,12 @@ def line_above(pdf_page, zone, count=6):
     return " ".join(repair_page_text(pdf_page, word[4]) for word in line[-count:])
 
 
-def losses_note(model, words, digits, total, symbols, context=""):
+def losses_note(model, words, digits, total, symbols, context="", roots=("", "")):
     """The note that sends a formula whose reading lacks what the PDF prints to the review.
 
     It says what share is lacking, and where the formula is: "the digits 1 2 3x2" alone
-    did not tell a reader that two terms of nine were gone (2026-12-07).
+    did not tell a reader that two terms of nine were gone (2026-12-07). `roots` is what
+    `root_errors` gives.
     """
     lacks = []
     if digits:
@@ -5152,8 +5686,62 @@ def losses_note(model, words, digits, total, symbols, context=""):
         lacks.append("the words " + ", ".join(words[:8]) + (" …" if len(words) > 8 else ""))
     if symbols:
         lacks.append("the symbols " + " ".join(sym if count == 1 else f"{sym}×{count}" for sym, count in symbols.items()))
+    says = ["it lacks " + " and ".join(lacks)] if lacks else []
+    left_out, taken_in = roots
+    if left_out:
+        says.append(f"it leaves “{left_out}” out of a root whose bar covers it in the PDF")
+    if taken_in:
+        says.append(f"it takes “{taken_in}” into a root whose bar does not cover it in the PDF")
     where = f", after “{context}”" if context else ""
-    return f"formula read by {model} may have lost terms or a line{where}: it lacks " + " and ".join(lacks)
+    fault = "have lost terms or a line" if lacks else "have a wrong root"
+    return f"formula read by {model} may {fault}{where}: " + "; ".join(says)
+
+
+def review_comment(note):
+    """A note of the report, for the text: the comment that stands just before what it is about."""
+    return f"<!-- pdf2md: {note.replace('--', '–')}; check it against the PDF -->"
+
+
+def mended_note(model, context, roots):
+    """The note on a formula `mend_roots` put right. `roots` is what `root_errors` gave before."""
+    left_out, taken_in = roots
+    says = [f"it left “{left_out}” out of a root whose bar covers it in the PDF"] if left_out else []
+    says += [f"it took “{taken_in}” into a root whose bar does not cover it in the PDF"] if taken_in else []
+    where = f", after “{context}”" if context else ""
+    return f"formula read by {model} put right{where}: " + "; ".join(says)
+
+
+def words_before(text, place, count=6):
+    """The last words a reading gives before the formula that starts at a place, in its row if it stands in a
+    table: where to find it."""
+    row = text[:place].rpartition("\n")[2]
+    for piece in reversed(MATH_SPAN_RE.split(row if row.lstrip().startswith("|") else text[:place])):
+        words = re.sub(r"<[^<>]*>|[|*#$]", " ", piece).split()
+        if any(map(all_words, words)):
+            return " ".join(words[-count:])
+    return ""
+
+
+def settle_roots(pdf_page, zone, text, model):
+    """The table or the page a model read, its wrong roots put right, or flagged just before their paragraph.
+    Returns the text and the notes."""
+    if not ROOT_RE.search(text):
+        return text, []
+    text, found = check_roots(pdf_page, (page_ink(pdf_page), math_strokes(pdf_page)), zone, text)
+    formulas, notes, comments = collections.defaultdict(list), [], []
+    for start, moved, mended in found:
+        formulas[start, mended].append(moved)
+    for (start, mended), roots in sorted(formulas.items()):
+        context, moved = words_before(text, start), [" ".join(filter(None, side)) for side in zip(*roots)]
+        if mended:
+            notes.append(mended_note(model, context, moved))
+        else:
+            notes.append(losses_note(model, [], {}, 0, {}, context, moved))
+            paragraph = sum(map(len, text[:start].rpartition("\n\n")[:2]))
+            comments.append((paragraph, review_comment(notes[-1]) + "\n\n"))
+    for place, comment in reversed(comments):
+        text = text[:place] + comment + text[place:]
+    return text, notes
 
 
 def zone_words(pdf_page, zone):
@@ -5379,34 +5967,43 @@ def faithful_formula(latex, words, body):
     return None if len(lost_prose(words, text, body)) > 2 else text
 
 
-def lacking(losses):
+def lacking(losses, roots=("", "")):
     """What a reading lacks, as (terms, symbols): the order in which two readings compare.
 
     A lost word or digit is a lost term; a lost symbol, a damaged one: it only decides between
     readings that lose as many terms (seen on 2026-12-08: equations lost at 300 dpi, all there
-    at 400 dpi but with their dots).
+    at 400 dpi but with their dots). A root too short or too long damages the formula as well.
     """
     words, digits, _, symbols = losses
-    return len(words) + sum(digits.values()), sum(symbols.values())
+    return len(words) + sum(digits.values()), sum(symbols.values()) + sum(map(bool, roots))
 
 
-def best_reading(pdf_page, zone, latex, reading, given):
+def best_reading(pdf_page, zone, latex, reading, given, drawn):
     """The reading of a formula that lacks least of what the PDF prints in its zone.
 
-    A reading that lacks something is read again at the resolutions of `REREAD_DPIS`, by
-    `reading(png, zone)`. Returns (LaTeX, its losses as `formula_losses` gives them, its resolution).
+    Its roots are ended where their bars end first, which asks nothing of the model. A reading that
+    lacks something, or whose roots are still not the PDF's, is read again at the resolutions of
+    `REREAD_DPIS`, by `reading(png, zone)`. Returns (LaTeX, its losses as `formula_losses` gives them,
+    its roots as `root_errors` does, those that were mended, its resolution).
     """
-    losses, kept_dpi = formula_losses(pdf_page, zone, latex, given), ZONE_DPI
+    def measure(latex):
+        roots, mended = root_errors(pdf_page, drawn, zone, latex, given), ("", "")
+        if any(roots) and (right := mend_roots(pdf_page, drawn, zone, latex, given)):
+            latex, roots, mended = right, mended, roots
+        return latex, formula_losses(pdf_page, zone, latex, given), roots, mended
+
+    kept, kept_dpi = measure(latex), ZONE_DPI
     for dpi in REREAD_DPIS:
-        if not any(lacking(losses)):
+        if not any(lacking(*kept[1:3])):
             break
-        # Unusable at another resolution: the first reading stands.
         other = reading(formula_png(pdf_page, zone, dpi), zone)
-        other_losses = formula_losses(pdf_page, zone, other, given) if other is not None else losses
+        if other is None:
+            continue  # unusable at this resolution: the reading kept stands
+        measured = measure(other)
         # Only a reading that lacks strictly less: on a tie, the measured resolution wins.
-        if lacking(other_losses) < lacking(losses):
-            latex, losses, kept_dpi = other, other_losses, dpi
-    return latex, losses, kept_dpi
+        if lacking(*measured[1:3]) < lacking(*kept[1:3]):
+            kept, kept_dpi = measured, dpi
+    return *kept, kept_dpi
 
 
 def move_given_lines(page):
@@ -5426,11 +6023,13 @@ def read_formulas(page, pngs, model, ocr, pdf_page=None):
     `pngs` are the images of the formulas of `formula_pieces`, in order. The PDF's text does not
     go through the model: it can be neither lost nor rewritten. And a lone formula reads in a
     few seconds, where the whole page takes a hundred. With `pdf_page`, a reading that lacks
-    words or digits the PDF prints in its zone is read again at other resolutions, and the
-    reading that lacks least is kept; one that still lacks something is noted for review.
+    words or digits the PDF prints in its zone, or that ends a root where the PDF does not, is
+    read again at other resolutions, and the reading that lacks least is kept; one that still
+    lacks something is noted for review.
     """
     formulas, calls, images, notes = {}, 0, iter(pngs), []
     body = body_height(pdf_page) if pdf_page is not None else 0
+    drawn = (page_ink(pdf_page), math_strokes(pdf_page)) if pdf_page is not None else None
     given = page.text_boxes
 
     def reading(png, zone):
@@ -5468,19 +6067,22 @@ def read_formulas(page, pngs, model, ocr, pdf_page=None):
             if latex is None:
                 return None, calls
             if pdf_page is not None:
-                latex, (words, digits, total, symbols), kept_dpi = best_reading(pdf_page, part, latex, reading, given)
+                latex, losses, roots, mended, kept_dpi = best_reading(pdf_page, part, latex, reading, given, drawn)
+                lacks = any(lacking(losses, roots))
+                reader = model if kept_dpi == ZONE_DPI else f"{model} at {kept_dpi} dpi"
                 if RUN_TOGETHER_RE.search(latex):
                     notes.append(f"formula read by {model} holds words run together, as a model wrote them")
-                if kept_dpi != ZONE_DPI and not (words or digits or symbols):
+                if kept_dpi != ZONE_DPI and not lacks:
                     notes.append(f"formula read by {model} again at {kept_dpi} dpi, where it lacks less of "
                                  f"what the PDF prints than at {ZONE_DPI} dpi")
-                if words or digits or symbols:
+                if any(mended):
+                    notes.append(mended_note(reader, line_above(pdf_page, part), mended))
+                if lacks:
                     # One note per formula: the resolution kept goes into the one that flags it.
-                    reader = model if kept_dpi == ZONE_DPI else f"{model} at {kept_dpi} dpi"
-                    note = losses_note(reader, words, digits, total, symbols, line_above(pdf_page, part))
+                    note = losses_note(reader, *losses, line_above(pdf_page, part), roots)
                     notes.append(note)
                     # Also beside the formula, where the reader of the note will be.
-                    read.append(f"<!-- pdf2md: {note.replace('--', '–')}; check it against the PDF -->")
+                    read.append(review_comment(note))
             if latex:
                 read.append(latex)
         formulas[index] = "\n\n".join(read)
@@ -6046,7 +6648,9 @@ def read_tables(pdf_page, page, text, model, ocr):
             notes.append(f"table with formulas partly reread: {taken} row(s) with formulas taken from "
                          f"the reading by {model}, the others left as read in the PDF; the whole reading "
                          f"was {refusal}")
-        text = text.replace(native, halfwidth(table))
+        table, wrong = settle_roots(pdf_page, zone, halfwidth(table), model)
+        notes += wrong
+        text = text.replace(native, table)
         replaced += 1
     page.notes.extend(notes)
     if page.expected is not None:
@@ -6204,6 +6808,8 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
         if lost:
             page.notes.append(f"equation number(s) the reading by {model} lost: "
                               + ", ".join(f"({tag})" for tag in lost))
+        text, wrong = settle_roots(pdf_page, tuple(pdf_page.rect), text, model)
+        page.notes += wrong
         page.text, orphans = anchor_images(text, page.text, page.formula_boxes)
         page.reader = model
         page.structure = []  # the model wrote the tables itself: the direct reading's are gone

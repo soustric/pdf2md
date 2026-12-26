@@ -2973,6 +2973,468 @@ def test_a_formula_reading_that_lacks_something_is_read_again_at_other_resolutio
     assert text is None and notes == []
 
 
+def set_root(page, x, y, text, size=12):
+    """Sets a root as most documents do: a glyph, and a line drawn from its top over `text`.
+    Returns where the bar ends."""
+    sign = pymupdf.Font("tiro").glyph_bbox(ord("√")) * size  # its ink, upwards from the baseline
+    set_text(page, x, y, "√", size, "MR")
+    end = set_text(page, x + sign.x1, y, text, size, "MR")
+    page.draw_line((x + sign.x1, y - sign.y1), (end, y - sign.y1), width=0.5)
+    return end
+
+
+def root_errors(page, latex, zone=(90, 100, 400, 130), given=()):
+    return pdf2md.root_errors(page, (pdf2md.page_ink(page), pdf2md.math_strokes(page)), zone, latex, given)
+
+
+def test_a_root_that_ends_elsewhere_than_its_bar_is_seen():
+    # Seen on 2026-12-24 in an LS-DYNA manual: a root closed after its fraction, at every
+    # resolution, when its bar goes on. No word, digit or symbol is lacking.
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+    end = set_root(page, set_text(page, 100, 120, "v = ", 12, "MR"), 120, "2gh : k + u")
+    set_text(page, end, 120, " + w/3", 12, "MR")
+    assert root_errors(page, r"v = \sqrt {2 g h : k + u} + w / 3") == ("", "")
+    assert root_errors(page, r"v = \sqrt {2 g} h : k + u + w / 3") == ("h:k+u", "")
+    assert root_errors(page, r"v = \sqrt {2 g h : k + u + w} / 3") == ("", "w")
+    assert root_errors(page, r"v = \sqrt 2 g h : k + u + w / 3")[0] == "gh:k+u"
+    # The root itself is gone, or another one is read.
+    assert root_errors(page, r"v = 2 g h : k + u + w / 3") == ("2gh:k+u", "")
+    # What moves neither in nor out says nothing of the root: a letter misread, lost, read twice.
+    for latex in (r"v = \sqrt {2 g n : k + u} + w / 3", r"v = \sqrt {2 g h + u} + w / 3",
+                  r"v = \sqrt {2 g h : k + u u} + w / 3", r"v = \sqrt {2 g h : k + u} + w / 3 \quad v"):
+        assert root_errors(page, latex) == ("", "")
+    # A text box of the page, in the same zone, is not the formula's.
+    assert root_errors(page, r"v = \sqrt {2 g h : k + u}", given=[(end, 100, 400, 130)]) == ("", "")
+    # Outside the formula's zone, a root is another formula's.
+    assert root_errors(page, r"v = 2 g h", zone=(90, 300, 400, 330)) == ("", "")
+    # Of a letter two roots share, the one named is that of the root that lost it.
+    end = set_root(page, 100, 220, "2a:b")
+    set_root(page, set_text(page, end, 220, " + ", 12, "MR"), 220, "au")
+    assert root_errors(page, r"\sqrt{2} a : b + \sqrt{a u}", zone=(90, 200, 400, 230)) == ("a:b", "")
+
+
+def test_the_letters_of_a_root_are_counted_through_the_latex_that_writes_them():
+    def depths(latex):
+        counted, roots = pdf2md.read_roots(latex)
+        return "".join(sorted(char * n for (char, depth), n in counted.items() if depth)), len(roots)
+
+    # One token without braces, an index of the root, a function's name, a letter and its script.
+    assert depths(r"\sqrt 2 a") == ("2", 1)
+    assert depths(r"\sqrt [3] {a + b} c") == ("ab", 1)
+    assert depths(r"\sqrt{\operatorname{tr} (a)} \sqrt{\ln b}") == ("abln" + "rt", 2)
+    assert depths(r"\sqrt \alpha \beta") == ("α", 1)
+    assert depths(r"\sqrt{\frac{\Delta x_{1}}{\varphi^{2}}} y") == ("12xδφ", 1)
+    # An environment, its columns and a line break are commands: no letter of theirs counts.
+    assert depths(r"\begin{array}{ll} \sqrt{a} & b \\ \sqrt{\begin{array}{c} c \\ d \end{array}} \end{array}") == ("acd", 2)
+    # A root in a root: each letter counts with the number of roots above it, and in each of them.
+    assert pdf2md.read_roots(r"\sqrt{a + \sqrt{b}} c") == (
+        {("a", 1): 1, ("b", 2): 1, ("c", 0): 1}, [{"a": 1, "b": 1}, {"b": 1}])
+
+
+def test_a_root_can_only_end_after_a_whole_term_of_its_own_group():
+    def ends(latex):
+        start = pdf2md.ROOT_RE.search(latex).end()
+        return ["".join(latex[start:place].split()) for place, _ in pdf2md.root_ends(latex, start)]
+
+    # The brace that closes the root now is passed over. Not before a script, nor after an operator.
+    assert ends(r"\sqrt {a} b ^ {2} + c' / d") == ["{a", "{a}b^{2}", "{a}b^{2}+c'", "{a}b^{2}+c'/d"]
+    assert ends(r"\sqrt 2 g \le h") == ["2", "2g", r"2g\leh"]
+    assert ends(r"\sqrt {a : b} c") == ["{a", "{a:b", "{a:b}c"]
+    # Not inside a group or a bracket that opens under the root: after it closes.
+    assert ends(r"\sqrt {a} \frac {b}{c} (d + e)") == ["{a", r"{a}\frac{b}{c}", r"{a}\frac{b}{c}(d+e)"]
+    assert ends(r"\sqrt {a} \left[ b \right] ^ {2}") == ["{a", r"{a}\left[b\right]^{2}"]
+    assert ends(r"\sqrt {a} \| b \| | c |") == ["{a", r"{a}\|b\|", r"{a}\|b\||c|"]
+    assert ends(r"\sqrt {a} \left. b \right| c") == ["{a", r"{a}\left.b\right|", r"{a}\left.b\right|c"]
+    # Not past the group, the bracket, the cell, the row or the formula the root stands in.
+    for latex in (r"\frac {\sqrt {a} b}{c} d", r"(\sqrt {a} b) (c + d)", r"\left( \sqrt {a} b \right) d", r"$$\sqrt {a} b$$ d",
+                  r"\begin{array}{l} \sqrt {a} b & c \end{array}", r"\begin{array}{l} \sqrt {a} b \\ c \end{array}"):
+        assert ends(latex) == ["{a", "{a}b"]
+
+
+def test_a_sign_has_one_name_in_the_pdf_and_in_the_latex():
+    for printed, latex in (
+            ("⎛⎜⎝a⎞⎟⎠", r"\left( a \right)"), ("⎡⎣a⎤⎦", r"\left[ a \right]"), ("⎧⎨⎩a⎫⎬⎭", r"\lbrace a \rbrace"), ("〈a〉", r"\langle a \rangle"),
+            ("‖a‖", r"\lVert a \rVert"), ("∥a∥", r"\| a \|"), ("∣a∣", r"\lvert a \rvert"), ("a′", r"a ^ {\prime}"), ("a'", "a'"),
+            ("20°", r"20 ^ {\circ}"), ("a…b", r"a \dots b"), ("a⋅⋅⋅b", r"a \cdots b"), ("a⋅b", r"a \cdot b"), ("a∶b", r"a \colon b"),
+            ("a–b", "a - b"), ("a − b", "a - b"), ("a∗b", r"a \ast b"), ("ℓħ", r"\ell \hbar"), ("a ≤ b ≥ c", r"a \leq b \geq c"),
+            # Left out: stops and commas, accents, the sign of a root, the bars the PDF sets as glyphs.
+            ("1.5, a\u0307", r"1.5, \dot {a}"), ("√\u2060b", r"\sqrt {b}")):
+        assert pdf2md.printed_content(printed) == pdf2md.latex_content(latex), latex
+    # A character nothing is known of is no sign a reading could hold.
+    assert pdf2md.printed_content("a\ufffdb") != pdf2md.latex_content("a + b")
+
+
+def mended(page, latex, zone=(90, 100, 400, 130), given=()):
+    drawn = pdf2md.page_ink(page), pdf2md.math_strokes(page)
+    right = pdf2md.mend_roots(page, drawn, zone, latex, given)
+    return right and "".join(right.split())
+
+
+def test_a_root_is_ended_where_its_bar_ends():
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+    end = set_root(page, set_text(page, 100, 120, "v = ", 12, "MR"), 120, "2gh : k + u")
+    set_text(page, end, 120, " + w/3", 12, "MR")
+    # Too short, with braces or without: only the end of the root moves.
+    for latex in (r"v = \sqrt {2 g} h : k + u + w / 3", r"v = \sqrt 2 g h : k + u + w / 3"):
+        assert mended(page, latex) == r"v=\sqrt{2gh:k+u}+w/3"
+    # Too long: seen, not mended. No model has been seen to do it, and a bar measured too short looks the same.
+    latex = r"v = \sqrt {2 g h : k + u + w} / 3"
+    assert root_errors(page, latex) == ("", "w") and mended(page, latex) is None
+    # Nothing tells where the root ends when a letter or a sign its bar covers is misread or lost,
+    # nor whose bar it is when the root is not read, or another one is.
+    for latex in (r"v = \sqrt {2 g} n : k + u + w / 3", r"v = \sqrt {2 g} h : k - u + w / 3", r"v = \sqrt {2 g} h k + u + w / 3",
+                  r"v = 2 g h : k + u + w / 3", r"v = \sqrt {2 g} h : k + \sqrt {u} + w / 3"):
+        assert mended(page, latex) is None
+    # What the page already gives as text, in the same zone, is not under the bar.
+    end -= pymupdf.Font("tiro").text_length(": k + u", 12)
+    assert mended(page, r"v = \sqrt {2 g} h", given=[(end, 100, 400, 130)]) == r"v=\sqrt{2gh}"
+
+
+def test_each_root_of_a_formula_has_a_bar_of_its_own():
+    def printed(*parts):
+        """A page that prints each part, under a bar where it starts with "√"."""
+        page, x = pymupdf.open().new_page(), 100
+        math_fonts(page)
+        for part in parts:
+            x = set_root(page, x, 120, part[1:]) if part.startswith("√") else set_text(page, x, 120, part, 12, "MR")
+        return page
+
+    # Whichever is wrong, and both at once.
+    for latex in (r"\sqrt{2} a : b + \sqrt{a u}", r"\sqrt{2 a : b} + \sqrt{a} u", r"\sqrt{2} a : b + \sqrt a u"):
+        assert mended(printed("√2a:b", " + ", "√au"), latex) == r"\sqrt{2a:b}+\sqrt{au}"
+    # One of the two covers "2x", and nothing in what they hold tells which.
+    assert mended(printed("√2", "x + ", "√2x"), r"\sqrt{2} x + \sqrt{2} x") is None
+    # A root that is right keeps its bar, even where another could take it.
+    assert mended(printed("√ab", " + ", "√2x", " + ", "√2", "x"), r"\sqrt{a} b + \sqrt{2 x} + \sqrt{2} x") == (
+        r"\sqrt{ab}+\sqrt{2x}+\sqrt{2}x")
+    # A bar is given once: "ab" to all three would put as many letters under bars as the PDF does.
+    assert mended(printed("√a", "bb + ", "√ab", " + ", "√abb"), r"\sqrt{a} b b + \sqrt{a b} + \sqrt{a b} b") == (
+        r"\sqrt{a}bb+\sqrt{ab}+\sqrt{abb}")
+    # Two ways, one of which moves both roots: nothing tells which.
+    assert mended(printed("√ab", "c + ", "√abc"), r"\sqrt{a} b c + \sqrt{a b} c") is None
+    # A root that stays has the bar of its signs too, when two bars cover the same letters.
+    assert mended(printed("√a + b", " + ", "√a - b"), r"\sqrt{a} + b + \sqrt{a - b}") == r"\sqrt{a+b}+\sqrt{a-b}"
+    # The end comes right after the last term, before the comma.
+    assert mended(printed("√2g", ", u"), r"\sqrt{2} g, \quad u") == r"\sqrt{2g},\quadu"
+    # The brace that goes leaves a space behind: "\pi g", not "\pig".
+    page = printed("√2πg")
+    drawn = pdf2md.page_ink(page), pdf2md.math_strokes(page)
+    assert pdf2md.mend_roots(page, drawn, (90, 100, 400, 130), r"\sqrt{2 \pi}g") == r"\sqrt{2 \pi g}"
+    # A bar over what the PDF gives no text for tells nothing of its root.
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+    end = set_root(page, 100, 120, "x")
+    set_root(page, set_text(page, end, 120, " + ", 12, "MR"), 120, "2g")
+    assert mended(page, r"\sqrt{\, x} + \sqrt{2} g", given=[(90, 100, end, 130)]) == r"\sqrt{\,x}+\sqrt{2g}"
+
+
+def test_the_search_for_the_ends_of_many_roots_is_bounded():
+    def column(printed, count=30):
+        page = pymupdf.open().new_page()
+        math_fonts(page)
+        for n in range(count):
+            end = set_root(page, 100, 60 + 24 * n, printed[n % len(printed)])
+            set_text(page, end, 60 + 24 * n, "xy"[len(printed[n % len(printed)]) - 1:], 12, "MR")
+        return page
+
+    zone, latex = (90, 40, 400, 790), r"\begin{array}{l} " + r" \\ ".join([r"\sqrt{2} x y"] * 30) + r" \end{array}"
+    # Thirty wrong roots, each with one way to be right: all of them are.
+    assert mended(column(["2x"]), latex, zone).count(r"\sqrt{2x}y") == 30
+    # Fifteen of them right, and nothing tells which: not all the ways are tried.
+    assert mended(column(["2x", "2"]), latex, zone) is None
+
+
+def test_a_bracket_a_root_takes_in_or_leaves_out_is_seen_and_mended():
+    # Seen on 2026-12-26 in a book: the "]" that closes a bracket opened before the root, read under it.
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+    end = set_root(page, set_text(page, 100, 120, "v = [u + ", 12, "MR"), 120, "(a + b)c")
+    set_text(page, end, 120, "]w", 12, "MR")
+    assert root_errors(page, r"v = [u + \sqrt{(a + b) c}] w") == ("", "")
+    assert root_errors(page, r"v = [u + \sqrt{(a + b) c]} w") == ("", "]")
+    assert mended(page, r"v = [u + \sqrt{(a + b) c]} w") == r"v=[u+\sqrt{(a+b)c}]w"
+    # A reading that never closes the root was cut short: not to be trusted for the rest.
+    assert mended(page, r"v = [u + \sqrt{(a + b) c]") is None
+    end = set_root(page, 100, 220, "2|a|")
+    set_text(page, end, 220, " + b", 12, "MR")
+    assert root_errors(page, r"\sqrt{2 | a} | + b", zone=(90, 200, 400, 230)) == ("|", "")
+    assert mended(page, r"\sqrt{2 | a} | + b", (90, 200, 400, 230)) == r"\sqrt{2|a|}+b"
+    # Another sign is seen, and left where it was read: a bar that ends a little early looks the same.
+    end = set_root(page, 100, 420, "a")
+    set_text(page, end, 420, " + b", 12, "MR")
+    assert root_errors(page, r"\sqrt{a +} b", zone=(90, 400, 400, 430)) == ("", "+")
+    assert mended(page, r"\sqrt{a +} b", (90, 400, 400, 430)) is None
+    # A sign misread or lost says nothing of the root: the PDF may print it with another character.
+    for latex in (r"v = [u + \sqrt{(a - b) c}] w", r"v = [u + \sqrt{a + b c}] w"):
+        assert root_errors(page, latex) == ("", "")
+    # Nor does a comma, which a bar may run over. And a root that has its bar is right, whatever others cover.
+    end = set_text(page, set_root(page, 100, 320, "x"), 320, "!, ", 12, "MR")
+    set_root(page, end, 320, "x!")
+    for latex in (r"\sqrt{x} !, \sqrt{x !}", r"\sqrt{x} !, \sqrt{x !,}"):
+        assert root_errors(page, latex, zone=(90, 300, 400, 330)) == ("", "")
+
+
+def rooted_page(*lines):
+    """A page of formulas, one a line, each in parts: a part that starts with "√" is set under a bar."""
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+    for n, parts in enumerate(lines):
+        x = 100
+        for part in parts:
+            x = (set_root(page, x, 120 + 40 * n, part[1:]) if part.startswith("√")
+                 else set_text(page, x, 120 + 40 * n, part, 12, "MR"))
+    return page
+
+
+def checked(page, text):
+    """What `check_roots` makes of the reading of a page, but for the blanks, and what it found wrong."""
+    drawn = pdf2md.page_ink(page), pdf2md.math_strokes(page)
+    text, found = pdf2md.check_roots(page, drawn, tuple(page.rect), text)
+    return "".join(text.split()), [found[1:] for found in found]
+
+
+def test_each_root_of_a_page_read_whole_is_given_a_bar_that_covers_what_it_holds():
+    page = rooted_page(("v = ", "√2gh", " + w"), ("a = ", "√2gh : k", " + u"), ("c = ", "√b", "d"))
+    right = r"First $v = \sqrt{2 g h} + w$. $$a = \sqrt{2 g h : k} + u$$ Then $c = \sqrt{b} d$."
+    plain = "".join(right.split())
+    assert checked(page, right) == (plain, [])
+    # Closed too early, it is ended where its bar ends. Another holds the same, and is right: it stays.
+    assert checked(page, right.replace("h : k}", "h} : k")) == (plain, [(("k", ""), True)])
+    # A letter misread under the bar: no place holds what it covers. It is flagged, and stays.
+    misread = right.replace("g h : k}", "g n} : k")
+    assert checked(page, misread) == ("".join(misread.split()), [(("k", ""), False)])
+    # Closed too late: flagged too, on the word of what the PDF prints past the bar.
+    late = right.replace("b} d", "b d}")
+    assert checked(page, late) == ("".join(late.split()), [(("", "d"), False)])
+    # Nothing to say of a letter misread or lost that stands on no side, of a root left out, of one more.
+    for reading in (right.replace("g h : k}", "g n : k}"), right.replace("2 g h : k}", "2 g : k}"),
+                    r"$v = \sqrt{2 g h} + w$", right + r" $e = \sqrt{x} d$", right + r" $e = \sqrt{b} d$"):
+        assert checked(page, reading) == ("".join(reading.split()), [])
+    # Never closed, it goes on past its formula: nothing is taken from there to close it.
+    for reading in (r"$v = (\sqrt{2gh )$", r"$v = (\sqrt{2gh )$ }"):
+        assert checked(page, reading) == ("".join(reading.split()), [])
+    # Words are shown apart (LS-DYNA Vol. II, p. 1397).
+    page = rooted_page(("u = ", "√1 in the unit"))
+    assert checked(page, r"$u = \sqrt{1} \text{ in the unit}$") == (r"$u=\sqrt{1\text{intheunit}}$", [(("in the unit", ""), True)])
+    # A bracket that changed sides is put back.
+    page = rooted_page(("v = ", "√(2g)", "h"))
+    assert checked(page, r"$v = \sqrt{(2g} )h$") == (r"$v=\sqrt{(2g)}h$", [((")", ""), True)])
+
+
+def test_a_root_of_a_page_read_whole_is_moved_only_where_nothing_else_would_do():
+    page = rooted_page(("v = ", "√2gh", " : k"), ("a = ", "√2gh : k"), ("c = ", "√2gh : m"))
+    # Two bars would do for one root, and none is taken: it is flagged, with what the nearest covers.
+    text = r"$a = \sqrt{2} gh : k$"
+    assert checked(page, text) == ("".join(text.split()), [(("gh", ""), False)])
+    # One is another root's: that root is right, though it could be ended further on as well.
+    assert checked(page, r"$v = \sqrt{2gh} : k$ and $a = \sqrt{2g} h : k$") == (
+        r"$v=\sqrt{2gh}:k$and$a=\sqrt{2gh:k}$", [(("h:k", ""), True)])
+    # Of these two, one is right, and its formula is the one the reading leaves out: which, nothing says.
+    text = r"$a = \sqrt{2gh} : k$ and $c = \sqrt{2gh} : m$"
+    assert checked(page, text) == ("".join(text.split()), [(("k", ""), False), (("m", ""), False)])
+    # Each of two wrong roots has a bar of its own: both are moved.
+    assert checked(rooted_page(("a = ", "√2gh : k"), ("c = ", "√2ab : m")), r"$a = \sqrt{2} gh : k; c = \sqrt{2ab} : m$") == (
+        r"$a=\sqrt{2gh:k};c=\sqrt{2ab:m}$", [(("gh:k", ""), True), (("m", ""), True)])
+    # One bar for two roots that could both be ended there.
+    text = r"$v = \sqrt{2} gh$ and $a = \sqrt{2g} h$"
+    assert checked(rooted_page(("v = ", "√2gh")), text) == ("".join(text.split()), [(("gh", ""), False), (("h", ""), False)])
+
+
+def test_of_two_roots_that_hold_the_same_either_may_be_the_wrong_one():
+    page = rooted_page(("v = ", "√2gh", " : k"), ("a = ", "√2gh : k"))
+    # Both could be ended further on, for one bar: nothing is moved, both are flagged.
+    text = r"$v = \sqrt{2gh} : k$ and $a = \sqrt{2gh} : k$"
+    assert checked(page, text) == ("".join(text.split()), [(("k", ""), False)] * 2)
+    # Only what stands beside them tells: the first is wrong, though it comes first in the page as the right one does.
+    page = rooted_page(("v = ", "√2gh", " + w"), ("a = ", "√2gh : k"))
+    assert checked(page, r"$a = \sqrt{2gh} - k$ and $v = \sqrt{2gh} + w$")[1] == [(("k", ""), False)]
+
+
+def test_a_root_of_a_page_read_whole_is_not_flagged_on_the_word_of_another_bar():
+    def silent(page, text):
+        return checked(page, text) == ("".join(text.split()), [])
+
+    page = rooted_page(("v = ", "√2gh : k", " + w"))
+    # The bar is the first root's, even with a sign misread. The bar of the second is not recognised.
+    assert silent(page, r"$v = \sqrt{2gh : k}$ and $a = \sqrt{2gh} - k$")
+    assert silent(page, r"$v = \sqrt{2gh + k}$ and $a = \sqrt{2gh} - k$")
+    # The bar of a root the reading leaves out, beside a root that is right.
+    assert silent(rooted_page(("v = ", "√2gh", " : k"), ("a = ", "√2gh : k")), r"$v = \sqrt{2gh} : k$")
+    # Too little in common: letters of its own (Mohr, p. 5), or too few of the bar's.
+    assert silent(page, r"$v = \sqrt{2ghm} : k$") and silent(page, r"$v = \sqrt{2mn} : k$")
+    # A letter lost under a longer bar is no matter (Ragone, p. 33).
+    page = rooted_page(("v = ", "√2abgh : k", " + w"))
+    assert checked(page, r"$v = \sqrt{2agh} : k$")[1] == [(("k", ""), False)]
+    # What a root takes in stands just past its bar, and the root holds all the bar covers.
+    page = rooted_page(("v = ", "√2g", "h + u + w + x"))
+    assert checked(page, r"$v = \sqrt{2gh}$")[1] == [(("", "h"), False)]
+    assert silent(page, r"$v = \sqrt{2gx}$") and silent(page, r"$v = \sqrt{2gy}$") and silent(page, r"$v = \sqrt{2h}$")
+    # A bar over nothing covers no root: a figure's.
+    page = rooted_page(("v = gh",))
+    ink, (rules, steep) = pdf2md.page_ink(page), pdf2md.math_strokes(page)
+    x = next(box[0] for char, box, *_ in ink if char == "g")
+    drawn = ink, (rules + [(110, x - 6, x - 3)], steep + [(x - 6, 110, 12)])
+    assert len(pdf2md.root_bars(*drawn, tuple(page.rect))) == 1
+    assert pdf2md.check_roots(page, drawn, tuple(page.rect), r"$v = \sqrt{gh}$") == (r"$v = \sqrt{gh}$", [])
+
+
+def test_what_word_writes_in_two_halves_is_one_letter():
+    # A letter beyond the first plane, which MuPDF gives twice, the second without width (Park 2020, p. 24): the
+    # bar covered two "ρ" and two "p", and "and p" stood after the root.
+    class Page:
+        def get_text(self, kind, flags):
+            chars = [{"c": c, "bbox": (x0, 10, x1, 20), "origin": (x0, 20)}
+                     for c, x0, x1 in (("𝜌", 10, 15), ("𝜌", 15, 15), ("a", 15, 20), ("\u2060", 20, 20))]
+            return {"blocks": [{"lines": [{"dir": (1, 0), "spans": [{"size": 10, "chars": chars}]}]}]}
+
+    assert [char for char, *_ in pdf2md.page_ink(Page())] == ["𝜌", "a", "\u2060"]
+
+
+def test_a_wrong_root_of_a_page_read_whole_is_put_right_or_flagged_before_its_paragraph():
+    page = rooted_page(("v = ", "√2gh : k", " + w"), ("c = ", "√b", "d ; e = ", "√a", "u"), ("f = ", "√m", "n"))
+    pages = [pdf2md.Page(1, "The speed is v = √ 2 g h : k + w. The wave runs at c = √ b d ; e = √ a u. The end: f = √ m n",
+                         reason="formulas")]
+    answer = ("The speed is\n\n$$v = \\sqrt{2 g h} : k + w$$\n\nThe wave\nruns at $c = \\sqrt{b d} ; e = \\sqrt{a u}$"
+              "\n\nThe end: $f = \\sqrt{m n}$")
+    pdf2md.read_with_models(page.parent, pages, pdf2md.MODELS, lambda model, png: (answer, False), 150,
+                            lambda message: None, zones=False)
+    mended, wrong, last = [note for note in pages[0].notes if "formula" in note]
+    assert mended == ("formula read by glm-ocr put right, after “The speed is”: it left “k” out of a root whose bar "
+                      "covers it in the PDF")
+    # Two roots of one formula: one note, one comment.
+    assert wrong == ("formula read by glm-ocr may have a wrong root, after “The wave runs at”: it takes “d u” into "
+                     "a root whose bar does not cover it in the PDF")
+    assert pages[0].text.split("\n\n") == [
+        "The speed is", r"$$v = \sqrt{2 g h : k} + w$$", f"<!-- pdf2md: {wrong}; check it against the PDF -->",
+        "The wave\nruns at $c = \\sqrt{b d} ; e = \\sqrt{a u}$",
+        f"<!-- pdf2md: {last}; check it against the PDF -->", "The end: $f = \\sqrt{m n}$"]
+
+
+def test_a_wrong_root_of_a_table_is_put_right_or_flagged_before_the_table():
+    page = rooted_page(("NAME VALUE",), ("SPEED v = ", "√2gh : k"), ("LIMIT c = ", "√b", "d"))
+    native = "|NAME|VALUE|\n|---|---|\n|SPEED|v = √ 2 g h : k|\n|LIMIT|c = √ b d|"
+    answer = "| NAME | VALUE |\n|---|---|\n| SPEED | $v = \\sqrt{2 g h} : k$ |\n| LIMIT | $c = \\sqrt{b d}$ |"
+    pages = [pdf2md.Page(1, f"Before.\n\n{native}\n\nAfter.", reason="tables with formulas",
+                         table_boxes={7: ((90.0, 100.0, 400.0, 210.0), native, None)})]
+    pdf2md.read_with_models(page.parent, pages, pdf2md.MODELS, lambda model, png, kind: (answer, False), 150,
+                            lambda message: None)
+    mended, wrong = pages[0].notes
+    assert "put right, after “SPEED”: it left “k”" in mended and "after “LIMIT”: it takes “d”" in wrong
+    before, comment, table, after = pages[0].text.split("\n\n")
+    assert comment == f"<!-- pdf2md: {wrong}; check it against the PDF -->"
+    assert table == answer.replace("h} : k", "h : k}")
+
+
+def test_the_bar_of_a_root_is_found_however_the_pdf_draws_it():
+    # (character, box of its ink, baseline, size): what `page_ink` gives. The bar starts at the sign's edge.
+    zone = (0, 0, 300, 100)
+    sign = ("√", (20, 30, 28, 52), 50, 12)
+
+    def bars(ink, rules, steep=()):
+        return pdf2md.root_bars(ink, (rules, list(steep)), zone)
+
+    assert bars([sign], [(30.2, 28.1, 60)]) == [(30.2, 28.1, 60, 52)]
+    # Drawn in two pieces. A fraction's rule, a line elsewhere, are no part of it.
+    assert bars([sign], [(30.2, 45, 60), (30.2, 28.1, 45), (41, 30, 40), (30.2, 80, 90)]) == [(30.2, 28.1, 60, 52)]
+    # A typed sign, without a bar, covers nothing that can be measured.
+    assert bars([sign], [(41, 30, 40)]) == []
+    # A tall sign, set as a stack of pieces.
+    pieces = [("√", (20, 30, 28, 40), 40, 12), ("√", (20.1, 40, 28, 50), 50, 12), ("⎷", (20, 49.8, 28, 60), 60, 12)]
+    assert bars(pieces, [(30, 28, 60)]) == [(30, 28, 60, 60)]
+    # A sign its font gives no character: only as tall as a sign, and right against its bar.
+    unknown = ("\ufffd", (20, 30, 28, 42), 40, 12)
+    assert bars([unknown], [(30.2, 28, 60)]) == [(30.2, 28, 60, 42)]
+    assert bars([unknown], [(30.2, 30, 60)]) == []
+    assert bars([("\ufffd", (20, 30, 28, 34), 40, 12)], [(30.2, 28, 60)]) == []
+    # A bar set as glyphs, one after the other, that `mend_fonts` gives a character without width.
+    row = [("\u2060", (x, 30, x + 8, 30.6), 30, 12) for x in (28, 36, 44)]
+    assert bars([sign, *row], []) == [(30.3, 28, 52, 52)]
+    # Drawn with strokes, down to where the long one starts; or its upper part only.
+    assert bars([], [(30, 28, 60)], [(28, 30, 22)]) == [(30, 28, 60, 52)]
+    assert bars([("√", (18, 40, 26, 56), 54, 12)], [(30, 28, 60)], [(28, 30, 12)]) == [(30, 28, 60, 56)]
+    # The top of a root on the next line, which touches the zone, is not the formula's.
+    assert bars([], [(99, 28, 60)], [(28, 99, 22)]) == []
+    # A line without a sign is not a root: a fraction, an overline.
+    assert bars([("a", (30, 32, 36, 40), 40, 12)], [(30, 28, 60)]) == []
+
+
+def test_the_foot_of_a_root_goes_down_as_far_as_what_its_bar_covers():
+    zone = (0, 0, 300, 100)
+    # A thick stroke drawn as its outline, two sides of two lengths (LS-DYNA Vol. II, p. 583).
+    outline = [(30, 28.4, 60), (29.5, 28, 60)], [(27.9, 29.9, 9.6), (28.4, 30, 11.4)]
+    assert {foot for *_, foot in pdf2md.root_bars([], outline, zone)} == {41.4}
+    # The denominator of a fraction under the bar, lower than the sign (Peterson, p. 529); the line below is not one.
+    ink = [("√", (20, 30, 28, 48), 44, 18), ("a", (40, 32, 46, 38), 38, 9), ("b", (40, 43, 46, 50), 50, 9),
+           ("c", (40, 55, 46, 62), 62, 9)]
+    assert pdf2md.root_bars(ink, ([(30, 28, 60), (40, 38, 48)], []), zone) == [(30, 28, 60, 50)]
+    assert pdf2md.root_bars(ink, ([(30, 28, 60)], []), zone) == [(30, 28, 60, 48)]
+
+
+def read_root(*answers):
+    """What `read_formulas` makes of "v = √(2gh + u) + 3" when the model gives these answers, all of them
+    asked for: the text and the notes."""
+    zone = (90.0, 100.0, 400.0, 130.0)
+    doc, page = formula_page()
+    math_fonts(doc[0])
+    end = set_root(doc[0], set_text(doc[0], 110, 120, "v = ", 12, "MR"), 120, "2gh + u")
+    set_text(doc[0], end, 120, " + 3", 12, "MR")
+    page.formula_parts = {3: [("formula", zone)]}
+    left = list(answers)
+    text, calls = pdf2md.read_formulas(page, [pdf2md.formula_png(doc[0], zone)], "glm-ocr",
+                                       lambda *args: (left.pop(0), False), doc[0])
+    assert left == [] and calls == len(answers)
+    return text, page.notes
+
+
+def test_a_formula_whose_root_ends_too_early_is_put_right_without_the_model():
+    # Read once, and the report says what was moved. Nothing is left to review in the text.
+    text, notes = read_root(r"$$ v = \sqrt{2 g h} + u + 3 $$")
+    assert r"$$v = \sqrt{2 g h + u} + 3$$" in text and "<!--" not in text
+    assert notes == ["formula read by glm-ocr put right, after “Relative volume:”: "
+                     "it left “u” out of a root whose bar covers it in the PDF"]
+    # A lost term is another matter: the formula is read again for it, and still flagged.
+    text, notes = read_root(*[r"$$ v = \sqrt{2 g h} + u $$"] * 3)
+    assert r"$$v = \sqrt{2 g h + u}$$" in text and len(notes) == 2 and " put right, " in notes[0]
+    assert notes[1].endswith("it lacks 1 of the 2 digits the PDF prints in it (3) and the symbols +")
+    assert f"<!-- pdf2md: {notes[1]}; check it against the PDF -->" in text
+    # Mended in another reading, kept because it lacks less.
+    text, notes = read_root(r"$$ v = \sqrt{2 g h + u} $$", r"$$ v = \sqrt{2 g h} + u + 3 $$")
+    assert r"\sqrt{2 g h + u} + 3" in text and "<!--" not in text
+    assert [note.split(",")[0] for note in notes] == ["formula read by glm-ocr again at 150 dpi",
+                                                      "formula read by glm-ocr at 150 dpi put right"]
+
+
+def test_a_formula_whose_root_ends_too_early_is_read_again_then_flagged():
+    # "n" read for "h": what the root holds is no longer what its bar covers, and nothing tells where it ends.
+    right, short = r"$$ v = \sqrt{2 g h + u} + 3 $$", r"$$ v = \sqrt{2 g n} + u + 3 $$"
+    read = read_root
+
+    # Right: read once, nothing to say.
+    text, notes = read(right)
+    assert right.replace("$$ ", "$$").replace(" $$", "$$") in text and notes == []
+    # Too short, and right at 150 dpi: that one is kept, without a comment to review it.
+    text, notes = read(short, right)
+    assert r"\sqrt{2 g h + u} + 3" in text and "<!--" not in text
+    assert len(notes) == 1 and notes[0].startswith("formula read by glm-ocr again at 150 dpi")
+    # Too short at every resolution: the first reading stays, and the note says what its root leaves out.
+    text, notes = read(short, short, short)
+    assert notes == ["formula read by glm-ocr may have a wrong root, after “Relative volume:”: "
+                     "it leaves “u” out of a root whose bar covers it in the PDF"]
+    assert f"<!-- pdf2md: {notes[0]}; check it against the PDF -->\n\n$$v = \\sqrt{{2 g n}} + u + 3$$" in text
+    # Too long: it covers what its bar does not.
+    text, notes = read(*[r"$$ v = \sqrt{2 g h + u + 3} $$"] * 3)
+    assert len(notes) == 1 and notes[0].endswith(": it takes “3” into a root whose bar does not cover it in the PDF")
+    # A lost term counts before a root, and one note says both.
+    text, notes = read(short, r"$$ v = \sqrt{2 g h + u} $$", short)
+    assert r"\sqrt{2 g n} + u + 3" in text and "may have a wrong root" in notes[0]
+    text, notes = read(*[r"$$ v = \sqrt{2 g n} + u $$"] * 3)
+    assert len(notes) == 1 and notes[0].startswith("formula read by glm-ocr may have lost terms or a line, after")
+    assert notes[0].endswith(": it lacks 1 of the 2 digits the PDF prints in it (3) and the symbols +; "
+                             "it leaves “u” out of a root whose bar covers it in the PDF")
+
+
 def test_a_sentence_read_as_a_run_of_letters_comes_back_in_the_words_of_the_pdf():
     # Seen on 2026-12-07 in an LS-DYNA manual: printed "whereithasbeenassumedthat", misspelt by the model.
     words = ["2H", "=", "where", "it", "has", "been", "assumed", "that", "is", "the", "uniaxial", "yield", "stress,"]
@@ -4324,6 +4786,108 @@ def test_a_radical_sign_without_unicode_against_its_bar_is_a_radical():
     found = pdf2md.find_structures(glyphs, [(94.5, 114.6, 148.3)], [], set(), glyphs)
     assert [atom.kind for atom in found] == ["sqrt"] and found[0].base is sign
     assert [atom.base.c for atom in found[0].num] == ["ω", "−", "α"]
+
+
+def structures(glyphs, rules, steep=()):
+    """The LaTeX of the fractions and radicals read in a box, by their place from the left."""
+    found = pdf2md.find_structures(glyphs, rules, list(steep), set(), glyphs)
+    return [pdf2md.latex_of([atom]) for atom in sorted(found, key=lambda atom: atom.x0)]
+
+
+def test_a_radical_holds_the_fraction_that_stands_under_its_bar():
+    # Drawn with strokes, the bar and the rule nearly as wide: "√F/μ" (OpenStax p. 817).
+    speed = [glyph("F", 300.6, 306.7, 213.1, font="Math-Italic"), glyph("T", 307.3, 311.8, 215.7, 8, "Math-Italic"),
+             glyph("μ", 304.0, 309.0, 222.6, font="Math-Italic")]
+    drawn = [(216.7, 299.9, 313.1), (204.9, 299.9, 313.6)], [(299.9, 204.9, 19.8)]
+    assert structures(speed, *drawn) == [r"\sqrt{\frac{F_{T}}{\mu}}"]
+    # A tall sign, the fraction beside other terms: "√(D:D) ½" (LS-DYNA Vol. II, p. 2150).
+    rate = [glyph("√", 177.8, 186.6, 226.0, 12, top=211.6, bottom=234.0), glyph("1", 186.6, 191.4, 221.3, 8.5),
+            glyph("2", 186.6, 191.4, 231.6, 8.5), glyph("D", 193.4, 203.4, 226.9, 12, "Math-Italic"),
+            glyph(":", 203.4, 206.4, 226.9, 12), glyph("D", 208.4, 218.4, 226.9, 12, "Math-Italic")]
+    assert structures(rate, [(223.9, 186.6, 191.4), (211.9, 186.6, 218.4)]) == [r"\sqrt{\frac{1}{2}D:D}"]
+    # The denominator stands lower than the sign: "√(1 + T²/M²)" (Peterson, p. 529).
+    ratio = [glyph("√", 288.3, 300.3, 224.5, 18.5, top=210.7, bottom=229.2), glyph("1", 299.0, 303.9, 224.2, 8.8),
+             glyph("+", 306.3, 311.5, 222.8, 8.8), glyph("T", 317.2, 323.2, 219.0, 8.8, "Math-Italic"),
+             glyph("2", 324.2, 328.3, 214.6, 7.3), glyph("M", 316.3, 324.6, 230.7, 8.8, "Math-Italic"),
+             glyph("2", 325.1, 329.2, 226.3, 7.3)]
+    assert structures(ratio, [(208.3, 299.4, 330.6), (220.4, 315.0, 329.1)]) == [r"\sqrt{1+\frac{T^{2}}{M^{2}}}"]
+    # Beside a fraction, whose numerator is no line of text for all that. Its row is that of its fraction.
+    beside = [glyph("1", 100, 106, 216), glyph("2", 100, 106, 230), glyph("√", 110, 118, 222, 12, top=206, bottom=234),
+              glyph("3", 119, 125, 216), glyph("4", 119, 125, 230)]
+    rules = [(219, 99.5, 106.5), (206.4, 118, 126), (219, 118.5, 125.5)]
+    assert structures(beside, rules) == [r"\frac{1}{2}", r"\sqrt{\frac{3}{4}}"]
+    assert {atom.line for atom in pdf2md.find_structures(beside, rules, [], set(), beside)} == {222}
+
+
+def test_a_radical_holds_the_radical_that_stands_under_its_bar():
+    glyphs = [glyph("√", 100, 108, 209, 12, top=196, bottom=212), glyph("1", 108, 114, 210), glyph("+", 116, 123, 210),
+              glyph("√", 125, 132, 209, top=200, bottom=212), glyph("2", 132, 137, 210)]
+    assert structures(glyphs, [(196.4, 108, 137.5), (200.4, 132, 137.5)]) == [r"\sqrt{1+\sqrt{2}}"]
+
+
+def test_the_frame_of_a_chart_is_no_radical():
+    # Its side starts where its top does, as the stroke of a radical does with its bar.
+    glyphs = [glyph("a", 60, 65, 110), glyph("0", 60, 65, 130)]
+    assert structures(glyphs, [(100, 50, 250)], [(50, 100, 80)]) == []
+    # No radical is so tall for its letters: this one is not.
+    assert structures(glyphs, [(100, 50, 250)], [(50, 100, 30)]) != []
+
+
+def test_a_fraction_holds_the_radical_that_stands_in_one_of_its_parts():
+    # "1/√3", the bar just below the fraction's rule (LS-DYNA Vol. II, p. 1804): the root came out first, "√3 ¹".
+    root = [glyph("1", 186.1, 190.9, 437.0, 8.5), glyph("√", 183.1, 189.1, 449.6, 8.5, top=442.5, bottom=452.3),
+            glyph("3", 189.1, 193.9, 450.7, 8.5)]
+    assert structures(root, [(442.7, 189.1, 193.9), (439.7, 183.1, 193.9)]) == [r"\frac{1}{\sqrt{3}}"]
+    # "(6 ± √(6² − 3))/2 = 3 ± √24/2": two fractions on one line (OpenStax p. 946). The exponent of a term
+    # before them stands as high as the first numerator, and is no line of text running past its rule.
+    line = [glyph("t", 91.4, 94.2, 562.1), glyph("2", 95.0, 99.0, 558.0, 8), glyph("6", 156.8, 161.8, 558.0),
+            glyph("±", 164.0, 170.9, 558.0), glyph("6", 178.1, 183.1, 558.0), glyph("2", 183.7, 187.7, 553.9, 8),
+            glyph("−", 190.0, 196.8, 558.0), glyph("3", 209.9, 214.9, 558.0), glyph("2", 183.3, 188.3, 568.3),
+            glyph("2", 249.9, 254.9, 558.9), glyph("4", 254.9, 259.9, 558.9), glyph("2", 249.9, 254.9, 568.3)]
+    rules = [(546.9, 178.1, 215.4), (559.9, 156.1, 215.5), (550.5, 249.9, 260.4), (559.9, 244.2, 260.5)]
+    assert structures(line, rules, [(178.1, 546.9, 11.3), (249.9, 550.5, 8.4)]) == [
+        r"\frac{6\pm\sqrt{6^{2}-3}}{2}", r"\frac{\sqrt{24}}{2}"]
+
+
+def test_what_stands_far_from_a_rule_says_nothing_of_the_size_of_its_fraction():
+    # "2/5" under a line of the text's size, a title's letter further down (OpenStax p. 970): measured against
+    # that letter, the line's "=" was no text, and went into the numerator.
+    glyphs = [glyph("ω", 102.0, 108.0, 495.6), glyph("=", 111.0, 117.8, 495.6), glyph("2", 121.0, 126.0, 495.6),
+              glyph("2", 110.4, 115.4, 508.9), glyph("5", 110.4, 115.4, 518.4), glyph("T", 110.0, 116.0, 553.2, 12)]
+    assert structures(glyphs, [(511.0, 109.8, 116.1)]) == [r"\frac{2}{5}"]
+
+
+def test_scripts_more_numerous_than_the_letters_do_not_set_the_size_of_a_part():
+    # "√(δI² + δII²)" (LS-DYNA Vol. II, p. 1339): five indices and exponents for two letters.
+    glyphs = [glyph("√", 490.1, 498.7, 388.3, 12, top=376.1, bottom=394.2), glyph("δ", 498.7, 504.2, 389.2, 12),
+              glyph("I", 504.2, 507.5, 392.6, 8.5, "Math-Italic"), glyph("2", 504.5, 509.3, 384.8, 8.5),
+              glyph("+", 512.4, 521.5, 389.2, 12), glyph("δ", 524.2, 529.6, 389.2, 12),
+              glyph("I", 529.7, 532.9, 392.6, 8.5, "Math-Italic"), glyph("I", 532.9, 536.2, 392.6, 8.5, "Math-Italic"),
+              glyph("2", 529.9, 534.7, 384.8, 8.5)]
+    assert structures(glyphs, [(376.4, 498.7, 537.0)]) == [r"\sqrt{\delta_{I}^{2}+\delta_{II}^{2}}"]
+    # A denominator whose index is longer than its letters hangs lower than the size of the index reaches (Vol. I, p. 2139).
+    mass = [glyph("m", 333.8, 343.2, 275.5, 12, "Math-Italic"), glyph("m", 333.8, 343.2, 292.2, 12, "Math-Italic")] + [
+        glyph(c, 343.2 + 4 * i, 347.2 + 4 * i, 295.0, 8.5) for i, c in enumerate("tracked")]
+    assert structures(mass, [(281.2, 333.8, 371.2)]) == [r"\frac{m}{m_{\text{tracked}}}"]
+    # The increment "∆" is a letter, though Unicode has it a sign (Vol. II, p. 1664).
+    step = [glyph("u", 213.0, 218.0, 569.0, 8.5, "Math-Italic"), glyph("∆", 210.0, 215.2, 578.2, 8.5),
+            glyph("m", 215.2, 220.5, 580.0, 6.5, "Math-Italic")]
+    assert structures(step, [(571.0, 210.0, 220.5)]) == [r"\frac{u}{\Delta_{m}}"]
+
+
+def test_the_index_of_a_root_is_no_exponent_of_what_stands_before_it():
+    # "3 × ∛NUMNP" (LS-DYNA Vol. I, p. 3565): read as "3 ×³ √NUMNP".
+    def root(*before):
+        return structures([*before, glyph("√", 346.8, 355.2, 469.3, 12, top=459.2, bottom=473.0),
+                           glyph("N", 355.2, 365.2, 470.9, 12, "Math-Italic")], [(459.6, 355.2, 365.2)])
+
+    assert root(glyph("×", 336.1, 343.6, 470.9, 12), glyph("3", 346.8, 350.8, 465.4, 6.5)) == [r"\sqrt[3]{N}"]
+    # A longer one starts before the sign. An exponent stands before it, all of it.
+    assert root(glyph("n", 339.0, 343.0, 465.4, 6.5, "Math-Italic"), glyph("+", 343.0, 346.8, 465.4, 6.5),
+                glyph("1", 346.8, 350.8, 465.4, 6.5)) == [r"\sqrt[n+1]{N}"]
+    assert root(glyph("x", 336.1, 342.0, 470.9, 12), glyph("2", 342.4, 346.4, 465.4, 6.5)) == [r"\sqrt{N}"]
+    # Nor is a script of the line above, over the sign too (Peterson, p. 279).
+    assert root(glyph("1", 350.0, 353.0, 458.0, 6.5)) == [r"\sqrt{N}"]
 
 
 def test_the_script_of_a_script_hangs_on_it_and_stays_on_its_line():

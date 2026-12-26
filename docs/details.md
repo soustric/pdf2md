@@ -30,7 +30,9 @@ holds.
   LaTeX between dollars, rebuilt from the characters and strokes of the PDF: indices and
   exponents, accents (the arrow of a vector, a bar, a dot), fractions and radicals, Greek
   letters and the styles of math alphabets, as in `$\vec{\mathbf{D}}_{AB}$` or
-  `$\bar{v}=\frac{\Delta x}{\Delta t}$`. A letter in the italic of the text that carries an
+  `$\bar{v}=\frac{\Delta x}{\Delta t}$`. A radical holds all that its bar covers, fractions
+  included, and a fraction the radicals set above or below its rule (`$\sqrt{\frac{F_{T}}{\mu}}$`,
+  `$\frac{1}{\sqrt{3}}$`). A letter in the italic of the text that carries an
   index is one too, in a paragraph that holds a math font (`$\frac{1}{2}m_{1}v_{1}^{2}$`). The
   script of a script, smaller again and off the line of the first, hangs on it (`$e_{V_{0}}$`,
   `$x^{p^{n}}$`): the exponent of an exponent, which stands halfway to the line above, stays
@@ -86,9 +88,19 @@ holds.
 - **Formulas** are cropped and read one by one. A formula that cannot be read sends the
   whole page to the model instead. A reading that lacks words, digits or symbols (Greek
   letters, primes, dots, bars, partials, signs) the PDF prints in the formula's zone (a lost term or
-  line, a misread letter, a table taken for a formula) is read again at 150 dpi, then at 400 dpi, and the reading that lacks least is kept; one that
+  line, a misread letter, a table taken for a formula), or whose roots do not end where the PDF
+  ends their bars and cannot be put right, is read again at 150 dpi, then at 400 dpi, and the
+  reading that lacks least is kept; one that
   still lacks something is flagged for review, in the report and by a `<!-- pdf2md: … -->`
-  comment just before the formula, which says how many of the printed digits are lacking.
+  comment just before the formula, which says how many of the printed digits are lacking, and
+  what a root leaves out or takes in. The bar of a root says what it covers: each letter and
+  digit is counted with the number of bars above it in the PDF, of roots around it in the
+  reading, and one that changed sides was moved ("√(a/b) c" for "√(a/b c)"). A sign that
+  changed sides is seen too. A root that ends too early, or on the wrong side of a bracket, is put
+  right without the model: it is ended where it holds exactly the letters, digits and signs its bar
+  covers, and the report says what was moved. Where there is no such place (a letter misread, a bar
+  not recognised), where two would do, or where the root holds more than its bar covers, it is left
+  as it was read.
   What the PDF prints beside a formula, in the same zone, stays the PDF's: a label
   ("where", "EQ.0.0:") the model dropped is put back, and a sentence it wrote in the formula
   as run-together letters comes back in the PDF's words. A line of text the page already
@@ -119,6 +131,14 @@ holds.
   This is not a complete LaTeX semantic proof or a general spelling correction: symbol counters
   do not establish operator order, and fraction or layout structures outside the recognized
   checks remain a review limit, not a guarantee of fidelity.
+- **The roots of a table, and of a page read whole,** are checked too, against the bars of the
+  table or of the page. Each root is given a bar that covers what it holds, and each bar is given
+  once. A root left without one is ended where it holds exactly what a bar left without a root
+  covers, if no other could be meant for that bar, and the report says what was moved. Otherwise it
+  is flagged, in the report and by a comment before its paragraph or its table, when the letters
+  such a bar covers stand just after the root in the reading, or when the PDF prints just past the
+  bar letters the root holds ("√(3F)" for "√3 F"). A root without a bar for another reason (a bar
+  not recognised, a letter misread) is not flagged.
 - **Tables merged by the layout** are split along the ruling lines of the page, without a
   model.
 - **A table drawn with rules** that the direct reading does not write cell for cell is written
@@ -257,6 +277,9 @@ the pages read by a model against the PDF.
   layout takes for a picture, one the reading cannot write whole (a symbol the PDF gives no
   Unicode for), or one in a box that pymupdf4llm's own functions would not write again exactly
   as it did. `--ocr-pages` sends such a page to the model.
+- Nothing checks where a root ends on a scan, nor when its sign is typed without a bar ("√3"). In a
+  formula read alone, two wrong roots are not seen when one leaves out the very letters the other
+  takes in. In a table, or on a page read whole, a root the model left out altogether is not seen.
 - Two consecutive tables without ruling lines stay merged.
 - A PDF without bookmarks gives a single file.
 - The figures of a scanned page are not extracted, nor are those of a page whose fonts give no

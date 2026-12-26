@@ -35,3 +35,4 @@ does not measure the model.
 | 2026-12-22 | openstax-physics-1 | 0.9.47 | `lightonocr-3-0.8b`, image alone | scaleway | zones | 0/29 | 0.010 | cache |  |
 | 2026-12-23 | openstax-physics-1 | 0.9.53 | `mistral-ocr-latest` | mistral | zones | 21/29 | 0.894 | 3 |  |
 | 2026-12-23 | openstax-physics-1 | 0.9.53 | `mistral-ocr-latest` | mistral | page | 23/29 | 0.891 | 2 | 19/2034 |
+| 2026-12-24 | openstax-physics-1 | 0.9.61 | `glm-ocr`, prompt `Formula Recognition:` | Ollama | zones | 26/29 | 0.965 | 40 |  |

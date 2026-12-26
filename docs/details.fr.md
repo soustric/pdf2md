@@ -32,7 +32,9 @@ et ce que contient le compte rendu.
   MathTime…) est écrite en LaTeX entre dollars, reconstruite d'après les caractères et les
   traits du PDF : indices et exposants, accents (la flèche d'un vecteur, une barre, un point),
   fractions et racines, lettres grecques et styles des alphabets mathématiques, comme
-  `$\vec{\mathbf{D}}_{AB}$` ou `$\bar{v}=\frac{\Delta x}{\Delta t}$`. Une lettre dans l'italique
+  `$\vec{\mathbf{D}}_{AB}$` ou `$\bar{v}=\frac{\Delta x}{\Delta t}$`. Une racine contient tout ce que
+  sa barre couvre, fractions comprises, et une fraction les racines placées au-dessus ou au-dessous
+  de son trait (`$\sqrt{\frac{F_{T}}{\mu}}$`, `$\frac{1}{\sqrt{3}}$`). Une lettre dans l'italique
   du texte qui porte un indice en est une aussi, dans un paragraphe qui contient une police
   mathématique (`$\frac{1}{2}m_{1}v_{1}^{2}$`). L'indice ou l'exposant d'un autre, plus petit
   encore et hors de la ligne du premier, s'accroche à lui (`$e_{V_{0}}$`, `$x^{p^{n}}$`) :
@@ -95,10 +97,20 @@ et ce que contient le compte rendu.
   la page entière qui est confiée au modèle. Une lecture à laquelle manquent des mots, des
   chiffres ou des symboles (lettres grecques, primes, points, barres, dérivées partielles, signes) que le PDF
   imprime dans la zone de la formule (un terme ou une ligne perdus, une lettre mal lue, un
-  tableau pris pour une formule) est refaite à 150 dpi, puis à 400 dpi, et la lecture à
+  tableau pris pour une formule), ou dont une racine ne s'arrête pas là où le PDF arrête sa
+  barre et ne peut pas être corrigée, est refaite à 150 dpi, puis à 400 dpi, et la lecture à
   laquelle il manque le moins est gardée ; si quelque chose manque encore, elle est signalée
   pour relecture, dans le compte rendu et par un commentaire `<!-- pdf2md: … -->` placé juste
-  avant la formule, qui dit combien des chiffres imprimés manquent. Ce que le PDF imprime à côté
+  avant la formule, qui dit combien des chiffres imprimés manquent, et ce qu'une racine laisse
+  dehors ou prend en trop. La barre d'une racine dit ce qu'elle couvre : chaque lettre et chaque
+  chiffre est compté avec le nombre de barres qui le couvrent dans le PDF, et de racines qui
+  l'entourent dans la lecture ; celui qui a changé de côté a été déplacé (« √(a/b) c » pour
+  « √(a/b c) »). Un signe qui a changé de côté est vu aussi. Une racine qui s'arrête trop tôt, ou du
+  mauvais côté d'une parenthèse, est corrigée sans le modèle : elle est arrêtée là où elle contient
+  exactement les lettres, les chiffres et les signes que sa barre couvre, et le compte rendu dit ce
+  qui a été déplacé. Quand cet endroit n'existe pas (une lettre mal lue, une barre non reconnue),
+  quand deux conviendraient, ou quand la racine contient plus que sa barre ne couvre, elle est
+  laissée telle qu'elle a été lue. Ce que le PDF imprime à côté
   d'une formule, dans la même zone, reste celui du PDF : une étiquette (« where »,
   « EQ.0.0: ») omise par le modèle est remise, et une phrase qu'il a écrite dans la formule
   en lettres collées est rendue avec les mots du PDF. Une ligne de texte que la page donne
@@ -131,6 +143,15 @@ et ce que contient le compte rendu.
   et ne corrige pas globalement l'orthographe : les compteurs de symboles n'établissent pas l'ordre
   des opérateurs, et les structures de fractions ou de mise en page hors des contrôles reconnus
   restent une limite de relecture, pas une garantie de fidélité.
+- **Les racines d'un tableau, et d'une page lue entière,** sont contrôlées aussi, d'après les
+  barres du tableau ou de la page. Chaque racine reçoit une barre qui couvre ce qu'elle contient, et
+  chaque barre n'est donnée qu'une fois. Une racine restée sans barre est arrêtée là où elle
+  contient exactement ce que couvre une barre restée sans racine, si cette barre ne peut revenir à
+  aucune autre, et le compte rendu dit ce qui a été déplacé. Sinon elle est signalée, dans le compte
+  rendu et par un commentaire placé avant son paragraphe ou son tableau, quand les lettres que
+  couvre une telle barre suivent la racine dans la lecture, ou quand le PDF imprime juste après la
+  barre des lettres que la racine contient (« √(3F) » pour « √3 F »). Une racine sans barre pour une
+  autre raison (une barre non reconnue, une lettre mal lue) n'est pas signalée.
 - **Les tableaux que la mise en page a réunis** sont séparés d'après les filets de la page,
   sans modèle.
 - **Un tableau dessiné avec des filets** que la lecture directe n'écrit pas case pour case est
@@ -289,6 +310,10 @@ manquante : relisez en regard du PDF les pages lues par un modèle.
   la lecture ne peut écrire entière (un symbole auquel le PDF ne donne pas d'Unicode), ou celle
   d'un bloc que les fonctions mêmes de pymupdf4llm ne réécriraient pas exactement comme elles
   l'ont fait. `--ocr-pages` confie alors sa page au modèle.
+- Rien ne contrôle où s'arrête une racine sur un scan, ni quand son signe est tapé sans barre
+  (« √3 »). Dans une formule lue seule, deux racines fausses ne sont pas vues quand l'une laisse
+  dehors les lettres mêmes que l'autre prend en trop. Dans un tableau, ou sur une page lue entière,
+  une racine que le modèle a omise n'est pas vue.
 - Deux tableaux consécutifs sans filets restent réunis.
 - Un PDF sans signets donne un seul fichier.
 - Les figures d'une page scannée ne sont pas extraites, ni celles d'une page dont les polices ne
