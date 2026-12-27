@@ -15,6 +15,14 @@ holds.
   read as the key they stand on ("≥ 0.5" as "$ 0.5"). Their characters are given back from a table of
   signs, each checked on a page of two books; a sign the table does not hold is written "�", never
   guessed. The PDF is not changed, nor are the images of its pages.
+- A PDF that Acrobat makes from Word may give each mathematical letter twice, and a letter inside a
+  word as the first one of that word: "𝑣𝑏𝑙" read "vvbbbb". Each letter is read once. Where one letter is
+  given for two signs of a font, the sign that breaks the order of the font, which is that of the
+  alphabet, is read as the letter of its place, and the report names the letters read so. Where too few
+  letters show that order, what the PDF gives is kept: "vbb" would stay, without a word.
+- Word may also give the signs of a formula as spaces: "0.015" and "0.012" both read "0.01". Such a sign is
+  read in the table that the font itself holds, where it agrees with the PDF on the other signs. A letter
+  the font does not name is read by its place, as above. What neither of them tells is lost, without a word.
 - A paragraph the layout cut in two within a page, where a line holds taller marks such as
   the arrows of vectors, is whole again when its first part stops without ending its sentence
   and the second goes on with a small letter, right below it.
@@ -36,9 +44,14 @@ holds.
   index is one too, in a paragraph that holds a math font (`$\frac{1}{2}m_{1}v_{1}^{2}$`). The
   script of a script, smaller again and off the line of the first, hangs on it (`$e_{V_{0}}$`,
   `$x^{p^{n}}$`): the exponent of an exponent, which stands halfway to the line above, stays
-  on its own line. A
-  number or a Greek letter alone stays text, a dollar sign of the text is escaped (`\$5`), and a
-  formula that would leave a character of its own in the text stays text, as the PDF gives it.
+  on its own line. A letter keeps its index and its exponent when they stand one above the
+  other (`$S_{ij}^{n+1}$`), and the index that Word slides under a letter that leans
+  (`$\sigma_{y}$`). A script goes on past its own index (`$e^{-c|v_{r}|}$`), and the accent that Word
+  sets after an index is that of the letter (`$\dot{\varepsilon}_{0}$`). A slanted fraction, "1⁄2",
+  goes in one piece with its index or exponent (`$\varepsilon^{n+1/2}$`). A number or a Greek letter
+  alone stays text, a dollar sign of the text is escaped (`\$5`), and a formula that would leave a
+  character of its own in the text, or whose fraction lost one to another formula, stays text, as
+  the PDF gives it.
 - A formula is delimited so that a Markdown reader takes it for one. Valid LaTeX between two
   dollars is not enough for Obsidian, and each of these was checked against its rendering:
   a formula that closes a bracket the text opened ("[time]⁻¹" read `[time $]^{-1}$`) gives
@@ -146,7 +159,7 @@ holds.
   or" over "RE" is one cell of a keyword card), and a card of one row is a table of one row,
   its empty fields included. Only the cutting changes: each line of a cell stays the one the
   direct reading wrote, with its bold and its scripts, and a table one line of which it did
-  not write (a formula set in LaTeX, words run together) is left as read. Where the lines of
+  not write (a formula set in LaTeX, words run together, a sign set apart) is left as read. Where the lines of
   several cells of a row fall on the same lines, in a grid that rules no row at all or over
   four lines and more that hold most of the table, each line stays a row: a table of values
   ruled on its sides only reads as before. A grid where words stand apart in a cell as columns

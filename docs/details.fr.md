@@ -17,6 +17,16 @@ et ce que contient le compte rendu.
   (« ≥ 0.5 » donnait « $ 0.5 »). Leurs caractères sont rendus d'après une table de signes, chacun
   contrôlé sur une page de deux livres ; un signe absent de la table s'écrit « � », il n'est jamais
   deviné. Le PDF n'est pas modifié, ni l'image de ses pages.
+- Un PDF qu'Acrobat produit à partir de Word peut donner chaque lettre mathématique deux fois, et une
+  lettre placée dans un mot comme la première de ce mot : « 𝑣𝑏𝑙 » se lisait « vvbbbb ». Chaque lettre est
+  lue une seule fois. Quand une lettre est donnée pour deux signes d'une police, celui qui rompt l'ordre
+  de la police, qui est celui de l'alphabet, est lu comme la lettre de sa place, et le compte rendu
+  nomme les lettres lues ainsi. Quand trop peu de lettres montrent cet ordre, ce que donne le PDF est
+  gardé : « vbb » resterait, sans avertissement.
+- Word peut aussi donner les signes d'une formule comme des espaces : « 0.015 » et « 0.012 » se lisaient
+  tous deux « 0.01 ». Un tel signe est lu dans la table que la police contient elle-même, quand elle
+  s'accorde avec le PDF sur les autres signes. Une lettre que la police ne nomme pas est lue par sa place,
+  comme ci-dessus. Ce que ni l'une ni l'autre ne donne est perdu, sans avertissement.
 - Un paragraphe que la mise en page a coupé en deux au sein d'une page, là où une ligne porte
   des signes plus hauts comme les flèches des vecteurs, est recollé quand sa première partie
   s'arrête sans finir sa phrase et que la seconde continue par une minuscule, juste en dessous.
@@ -39,9 +49,14 @@ et ce que contient le compte rendu.
   mathématique (`$\frac{1}{2}m_{1}v_{1}^{2}$`). L'indice ou l'exposant d'un autre, plus petit
   encore et hors de la ligne du premier, s'accroche à lui (`$e_{V_{0}}$`, `$x^{p^{n}}$`) :
   l'exposant d'un exposant, qui se tient à mi-chemin de la ligne du dessus, reste sur sa
-  ligne. Un nombre ou une lettre grecque seuls restent du
-  texte, un signe dollar du texte est échappé (`\$5`), et une formule qui laisserait dans le
-  texte un de ses caractères reste du texte, telle que le PDF la donne.
+  ligne. Une lettre garde son indice et son exposant quand ils sont l'un au-dessus de l'autre
+  (`$S_{ij}^{n+1}$`), et l'indice que Word glisse sous une lettre penchée (`$\sigma_{y}$`).
+  Un indice ou un exposant continue après son propre indice (`$e^{-c|v_{r}|}$`), et l'accent que Word
+  place après un indice est celui de la lettre (`$\dot{\varepsilon}_{0}$`). Une fraction penchée,
+  « 1⁄2 », va d'un bloc avec son indice ou son exposant (`$\varepsilon^{n+1/2}$`). Un nombre ou une
+  lettre grecque seuls restent du texte, un signe dollar du texte est échappé (`\$5`), et une formule
+  qui laisserait dans le texte un de ses caractères, ou dont une fraction en a perdu un au profit
+  d'une autre formule, reste du texte, telle que le PDF la donne.
 - Une formule est délimitée de façon qu'un lecteur Markdown la prenne pour une formule. Du
   LaTeX valide entre deux dollars ne suffit pas à Obsidian, et chacun de ces cas a été
   contrôlé sur son rendu : une formule qui ferme un crochet ouvert par le texte
@@ -160,7 +175,7 @@ et ce que contient le compte rendu.
   carte de mots-clés), et une carte d'une rangée est un tableau d'une rangée, champs vides
   compris. Seul le découpage change : chaque ligne d'une case reste celle que la lecture
   directe a écrite, avec son gras et ses indices, et un tableau dont elle n'a pas écrit une
-  ligne (une formule mise en LaTeX, des mots collés) est laissé tel que lu. Là où les lignes
+  ligne (une formule mise en LaTeX, des mots collés, un signe mis à part) est laissé tel que lu. Là où les lignes
   de plusieurs cases d'une rangée tombent sur les mêmes lignes, dans une grille qui ne trace
   aucune rangée ou sur quatre lignes et plus qui tiennent l'essentiel du tableau, chaque ligne
   reste une rangée : un tableau de valeurs qui n'a de filets que sur ses côtés se lit comme

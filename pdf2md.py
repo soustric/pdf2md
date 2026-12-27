@@ -25,6 +25,7 @@ import base64
 import bisect
 import collections
 import concurrent.futures
+import copy
 import dataclasses
 import datetime
 import difflib
@@ -49,7 +50,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.65"
+__version__ = "0.9.72"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -291,6 +292,7 @@ class Report:
     reread: list = dataclasses.field(default_factory=list)  # pages a reading of the whole page may mend
     margin_lines: list = dataclasses.field(default_factory=list)  # every dropped or ambiguous margin line
     structure: list = dataclasses.field(default_factory=list)  # (page, key of STRUCTURE), one per defect
+    placed: list = dataclasses.field(default_factory=list)  # letters of the fonts read by their place (`letters_once`)
 
     @property
     def code(self):
@@ -323,6 +325,9 @@ class Report:
         if self.unread:
             out.append(f"Unread pages: p. {spans(self.unread)}")
         out += margin_summary(self.margin_lines)
+        if self.placed:
+            out.append("Letters of formulas the PDF gives as others, read by their place in the font: "
+                       + " ".join(sorted(set(unicodedata.normalize("NFKC", "".join(self.placed))))))
         for kind, label in STRUCTURE.items():
             pages = [page for page, found in self.structure if found == kind]
             if pages:
@@ -437,6 +442,13 @@ SYMBOL_FONTS = {family: dict(glyph.split(":", 1) for glyph in glyphs.split()) fo
 # a few signs. The last one draws nothing: it stands between a word and the en dash that follows it.
 TEXT_GLYPHS = {f"C{code}": chr(code) for code in range(33, 127)} | {
     "C39": "’", "C96": "‘", "C137": "½", "C164": "⁄", "C177": "–", "C208": "—", "C194": "\u2060"}
+# In the table of a font, a mathematical letter (U+1D400 to U+1D7FF) twice for one glyph: "<D835DF0CD835DF0C>",
+# "𝜌𝜌". A plain letter twice is a ligature, "ff".
+LETTER_TWICE_RE = re.compile(rb"<(D835D[C-F][0-9A-F]{2})\1>", re.I)
+TOLD_LETTER_RE = re.compile(rb"(<([0-9A-F]+)>\s*<)(D835D[C-F][0-9A-F]{2})(?=>)", re.I)
+# The same letter, written in the page beside a glyph the table tells otherwise: "nnnnnnn" for "necking".
+LETTER_BESIDE_RE = re.compile(rb"/ActualText\s*<FEFF(D835D[C-F][0-9A-F]{2})\1+>", re.I)
+MIN_IN_ORDER = 4  # letters set in a font as in Unicode, for a glyph among them to be told by its place
 
 
 # By default, MuPDF gives a character its font does not tell as its bare code, which passes for another
@@ -461,6 +473,137 @@ def glyph_names(doc, xref):
     return names
 
 
+def places_told(letters):
+    """What the place of a glyph tells of its letter, in a font whose glyphs follow the order of Unicode.
+
+    From {code: letter}, a function that gives for a code the letter its place would have if the order went on from
+    the last glyph in order before it, then from the next one after it. MIN_IN_ORDER glyphs as far from their letters
+    as each other are in order.
+    """
+    steps = collections.Counter(letter - code for code, letter in letters.items())
+    ordered = sorted(code for code, letter in letters.items() if steps[letter - code] >= MIN_IN_ORDER)
+
+    def places(code):
+        after = bisect.bisect(ordered, code)
+        return [code + letters[near] - near for near in ordered[max(after - 1, 0):after + 1]]
+
+    return places
+
+
+def letter_at(place):
+    """The mathematical letter of a place in Unicode, nothing where these fonts have none."""
+    letter = "ℎ" if place == 0x1D455 else chr(place)  # Unicode has no italic h among the others
+    name = unicodedata.name(letter, "")
+    return letter if name and "FINAL SIGMA" not in name else ""  # nor do these fonts have a final sigma
+
+
+def letters_once(table):
+    """The ToUnicode table of a font, each mathematical letter it tells twice for one glyph told once.
+
+    Acrobat writes such a table from Word, and tells there a letter it first meets inside a word as the first
+    of the word: "𝑣𝑏𝑏" for "𝑣𝑏𝑙" (Park 2020, p. 23). The glyphs of the font follow the order of Unicode: of the
+    glyphs told as one letter, the one that breaks that order is the letter of its place. Returns the table, and
+    the letters read so.
+    """
+    once, placed = LETTER_TWICE_RE.sub(rb"<\1>", table), []
+    if once == table:
+        return table, placed
+    lists = re.compile(rb"beginbfchar.*?endbfchar", re.S)
+    told = {int(code, 16): ord(bytes.fromhex(letter.decode()).decode("utf-16-be"))
+            for entries in lists.findall(once) for _, code, letter in TOLD_LETTER_RE.findall(entries)}
+    glyphs, places_of = collections.Counter(told.values()), places_told(told)
+
+    def one_alphabet(letter, other):
+        return max(letter, other) < 0x1D6A4 and (letter - 0x1D400) // 26 == (other - 0x1D400) // 26
+
+    def mended(entry):
+        code = int(entry[2], 16)
+        letter, places = told[code], places_of(code)
+        if glyphs[letter] == 1:
+            return entry[0]
+        if len(places) == 2 and places[0] == places[1]:
+            place = places[0]
+        else:
+            # Past the last glyph in order, nothing tells that the order goes on, unless the letter told has its
+            # glyph there and the letter of the place is of the same alphabet.
+            place = next((other for other in places
+                          if told.get(letter + code - other) == letter and one_alphabet(letter, other)), letter)
+        read = letter_at(place)
+        if place == letter or not read:
+            return entry[0]
+        placed.append(read)
+        return entry[1] + read.encode("utf-16-be").hex().upper().encode()
+
+    return lists.sub(lambda entries: TOLD_LETTER_RE.sub(mended, entries[0]), once), placed
+
+
+def characters_told(table):
+    """{code: characters} of a ToUnicode table, with its runs, "<0372> <0373> <0030>", and its lists."""
+    def characters(digits):
+        return bytes.fromhex((digits + b"0" * (len(digits) % 2)).decode()).decode("utf-16-be", "replace")
+
+    told, sign = {}, rb"<([0-9A-Fa-f]+)>"
+    for kind, entries in re.findall(rb"beginbf(char|range)(.*?)endbf", table, re.S):
+        if kind == b"char":
+            told |= {int(code, 16): characters(digits) for code, digits in re.findall(sign + rb"\s*" + sign, entries)}
+            continue
+        for first, last, listed, start in re.findall(sign + rb"\s*" + sign + rb"\s*(?:\[(.*?)\]|" + sign + b")",
+                                                     entries, re.S):
+            codes = range(int(first, 16), min(int(last, 16), int(first, 16) + 0xFFFF) + 1)
+            if start:
+                run = characters(start)
+                told |= {code: run[:-1] + chr(min(ord(run[-1]) + step, sys.maxunicode)) for step, code in enumerate(codes)}
+            else:
+                told |= zip(codes, map(characters, re.findall(sign, listed)))
+    return told
+
+
+def own_characters(program, told):
+    """{glyph: character} of the table an embedded font holds itself, where it agrees with the PDF's, `told`.
+
+    Where it does not, the codes of the PDF are not the glyphs of the font, and its table says nothing of them.
+    """
+    if not program:  # PyMuPDF would give a font of its own
+        return {}
+    try:
+        font = pymupdf.Font(fontbuffer=program)
+        own = {font.has_glyph(point): chr(point) for point in sorted(font.valid_codepoints(), reverse=True)}
+    except (RuntimeError, ValueError, pymupdf.mupdf.FzErrorBase):
+        return {}
+    agreed = [unicodedata.normalize("NFKC", own[code]) == unicodedata.normalize("NFKC", told[code])
+              for code in own.keys() & told.keys() if told[code].strip()]
+    return own if sum(agreed) >= max(MIN_IN_ORDER, len(agreed) / 2) else {}
+
+
+def spaces_read(table, program):
+    """The ToUnicode table of a font, each sign it tells as a space told as what it is.
+
+    Word tells so some signs of a formula: "0.015" read "0.01", and nothing said it (Wehrel 2024, p. 13). The font,
+    `program`, may hold a table of its own that names them. It leaves out the letters drawn for an index: these are
+    read by their place, where the glyphs on both sides agree on it. Returns the table, and the letters read so.
+    """
+    told = characters_told(table)
+    blank = [code for code, characters in told.items() if characters and not characters.strip()]
+    if not blank:
+        return table, []
+    own, signs, placed = own_characters(program, told), {}, []
+    places_of = places_told({code: ord(letter) for code, letter in told.items()
+                             if len(letter) == 1 and 0x1D400 <= ord(letter) <= 0x1D7FF})
+    for code in blank:
+        places = places_of(code)
+        if code in own:
+            if unicodedata.category(own[code])[0] not in "CZ":  # the space of the font is told right
+                signs[code] = own[code]
+        elif len(places) == 2 and places[0] == places[1] and letter_at(places[0]):
+            signs[code] = letter_at(places[0])
+            placed.append(signs[code])
+    if not signs:
+        return table, []
+    rows = "\n".join(f"<{code:04X}> <{sign.encode('utf-16-be').hex().upper()}>" for code, sign in signs.items())
+    entries = f"{len(signs)} beginbfchar\n{rows}\nendbfchar\n".encode()  # MuPDF keeps the last one told of a code
+    return re.sub(rb"(?=endcmap|\Z)", lambda _: entries, table, count=1), placed
+
+
 def mend_fonts(doc):
     """Gives their characters to the fonts whose PDF gives none, or wrong ones, before anything is read.
 
@@ -469,10 +612,13 @@ def mend_fonts(doc):
     stand on, "≥ 0.5" as "$ 0.5" (MMPDS-08). The table a PDF may hold to tell them, ToUnicode, is
     written in the open document: whatever reads its text finds the characters, the pages are drawn
     as before, and the file is not touched. A glyph nothing is known of is "\ufffd", never a guess.
+    A table that tells mathematical letters twice, or wrong, is mended too (`letters_once`), and the
+    letters written so in the pages are taken out: MuPDF would read them rather than the table. So is
+    one that tells signs as spaces (`spaces_read`). Returns the letters read by their place in a font.
     """
-    listed = {font[0]: font[3] for number in range(doc.page_count if doc.is_pdf else 0)
+    listed = {font[0]: font for number in range(doc.page_count if doc.is_pdf else 0)
               for font in doc.get_page_fonts(number) if font[0]}
-    fonts = [(xref, name.split("+")[-1].split("-")[0], glyphs) for xref, name in listed.items()
+    fonts = [(xref, font[3].split("+")[-1].split("-")[0], glyphs) for xref, font in listed.items()
              if (glyphs := glyph_names(doc, xref))]
     numbered = collections.defaultdict(set)  # the glyphs of a family that only numbers them, all its styles together
     for _, family, glyphs in fonts:
@@ -496,6 +642,26 @@ def mend_fonts(doc):
         doc.update_stream(table, (f"begincmap 1 begincodespacerange <00> <FF> endcodespacerange {len(glyphs)} "
                                   f"beginbfchar\n{rows}\nendbfchar endcmap").encode())
         doc.xref_set_key(xref, "ToUnicode", f"{table} 0 R")
+    twice, placed, tables = False, [], {}
+    for xref in listed:
+        kind, value = doc.xref_get_key(xref, "ToUnicode")
+        if kind == "xref":
+            tables.setdefault(int(value.split()[0]), xref)  # each table once
+    for table, xref in tables.items():
+        told = doc.xref_stream(table) or b""
+        mended, letters = letters_once(told)
+        twice |= mended != told
+        if listed[xref][2] == "Type0":  # the codes of the others are not their glyphs
+            mended, more = spaces_read(mended, doc.extract_font(xref)[3])
+            letters += more
+        if mended != told:
+            doc.update_stream(table, mended)
+            placed += letters
+    for xref in {xref for page in doc for xref in page.get_contents()} if twice else ():
+        drawn = doc.xref_stream(xref) or b""
+        if LETTER_BESIDE_RE.search(drawn):
+            doc.update_stream(xref, LETTER_BESIDE_RE.sub(b"", drawn))
+    return placed
 
 
 # --- direct reading ----------------------------------------------------------------
@@ -1298,6 +1464,12 @@ def inked(text):
     return "".join(sorted(characters(text).elements()))
 
 
+def bare(text):
+    """A line of a table without its markup and its spaces: the same from the PDF and from the direct reading."""
+    text = re.sub(r"</?(?:sup|sub|u|mark)>|\*\*|~~|[_`]|\\(?=[\W_])", "", text)
+    return "".join(unicodedata.normalize("NFKC", text).split())
+
+
 def as_drawn(grid, markdown):
     """Whether a table writes each cell its grid closes, with the same letters and digits.
 
@@ -1448,7 +1620,7 @@ def redrawn(page, box, raw):
     ("MID<br>RO<br>E|DB<br>K"), and a cell of two lines as two rows. The rules say which
     lines make a cell; the lines themselves stay those the reading wrote, bold, scripts and
     escapes included. If one line of a cell is not one it wrote (a formula it set in LaTeX,
-    words it ran together), the table stays as read.
+    words it ran together, a sign it set apart), the table stays as read.
     """
     if any(line.strip() and not line.lstrip().startswith("|") for line in raw.splitlines()):
         return None  # the box also holds a line that is not of the table
@@ -1459,13 +1631,16 @@ def redrawn(page, box, raw):
     for row in table_rows(raw):
         for cell in row:
             for piece in cell.split("<br>"):
-                pieces[inked(piece)].append(piece.strip().replace(r"\|", "|"))
+                pieces[bare(piece)].append(piece.strip().replace(r"\|", "|"))
 
     def written(line):
-        return line if not inked(line) else pieces[inked(line)].pop(0) if pieces[inked(line)] else None
+        # Signs and order count: "#10" is not "+1.0" (LS-DYNA Vol. I, p. 3759).
+        return line if not bare(line) else pieces[bare(line)].pop(0) if pieces[bare(line)] else None
 
     tables = grid_tables(grid, written)
-    left = any(found for ink, found in pieces.items() if ink)  # a line the reading wrote and no cell holds
+    # A line the reading wrote and no cell holds, were it a lone sign: it sets the bar of "r_bore/r_rim" on a line
+    # of its own (Wehrel 2024, p. 8).
+    left = any(found for line, found in pieces.items() if line)
     return tables[0][2] if len(tables) == 1 and not left else None
 
 
@@ -2712,8 +2887,24 @@ def find_structures(glyphs, rules, steep, used, everything):
 def lowered_after(b, glyphs):
     """Whether `b` is an index: set lower than a larger glyph just left of it. What stands above
     it is then that glyph's superscript, "φ⁻ₛ" (Adams, p. 33), and no accent of `b`'s."""
-    return any(p.size > 1.2 * b.size and -0.5 < b.x0 - p.x1 < 0.3 * p.size and b.oy - p.oy > 0.1 * p.size
+    return any(p.size > 1.2 * b.size and -0.5 < b.x0 - p.x1 < 0.3 * p.size and 0.1 * p.size < b.oy - p.oy < 0.75 * p.size
                for p in glyphs)
+
+
+def letter_before_script(accent, glyphs):
+    """The letter of an accent that Word sets after its index, in the size of the letter: "ε₀", then "˙".
+
+    None when no script ends where the accent stands; when the accent is not alone, a dot over a bar or
+    a bar in pieces; and when a letter follows, as TeX sets an accent before its letter.
+    """
+    near = [g for g in glyphs if g is not accent and abs(g.oy - accent.oy) < 0.75 * accent.size]
+    large = [g for g in near if g.size >= SCRIPT_SIZE * accent.size]
+    if (any(g.c in MATH_COMBINING and abs(g.x0 - accent.x0) < accent.size for g in near)
+            or any(0 <= g.x0 - accent.x0 < 0.3 * accent.size and (g.c.isalnum() or g.c in TEX_GREEK) for g in large)
+            or not any(g not in large and abs(g.oy - accent.oy) < 0.2 * g.size
+                       and abs(accent.x0 - g.x1) < 0.3 * g.size for g in near)):
+        return None
+    return max((g for g in large if g.x1 < accent.x0), key=lambda g: g.x1, default=None)
 
 
 def find_accents(glyphs, used):
@@ -2725,6 +2916,9 @@ def find_accents(glyphs, used):
             continue
         before = [b for b in bases if b not in marks and abs(b.oy - g.oy) < 0.2 * b.size
                   and b.x0 < g.x0 + 0.01 and g.x0 - b.x1 < 0.3 * b.size]
+        letter = letter_before_script(g, glyphs)
+        if letter in bases and letter not in marks:
+            before = [letter]
         if before:
             marks[max(before, key=lambda b: b.x1)] = g
             used.add(g)
@@ -2757,7 +2951,7 @@ def parse_part(part, rules, steep, size):
 def row_atoms(glyphs, structures, marks, baseline, main, scripts=None):
     """The atoms of a row, left to right, each script hung on the atom before it.
 
-    `scripts`, the glyphs known to be scripts; without it, a glyph smaller than its base and off
+    `scripts`, {script: the glyph it is set on}; without it, a glyph smaller than its base and off
     the row's baseline is one.
     """
     atoms = list(structures)
@@ -2769,18 +2963,30 @@ def row_atoms(glyphs, structures, marks, baseline, main, scripts=None):
         atoms.append(atom)
     atoms.sort(key=lambda a: a.x0)
     out = []
+    if scripts is not None:
+        placed, hung = {atom.base: atom for atom in atoms if atom.kind == "glyph"}, {}
+        for atom in atoms:
+            on = scripts.get(atom.base) if atom.kind == "glyph" else None
+            # On the line itself, what starts just before it: a "∇" set over "σ" was measured on the comma before "σ".
+            host = placed.get(on) if on in scripts else out[-1] if on and out else None
+            if host is None:
+                out.append(atom)
+                continue
+            (host.sub if atom.base.oy > on.oy else host.sup).append(atom)
+            hung[atom] = host
+            while host is not None:
+                host.x1 = max(host.x1, atom.x1)
+                host = hung.get(host)
+        return out
     for atom in atoms:
         g = atom.base if atom.kind == "glyph" else None
         host = out[-1] if out else None
-        if scripts is not None:
-            script = g in scripts
-        else:
-            # Measured against the base, but no larger than the row's text: a large operator does
-            # not make what follows it a script.
-            size = (host.base.size if host is not None and host.kind == "glyph" and host.base.size <= 1.3 * main
-                    and host.base.c not in BIG_OPERATORS else main)
-            script = (g is not None and baseline is not None and g.c not in MATH_PIECES
-                      and g.size < SCRIPT_SIZE * size and abs(g.oy - baseline) > SCRIPT_SHIFT * size)
+        # Measured against the base, but no larger than the row's text: a large operator does
+        # not make what follows it a script.
+        size = (host.base.size if host is not None and host.kind == "glyph" and host.base.size <= 1.3 * main
+                and host.base.c not in BIG_OPERATORS else main)
+        script = (g is not None and baseline is not None and g.c not in MATH_PIECES
+                  and g.size < SCRIPT_SIZE * size and abs(g.oy - baseline) > SCRIPT_SHIFT * size)
         if script and host is not None and baseline is not None:
             # The script of a script, smaller again and off its line, hangs on it: "p" over "ε", "n" over "p".
             inner = max(host.sub + host.sup, key=lambda a: a.x1, default=None)
@@ -2801,19 +3007,43 @@ def glyph_band(g):
     return g.oy - 0.7 * g.size, g.oy + 0.25 * g.size
 
 
+def slanted_fractions(glyphs):
+    """[(slash, signs)] of the fractions Word slants, "1⁄2": their head stands above the line of the slash, their foot below.
+
+    The slash is a copy that starts where the head does: the fraction is measured on it, as one sign. A head that holds
+    an operation is left out: "k-1/k" would not say that k divides both."""
+    fractions = []
+    for slash in (g for g in glyphs if g.c == "⁄"):
+        near = [g for g in glyphs if abs(g.size - slash.size) < 0.5 and abs(g.oy - slash.oy) < 0.6 * g.size]
+        head = [g for g in near if g.oy < slash.oy and slash.x0 - 0.2 * g.size < g.x1 < slash.x1]
+        for g in head:  # it grows on the way: "10⁄3"
+            head += [h for h in near if h not in head and abs(h.oy - g.oy) < 0.1 * g.size and abs(g.x0 - h.x1) < 0.2 * g.size]
+        foot = [g for g in near if g.oy > slash.oy and slash.x0 < g.x0 < slash.x1 + 0.2 * g.size]
+        if head and foot and all(g.c.isalnum() for g in head):
+            whole = copy.copy(slash)
+            whole.x0 = min(g.x0 for g in head)
+            fractions.append((whole, [slash, *head, *foot]))
+    return fractions
+
+
 def scripts_of(glyphs, spaces=(), marks=None):
-    """The glyphs set as scripts: smaller than the glyph just left of them on their line, off its
-    baseline and close to it, or following such a script on its baseline.
+    """The glyphs set as scripts, {script: the glyph it is set on}: smaller than the glyph just left of
+    them on their line, off its baseline and close to it, or following such a script on its baseline.
 
     Measured glyph by glyph rather than against a line's baseline: a caption's text is smaller than
     its formulas (9 points, then 10), and a tall bar sits below its line. A space ends a script
     set in the font of the text.
+
+    Three more have another neighbour: an index set under a letter that leans over it, the
+    exponent of a letter that already has an index, or the reverse, "S_ij^n+1", and what a script
+    goes on with past its own index, "e^-DC|v_rel|".
     """
     marks = marks or {}
-    order = sorted(glyphs, key=lambda g: g.x1)
+    body = common_size(glyphs)
+    # A tall delimiter hosts no script: what follows it is on the line.
+    order = sorted((g for g in glyphs if g.size <= 1.25 * body), key=lambda g: g.x1)
     ends = [g.x1 for g in order]
     gaps = sorted((s.xc, s.oy) for s in spaces)
-    body = common_size(glyphs)
 
     def spaced(a, b):
         """Whether a space of their line stands between a and b."""
@@ -2824,38 +3054,66 @@ def scripts_of(glyphs, spaces=(), marks=None):
             i += 1
         return False
 
-    scripts = set()
-    for g in sorted(glyphs, key=lambda g: g.x0):
-        if g.c in MATH_PIECES:
-            continue
+    base = {}  # {script: the glyph it is set on}
+
+    def host_of(g):
+        """The glyph that `g` is set on, None on the line."""
+        # Word slides an index under a letter that leans, "𝜎" then "𝑦": their boxes overlap. What is set under
+        # "max" is further down.
+        over = next((h for h in order[bisect.bisect_right(ends, g.x0 + 0.5):bisect.bisect_right(ends, g.x0 + g.size)]
+                     if h.math and h.c not in BIG_OPERATORS and h.c not in MATH_PIECES and h.xc < g.x0
+                     and g.size < SCRIPT_SIZE * h.size and SCRIPT_SHIFT * h.size < abs(g.oy - h.oy) < 0.5 * h.size), None)
+        if over is not None:
+            return over
         top, bottom = glyph_band(g)
         left = None
         for h in order[bisect.bisect_left(ends, g.x0 - 1.2 * g.size / SCRIPT_SIZE):
                        bisect.bisect_right(ends, g.x0 + 0.5)]:
-            if h is g or h.x0 >= g.x0 - 0.1 or h.size > 1.25 * body:
-                continue  # a tall delimiter hosts no script: what follows it is on the line
+            if h is g or h.x0 >= g.x0 - 0.1:
+                continue
             h_top, h_bottom = glyph_band(h)
             if min(bottom, h_bottom) - max(top, h_top) > 0 and (left is None or h.x1 > left.x1):
                 left = h
         # A space ends a script, unless the script is set in a math font: MuPDF writes a space into
         # the gap a vector's arrow leaves before its index.
         if left is None or spaced(left, g) and not g.math:
-            continue
-        if left in scripts:
+            return None
+        if left in base:
             if (abs(left.oy - g.oy) < 0.15 * g.size and abs(left.size - g.size) < 0.5
                     and g.x0 - left.x1 < 0.4 * g.size):
-                scripts.add(g)
+                return base[left]
             # The script of a script: smaller again, off the line of the first and against it.
-            elif (g.c not in ".,;:" and g.size < SCRIPT_SIZE * left.size and g.x0 - left.x1 < 0.4 * left.size
+            if (g.c not in ".,;:" and g.size < SCRIPT_SIZE * left.size and g.x0 - left.x1 < 0.4 * left.size
                     and SCRIPT_SHIFT * left.size < abs(g.oy - left.oy) < 0.75 * left.size):
-                scripts.add(g)
-            continue
+                return left
+            script, host = left, base[left] if g.x0 - left.x1 < 0.4 * g.size else None
+            while host is not None:
+                # Past its own index, the script goes on.
+                if host in base and abs(host.oy - g.oy) < 0.15 * g.size and abs(host.size - g.size) < 0.5:
+                    return base[host]
+                # The other script of the same letter. A comma in the font of the text is the sentence's: "J₂, the".
+                if ((g.math or g.c not in ".,;:") and g.size < SCRIPT_SIZE * host.size
+                        and (script is left or abs(script.size - g.size) < 0.5)
+                        and SCRIPT_SHIFT * host.size < abs(g.oy - host.oy) < 0.75 * host.size):
+                    return host
+                script, host = host, base.get(host)
+            return None
         # OpenStax sets a vector's index half an em after its arrow.
         edge = max(left.x1, marks[left].x1) if left in marks else left.x1
         if (left.c not in BIG_OPERATORS and g.size < SCRIPT_SIZE * left.size and g.x0 - edge < 0.6 * left.size
                 and SCRIPT_SHIFT * left.size < abs(g.oy - left.oy) < 0.75 * left.size):
-            scripts.add(g)
-    return scripts
+            return left
+        return None
+
+    # The signs of a slanted fraction go together, "n+1⁄2": one by one, the first is too high for a script and the last too low.
+    fractions = slanted_fractions(glyphs)
+    slanted = {g for _, signs in fractions for g in signs}
+    alone = [(g, [g]) for g in glyphs if g not in slanted and g.c not in MATH_PIECES]
+    for g, signs in sorted(alone + fractions, key=lambda unit: unit[0].x0):
+        host = host_of(g)
+        if host is not None:
+            base.update(dict.fromkeys(signs, host))
+    return base
 
 
 def box_rows(blocks, rect, strokes):
@@ -2887,11 +3145,15 @@ def box_rows(blocks, rect, strokes):
                  .most_common(1)[0][0] for row in rows]
     members = collections.defaultdict(list)
     for g in rest + spaces:
-        # An exponent climbs higher than an index goes down: the exponent of an exponent stands
-        # halfway to the line above, where an index of that line would never reach.
-        deep = 1.5 if g.size < 0.9 * body else 1
-        nearest = min(baselines, key=lambda b: (g.oy - b) * deep if g.oy > b else b - g.oy)
-        if abs(g.oy - nearest) <= 0.8 * body:
+        # A script goes with the letter it hangs on in the end: the exponent of an exponent is halfway to the line above,
+        # an index may be nearer to a line set just lower.
+        foot = g
+        while foot in scripts:
+            foot = scripts[foot]
+        # An exponent climbs higher than an index goes down.
+        deep = 1.5 if foot.size < 0.9 * body else 1
+        nearest = min(baselines, key=lambda b: (foot.oy - b) * deep if foot.oy > b else b - foot.oy)
+        if abs(foot.oy - nearest) <= 0.8 * body:
             members[nearest].append(g)
     framed = collections.defaultdict(list)
     for structure in structures:
@@ -3419,7 +3681,8 @@ def whole_runs(runs, glyphs):
     A glyph left in the text inside a formula's box was not understood: MathTime's radical sign,
     on a line of MuPDF's own, made "ωd = √(ωn² − α²)" "ωd = ωn² − α²" (Adams, p. 33). A formula
     that ends against a digit left in the text cuts a number: "+ 9" before "0°" (same page).
-    Such a formula stays text, as the PDF gives it.
+    And what another formula took out of a fraction is missing there: "mg/sin(arctan(½ tan θ))" came
+    out without its "½" (University Physics, p. 957). Such a formula stays text, as the PDF gives it.
     """
     keys = [run_keys(run, before, after) for run, _, _, before, after in runs]
     taken = set().union(*keys)
@@ -3433,6 +3696,10 @@ def whole_runs(runs, glyphs):
             if any(x0 < g.xc < x1 and y0 < (g.y0 + g.y1) / 2 < y1 for g in left):
                 continue
         run, before, after = entry[0], entry[3], entry[4]
+        parts = [(a.x0, a.x1, [g.oy for g in a.glyphs()]) for a in run if a.kind in ("frac", "sqrt")]
+        if any(x0 < g.xc < x1 and min(feet) < g.oy < max(feet) for x0, x1, feet in parts
+               for g in glyphs if g.key not in own):
+            continue
         first, last = (before or run)[0], (after or run)[-1]
         if any(g.c.isdigit() and abs(g.oy - edge.base.oy) < 0.2 * edge.base.size
                and -0.5 < gap < 0.15 * edge.base.size
@@ -5209,7 +5476,7 @@ MAX_WAYS = 256  # of giving the roots of a formula their bars, each tried in som
 def page_ink(pdf_page):
     """The characters of the page's horizontal text: (character, box of its ink, baseline, size).
 
-    Word writes a mathematical letter in two halves, each of which MuPDF gives as the whole: the second has no width.
+    A letter beyond the first plane without a width is the one before again, where `mend_fonts` could not mend its font.
     """
     return [(char["c"], char["bbox"], char["origin"][1], span["size"])
             for block in pdf_page.get_text("rawdict", flags=INK_FLAGS)["blocks"] for line in block.get("lines", ())
@@ -7135,7 +7402,7 @@ def write_review(doc, pdf, pages, sections, report, files, folder):
         "bookmarks": report.bookmarks, "pdf_bookmarks": report.toc,
         "misplaced_bookmarks": [{"title": title, "page": number} for title, number in report.misplaced],
         "unread_pages": report.unread, "failed_readings": report.failed, "flagged_pages": [page.number for page in flagged],
-        "to_read_whole": report.reread, "margin_lines": report.margin_lines,
+        "to_read_whole": report.reread, "margin_lines": report.margin_lines, "letters_by_place": report.placed,
         "structure": [{"page": number, "kind": kind} for number, kind in report.structure],
         "details": [{"page": page.number, "reader": page.reader, "reason": page.reason, "notes": page.notes,
                      "structure": page.structure,
@@ -7200,12 +7467,14 @@ def convert(pdf, out=None, level=1, pages=None, ocr_pages=None, ocr=None, models
 
     doc = pymupdf.open(pdf)
     try:
+        placed = []
         try:
-            mend_fonts(doc)
+            placed = mend_fonts(doc)
         except (RuntimeError, TypeError, ValueError, pymupdf.mupdf.FzErrorBase) as error:
             # In a damaged PDF, PyMuPDF may stumble on the name of a font and still read the pages.
             log(f"Fonts left as the PDF gives them: {error}")
-        return convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, log, zones, review, tables)
+        return convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, log, zones, review, tables,
+                                placed)
     finally:
         doc.close()
 
@@ -7265,7 +7534,8 @@ def garbled(page):
     return len(long_words(missing.elements())) >= REREAD_WORDS
 
 
-def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, log, zones=True, review=None, tables=True):
+def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, log, zones=True, review=None, tables=True,
+                     placed=()):
     numbers = parse_pages(pages, doc.page_count) if pages else list(range(1, doc.page_count + 1))
     if not numbers:
         raise ValueError(f"no page to convert: the PDF has {doc.page_count}, --pages asks for \"{pages}\"")
@@ -7274,7 +7544,7 @@ def convert_document(doc, pdf, out, level, pages, ocr_pages, ocr, models, dpi, l
         raise ValueError(f"--ocr-pages \"{ocr_pages}\" selects no converted page")
     toc = doc.get_toc()
     slug = slugify(pdf.stem)
-    report = Report(out, pages=len(numbers))
+    report = Report(out, pages=len(numbers), placed=list(placed))
 
     with tempfile.TemporaryDirectory() as tmp:
         # Images go through a temporary folder: only those the final text cites

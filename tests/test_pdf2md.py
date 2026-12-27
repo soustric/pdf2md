@@ -2707,6 +2707,33 @@ def test_a_card_of_one_row_is_written_as_its_rules_cut_it():
         assert separated(kept) == kept
 
 
+def test_a_line_of_a_table_is_only_written_from_the_same_line_of_the_reading():
+    doc = pymupdf.open()
+
+    def written(rows, raw):
+        """What a table of these rows gives, the direct reading having written it `raw`."""
+        page = doc.new_page()
+        rect = ruled_card(page, 100, [(20, row) for row in rows])
+        chunk = {"text": raw, "page_boxes": [{"index": 0, "class": "table", "bbox": tuple(rect), "pos": (0, len(raw))}]}
+        return pdf2md.separate_tables(page, chunk)[0].strip()
+
+    # Two rows read as one. The same letters and digits are not the same text: "#10" and "+1.0", "145" and "154".
+    assert written([("#9", "+1.0", "0.9"), ("#10", "", "+1.0")], "|#9<br>#10|+1.0|0.9<br>**+1.0**|\n|---|---|---|\n\n") == (
+        "|#9|+1.0|0.9|\n|---|---|---|\n|#10||**+1.0**|")
+    assert written([("A", "1", "154"), ("B", "145", "-")],
+                   "|A<br>B|1<br>145|154<br>**-**|\n|---|---|---|\n\n") == "|A|1|154|\n|---|---|---|\n|B|145|**-**|"
+    # Its markup is the reading's: bold, italics, a line struck out, a font of code, a script, an escape.
+    assert written([("*KEY", "old", "m²"), ("*END", "_", "1.5")],
+                   "|\\*KEY<br>_\\*END_|~~old~~<br>\\_|m<sup>2</sup><br>`1.5`|\n|---|---|---|\n\n") == (
+        "|\\*KEY|~~old~~|m<sup>2</sup>|\n|---|---|---|\n|_\\*END_|_|`1.5`|")
+    # A sign the reading set on a line of its own would be lost, and so would a line no cell holds: the table stays as read.
+    for first, last in (("r r<br>/", "2<br>3"), ("r / r<br>/", "2<br>3"), ("r / r", "2<br>3<br>4")):
+        apart = f"|A<br>B|{first}|{last}|\n|---|---|---|"
+        assert written([("A", "r / r", "2"), ("B", "", "3")], apart + "\n\n") == apart
+    assert written([("A", "r / r", "2"), ("B", "", "3")], "|A<br>B|r / r|2<br>3|\n|---|---|---|\n\n") == (
+        "|A|r / r|2|\n|---|---|---|\n|B||3|")
+
+
 def test_the_lines_of_a_column_the_rules_do_not_part_stay_rows():
     doc = pymupdf.open()
     page = doc.new_page()
@@ -3824,6 +3851,207 @@ def test_a_glyph_nothing_is_known_of_is_not_guessed():
     assert doc[0].get_text(flags=0).split("\n")[:6] == [lines["tiro"], "Vp", "\ufffd" * 6, "≥\ufffd", "$% ab", "\ufffd" * 5]
 
 
+def table_of(letters, digits=4):
+    """The table of a font, ToUnicode, that tells its glyphs so: {code: characters}."""
+    rows = "\n".join(f"<{code:0{digits}X}> <{told.encode('utf-16-be').hex().upper()}>" for code, told in letters.items())
+    return (f"begincmap\n1 begincodespacerange\n<{'0' * digits}> <{'F' * digits}>\nendcodespacerange\n"
+            f"{len(letters)} beginbfchar\n{rows}\nendbfchar\nendcmap").encode()
+
+
+def told_by(table):
+    """{code: characters} read back from the table of a font."""
+    return {int(code, 16): bytes.fromhex(told.decode()).decode("utf-16-be")
+            for code, told in re.findall(rb"<([0-9A-F]{4})> <([0-9A-F]+)>\n", table.split(b"beginbfchar")[1])}
+
+
+def test_a_letter_word_gives_twice_is_read_once_and_a_wrong_one_by_its_place(tmp_path):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 90), "The speed at which half of the plates are pierced is", fontname="tiro", fontsize=11)
+    page.insert_text((72, 104), "written", fontname="tiro", fontsize=11)
+    page.insert_text((112, 104), "vbl", fontname="tiit", fontsize=11)
+    page.insert_text((140, 104), "here, and it depends on their thickness.", fontname="tiro", fontsize=11)
+    page.insert_text((72, 118), "abcdek", fontname="tiit", fontsize=11)
+    # What Acrobat makes of Word's "𝑣𝑏𝑙": each letter twice, the l told as the b its word starts with. Where the
+    # table already tells the glyph otherwise, that letter is written in the page, beside its drawing.
+    told = {ord(c): chr(0x1D44E + ord(c) - ord("a")) * 2 for c in "abcdekv"} | {ord("l"): "𝑏𝑏"}
+    table = doc.get_new_xref()
+    doc.update_object(table, "<<>>")
+    doc.update_stream(table, table_of(told, digits=2))
+    doc.xref_set_key(next(f[0] for f in doc.get_page_fonts(0) if f[4] == "tiit"), "ToUnicode", f"{table} 0 R")
+    for xref in page.get_contents():
+        drawn = doc.xref_stream(xref)
+        doc.update_stream(xref, drawn.replace(
+            b"[<61626364656b>]TJ", b"[<6162>]TJ /Span<</ActualText<FEFFD835DC4ED835DC4E>>> BDC [<63>]TJ EMC [<64656b>]TJ"))
+    pdf = tmp_path / "plates.pdf"
+    doc.save(pdf)
+    before = pdf.read_bytes()
+    raw, mended = pymupdf.open(pdf), pymupdf.open(pdf)
+    assert {"𝑣𝑣𝑏𝑏𝑏𝑏", "𝑎𝑎𝑏𝑏𝑎𝑎𝑑𝑑𝑒𝑒𝑘𝑘"} <= {word[4] for word in raw[0].get_text("words")}  # as MuPDF reads them
+    pdf2md.mend_fonts(mended)
+    assert {"𝑣𝑏𝑙", "𝑎𝑏𝑐𝑑𝑒𝑘"} <= {word[4] for word in mended[0].get_text("words")}
+    assert mended[0].get_pixmap().samples == raw[0].get_pixmap().samples
+    report = pdf2md.convert(pdf, tmp_path / "out", ocr=None, log=lambda message: None)
+    note = " ".join(read(tmp_path / "out")["0 - plates.md"].split())
+    assert "is written _vbl_ here, and it depends on their thickness. _abcdek_" in note
+    assert not any("missing" in message for _, message in report.notes)
+    assert "Letters of formulas the PDF gives as others, read by their place in the font: l" in report.lines()
+    assert pdf.read_bytes() == before
+
+
+def test_only_the_place_of_a_glyph_among_letters_in_order_tells_its_letter():
+    def mended(letters):
+        return told_by(pdf2md.letters_once(table_of(letters))[0])
+
+    italic = {0x700 + i: chr(0x1D434 + i) * 2 for i in (0, 2, 3, 11, 19, 21)}  # A C D L T V
+    small = {0x71A + i: chr(0x1D44E + i) * 2 for i in (1, 4, 6, 8, 12, 21)}  # b e g i m v
+    once = {code: letter[0] for code, letter in (italic | small).items()}
+    assert mended(italic | small) == once
+    # Told as the first letter of their word: "VM", "bl", "th".
+    wrong = {0x70C: "𝑉𝑉", 0x725: "𝑏𝑏", 0x721: "𝑇𝑇"}
+    assert mended(italic | small | wrong) == once | {0x70C: "𝑀", 0x725: "𝑙", 0x721: "ℎ"}
+    assert pdf2md.letters_once(table_of(italic | small | wrong))[1] == ["𝑀", "𝑙", "ℎ"]
+    # The only glyph told so: nothing says it is told wrong.
+    assert mended(italic | {0x70C: "𝜎𝜎"})[0x70C] == "𝜎"
+    # A drawing of the same letter in another size stands with its own, away from these.
+    assert mended(italic | small | {0xB00: "𝑉𝑉", 0xB40: "𝜎𝜎"}) == once | {0xB00: "𝑉", 0xB40: "𝜎"}
+    # Past the last letter in order: one of the same alphabet as the one told, which has its glyph among them.
+    assert mended(italic | {0x717: "𝐿𝐿"})[0x717] == "𝑋"
+    assert mended(italic | {0x717: "𝑀𝑀", 0xB00: "𝑀𝑀"})[0x717] == "𝑀"
+    assert mended(italic | {0x71B: "𝐿𝐿"})[0x71B] == "𝐿"
+    # Three letters in order may be so by chance, four are not.
+    few = {code: italic[code] for code in (0x700, 0x702, 0x715)}
+    assert mended(few | {0x70C: "𝑉𝑉"})[0x70C] == "𝑉" and mended(few | {0x703: "𝐷𝐷", 0x70C: "𝑉𝑉"})[0x70C] == "𝑀"
+    # These fonts have no final sigma: the glyph after the rho is a sigma, whatever is told of the tau.
+    greek = {0x7DA + i: chr(0x1D6FC + i) * 2 for i in (1, 4, 10, 11, 16)}  # β ε λ μ ρ
+    assert mended(greek | {0x7EB: "𝜎𝜎", 0x7EC: "𝜎𝜎"})[0x7EB] == "𝜎"
+
+
+def test_a_table_that_tells_no_letter_twice_is_left_as_it_is():
+    # "ff" is a ligature, and nothing says a letter out of order is wrong where none is told twice.
+    letters = {0x700 + i: chr(0x1D434 + i) for i in (0, 2, 3, 11, 19, 21)}
+    for table in (table_of(letters | {0x70C: "𝑉", 0x050: "ff", 0x051: "ffi"}), b"", b"no table"):
+        assert pdf2md.letters_once(table) == (table, [])
+    # Told by a range or a list, a letter is told once, and no more is known of it.
+    table = table_of({0x700: "𝐴𝐴"}).replace(b"endcmap", b"1 beginbfrange\n<0702> <0702> <D835DC49D835DC49>\n"
+                                            b"<0703> <0704> [<D835DC37D835DC37> <0041>]\nendbfrange\nendcmap")
+    assert pdf2md.letters_once(table)[0] == table.replace(b"D835DC34D835DC34", b"D835DC34").replace(
+        b"D835DC49D835DC49", b"D835DC49").replace(b"D835DC37D835DC37", b"D835DC37")
+
+
+def test_signs_a_pdf_tells_as_spaces_are_read_in_the_font_itself(tmp_path):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    font = pymupdf.Font("tiro")
+    embedded = page.insert_font(fontname="M", fontbuffer=font.buffer)
+    page.insert_text((72, 90), "The disc is cut in steps of", fontname="tiro", fontsize=11)
+    page.insert_text((200, 90), "0.015 or 0.012", fontname="M", fontsize=11)
+    page.insert_text((280, 90), "of its radius, near the bore first.", fontname="tiro", fontsize=11)
+    # What Word tells of some of the digits it draws: a list of spaces. Both numbers read "0.01".
+    assert [font.has_glyph(ord(digit)) for digit in "0125"] == [0x11, 0x12, 0x13, 0x16]
+    table = int(doc.xref_get_key(embedded, "ToUnicode")[1].split()[0])
+    doc.update_stream(table, doc.xref_stream(table).replace(
+        b"endcmap", b"1 beginbfrange\n<0013> <0016> [<0020> <0020> <0020> <0020>]\nendbfrange\nendcmap"))
+    pdf = tmp_path / "disc.pdf"
+    doc.save(pdf)
+    before = pdf.read_bytes()
+    raw, mended = pymupdf.open(pdf), pymupdf.open(pdf)
+    assert [word[4] for word in raw[0].get_text("words") if word[4].startswith("0")] == ["0.01", "0.01"]
+    assert pdf2md.mend_fonts(mended) == []  # the font tells them: none is guessed from its place
+    assert [word[4] for word in mended[0].get_text("words") if word[4].startswith("0")] == ["0.015", "0.012"]
+    assert mended[0].get_pixmap().samples == raw[0].get_pixmap().samples
+    report = pdf2md.convert(pdf, tmp_path / "out", ocr=None, log=lambda message: None)
+    assert "in steps of 0.015 or 0.012 of its radius" in " ".join(read(tmp_path / "out")["0 - disc.md"].split())
+    assert not any("missing" in message for _, message in report.notes)
+    assert pdf.read_bytes() == before
+
+
+def test_a_sign_told_as_a_space_stays_one_unless_its_font_or_its_place_tells_it(monkeypatch):
+    def read_again(told, program=b""):
+        table, placed = pdf2md.spaces_read(table_of(told), program)
+        return pdf2md.characters_told(table), placed
+
+    font = pymupdf.Font("tiro")
+    glyph = {c: font.has_glyph(ord(c)) for c in "0123456789 "}
+    right = {code: c for c, code in glyph.items()}
+    lost = right | {glyph["2"]: " ", glyph["5"]: "\xa0"}
+    assert read_again(lost, font.buffer) == (right, [])
+    assert pdf2md.spaces_read(table_of(right), font.buffer) == (table_of(right), [])  # its space is one
+    assert pdf2md.characters_told(pdf2md.spaces_read(table_of(lost).replace(b"endcmap", b""), font.buffer)[0]) == right
+    # A font that cannot be read, or that is not embedded: PyMuPDF would open one of its own, its digits where most
+    # fonts have them.
+    usual = {3: " ", 21: " "} | {19 + i: str(i) for i in range(10) if i != 2}
+    assert read_again(lost, b"no font") == (lost, []) and read_again(usual) == (usual, [])
+    # The codes are not the glyphs of the font: its table says nothing of them. Nor is it known by two signs.
+    moved = {code + 1: c for code, c in lost.items()}
+    assert read_again(moved, font.buffer) == (moved, [])
+    few = {glyph["5"]: " ", glyph["6"]: "6", glyph["9"]: "9"}
+    assert read_again(few, font.buffer) == (few, [])
+    other = lost | {font.has_glyph(ord(c)): c.upper() for c in "abcdefghijkl"}
+    assert read_again(other, font.buffer) == (other, [])
+    # Most of its signs may be told as spaces: four of the others tell that the table is the right one.
+    assert read_again(right | {glyph[c]: " " for c in "456789"}, font.buffer) == (right, [])
+
+    class Twofold:
+        """A font with two characters for a glyph, and one with a private code."""
+        def __init__(self, fontbuffer):
+            pass
+
+        def valid_codepoints(self):
+            return [0x2D, 0x30, 0x31, 0x32, 0x33, 0xAD, 0xE000]
+
+        def has_glyph(self, point):
+            return {0xAD: 0x2D}.get(point, point & 0xFFF)
+
+    monkeypatch.setattr(pymupdf, "Font", Twofold)
+    digits = {0x30 + i: str(i) for i in range(4)}
+    assert read_again(digits | {0x2D: " ", 0: " "}, b"font") == (digits | {0x2D: "-", 0: " "}, [])
+
+
+def test_a_letter_told_as_a_space_is_read_by_its_place_among_letters_in_order(monkeypatch):
+    def read_again(told):
+        table, placed = pdf2md.spaces_read(table_of(told), b"")
+        return pdf2md.characters_told(table), placed
+
+    italic = {0x700 + i: chr(0x1D44E + i) for i in (0, 1, 2, 4, 10, 14)} | {0x900: "𝑎𝑏"}  # a b c e k o
+    blank = {0x003: " ", 0x703: " ", 0x707: " ", 0x70F: " "}
+    assert read_again(italic | blank) == (italic | blank | {0x703: "𝑑", 0x707: "ℎ"}, ["𝑑", "ℎ"])
+    # Between two alphabets, each side tells another letter.
+    greek = {0x712 + i: chr(0x1D6FC + i) for i in (0, 1, 2, 3, 16, 18)}  # α β γ δ ρ σ
+    assert read_again(italic | greek | {0x710: " "}) == (italic | greek | {0x710: " "}, [])
+    # These fonts have no final sigma: what stands between the rho and the sigma is not known. Nor is it where Unicode
+    # leaves a hole, its ℬ being elsewhere.
+    assert read_again(greek | {0x723: " "}) == (greek | {0x723: " "}, [])
+    script = {0x700 + i: chr(0x1D49C + i) for i in (0, 2, 3, 6)}
+    assert read_again(script | {0x701: " "}) == (script | {0x701: " "}, [])
+    # The glyphs of a text may be numbered as they come: "AB DEF" would give a C.
+    plain = {1 + i: c for i, c in enumerate("AB DEFGH")}
+    assert read_again(plain) == (plain, [])
+
+    # In a document, where the font tells nothing itself: the letters read so are given, for the report.
+    doc = pymupdf.open()
+    page, font = doc.new_page(), pymupdf.Font("tiit")
+    embedded = page.insert_font(fontname="M", fontbuffer=font.buffer)
+    page.insert_text((72, 90), "abcdefg", fontname="M")
+    told = {font.has_glyph(ord(c)): " " if c == "d" else chr(0x1D44E + ord(c) - ord("a")) for c in "abcdefg"}
+    doc.update_stream(int(doc.xref_get_key(embedded, "ToUnicode")[1].split()[0]), table_of(told))
+    monkeypatch.setattr(pdf2md, "own_characters", lambda program, told: {})
+    mended = pymupdf.open(stream=doc.tobytes())
+    assert pdf2md.mend_fonts(mended) == ["𝑑"] and mended[0].get_text("words")[0][4] == "𝑎𝑏𝑐𝑑𝑒𝑓𝑔"
+
+
+def test_the_table_of_a_font_is_read_with_its_runs_and_its_lists():
+    table = (b"beginbfchar\n<0003> <0020>\n<01> <D835DC4E>\nendbfchar\nbeginbfrange\n<0372> <0373> <0030>\n"
+             b"<0374><0376>[<0020> <0066 0069>\n<00660069>]\n<0500> <0501> <D835DC4E>\nendbfrange")
+    assert pdf2md.characters_told(table) == {
+        3: " ", 1: "𝑎", 0x372: "0", 0x373: "1", 0x374: " ", 0x375: "fi", 0x500: "𝑎", 0x501: "𝑏"}
+    # What a broken table tells is left out, or read as far as it goes.
+    assert pdf2md.characters_told(b"beginbfchar <0003> <zz> <0004> <004> <0005> <0041> endbfchar") == {4: "@", 5: "A"}
+    assert pdf2md.characters_told(b"no table") == {}
+    assert len(pdf2md.characters_told(b"beginbfrange <00000000> <FFFFFFFF> <0000> endbfrange")) == 0x10000
+    assert pdf2md.characters_told(b"beginbfrange <0001> <0002> <DBFFDFFF> endbfrange") == {1: "\U0010FFFF", 2: "\U0010FFFF"}
+
+
 def test_fonts_that_cannot_be_listed_do_not_stop_the_conversion(tmp_path, monkeypatch):
     def stumble(doc, number, full=False):
         raise ValueError("'utf-8' codec can't encode character")
@@ -4914,12 +5142,222 @@ def test_the_script_of_a_script_hangs_on_it_and_stays_on_its_line():
     assert written[117] == ["x^{p^{n}}", "y_{k_{0}}"]
 
 
+def test_a_script_goes_with_the_line_of_its_letter():
+    doc = pymupdf.open()
+    page = doc.new_page()
+    math_fonts(page)
+    # A number set just lower than its formula, "35. v² = v₀² + 2ax": the index is nearer to its line (University Physics, p. 954).
+    set_text(page, 72, 103.6, "35.")
+    x = set_text(page, 100, 100, "v", font="MI")
+    set_text(page, x, 103.2, "0", 8, "MR")
+    set_text(page, x, 95.9, "2", 8, "MR")
+    x = set_text(page, x + 6, 100, " + 2", font="MR")
+    set_text(page, x, 100, "a", font="MI")
+    # The exponent of an exponent's letter, too high for either line: "e^-cε_p^q" (LS-DYNA Vol. II, p. 1013).
+    x = set_text(page, 72, 160, "as in the upper line, then e")
+    x = set_text(page, 72, 187.2, "and the lower line: ")
+    x = set_text(page, x, 187.2, "e", 10, "MI")
+    x = set_text(page, x, 181.9, "−c", 7, "MI")
+    x = set_text(page, x, 181.9, "z", 7, "MI")
+    set_text(page, x, 183.8, "p", 5.4, "MI")
+    x = set_text(page, x, 178.1, "nq", 5.4, "MI")
+    set_text(page, x, 179.5, "r", 4.5, "MI")
+    blocks, strokes = pdf2md.raw_text_blocks(page), pdf2md.math_strokes(page)
+
+    def written(*box):
+        return [pdf2md.latex_of(run) for _, atoms in pdf2md.box_rows(blocks, pymupdf.Rect(box), strokes) for run in pdf2md.formula_runs(atoms)]
+
+    assert written(70, 85, 500, 110) == ["v_{0}^{2}+2a"]
+    assert written(70, 145, 500, 192) == ["e^{-cz_{p}^{nq_{r}}}"]
+
+
+def scripted(*glyphs):
+    """The LaTeX of a row of 12 points whose baseline is 228, after five letters of its size, its accents and scripts found by their place."""
+    row, used = [*(glyph("w", 100 + 10 * k, 108 + 10 * k, 228, 12, "STIXGeneral-Italic") for k in range(5)), *glyphs], set()
+    marks = pdf2md.find_accents(row, used)
+    row = [g for g in row if g not in used]
+    written = pdf2md.latex_of(pdf2md.row_atoms(row, [], marks, 228, 12, pdf2md.scripts_of(row, (), marks)))
+    assert written.startswith("wwwww")
+    return written[5:].strip()
+
+
+def test_a_letter_carries_an_index_and_an_exponent_one_above_the_other():
+    def small(c, x0, x1, oy, font="STIXGeneral-Italic", size=8.5):
+        return glyph(c, x0, x1, oy, size, font)
+
+    def row(*scripts):
+        """An "S", then smaller characters, sorted by their left ends as the page mixes them."""
+        return scripted(glyph("S", 241.3, 248.0, 228, 12, "STIXGeneral-Italic"), *(small(*script) for script in scripts))
+
+    # "S_ij^n+1" (LS-DYNA Vol. II, p. 242): what stands just left of the "+" is the "j", not the "n".
+    i, j, n = ("i", 248.0, 250.8, 230.9), ("j", 250.8, 253.5, 230.9), ("n", 248.0, 253.4, 222.9)
+    plus, one = ("+", 253.3, 259.8, 222.9), ("1", 259.8, 264.6, 222.9, "STIXGeneral-Regular")
+    assert row(i, n, j, plus, one) == "S_{ij}^{n+1}"
+    # The longer of the two goes on past the other. It may be in the font of the text, "k^ss_xy" (Adams, p. 101).
+    assert row(i, n, j, plus, one, ("k", 264.6, 269.0, 230.9)) == "S_{ijk}^{n+1}"
+    assert row(i, j, ("s", 253.4, 256.7, 222.9, "Palatino-Roman")) == r"S_{ij}^{\mathrm{s}}"
+    # The index may come second, "v²ₓ" (OpenStax, p. 91).
+    assert row(("2", 248.0, 252.8, 222.9, "STIXGeneral-Regular"), ("x", 252.7, 257.0, 230.9)) == "S_{x}^{2}"
+    # On the baseline, further on, higher ("v² |ᴮ", OpenStax, p. 352) or as large as the letter, it is no script of it.
+    assert row(i, j, ("n", 253.6, 259.0, 228.5)) == "S_{ij}n"
+    assert row(i, j, ("n", 257.5, 262.9, 224.6)) == "S_{ij}n"
+    assert row(("2", 248.0, 252.8, 222.9), ("B", 254.5, 259.4, 217.0)) == "S^{2}B"
+    assert row(i, j, (")", 254.0, 258.0, 230.0, "STIXGeneral-Regular", 12)) == "S_{ij})"
+    # The comma of an index is in the font of the formula, "ε^n_p,start" (LS-DYNA Vol. II, p. 1798); that of the
+    # sentence is in the font of the text, "J₂, the second invariant" (p. 266).
+    p = ("p", 248.0, 252.8, 230.9)
+    assert row(p, n, (",", 252.9, 255.4, 230.9), ("s", 255.4, 259.0, 230.9)) == "S_{p,s}^{n}"
+    assert row(i, j, (",", 254.1, 256.6, 230.0, "Palatino-Roman", 10)) == "S_{ij},"
+
+
+def test_a_script_goes_on_past_its_own_index():
+    def row(*after, up=-5):
+        """An "S" and its script, "|v" with an "r" as index, then other characters."""
+        return scripted(glyph("S", 241.3, 248.0, 228, 12, "STIXGeneral-Italic"), glyph("|", 248.0, 250.2, 228 + up, 8.5, "STIXGeneral-Regular"),
+                        glyph("v", 250.2, 254.2, 228 + up, 8.5, "STIXGeneral-Italic"), glyph("r", 254.2, 257.2, 230 + up, 6.5, "STIXGeneral-Italic"), *after)
+
+    def bar(x=257.5, oy=223, size=8.5):
+        return glyph("|", x, x + 2.2, oy, size, "STIXGeneral-Regular")
+
+    # "e^-DC|v_rel|" (LS-DYNA Vol. I, p. 1143): the second bar stands on the line of the first, after a smaller index.
+    assert row(bar()) == "S^{|v_{r}|}"
+    # And what follows it, "g²(t)" in an exponent (p. 2269).
+    assert row(bar(), glyph("t", 259.7, 262.2, 223, 8.5, "STIXGeneral-Italic")) == "S^{|v_{r}|t}"
+    # The font of the text does as well, "θ_N_G2,2" (Adams, p. 154).
+    assert row(glyph(",", 257.5, 259.4, 230, 8.5, "Palatino-Roman"), up=2) == "S_{|v_{r},}"
+    # The other script of the letter may come after the index of the first.
+    assert row(bar(oy=230.9)) == "S_{|}^{|v_{r}}"
+    # Back on the line of the letter, further on, or of another size, it goes on with nothing.
+    assert row(bar(oy=228, size=12)) == row(bar(oy=228)) == row(bar(x=262)) == "S^{|v_{r}}|"
+    assert row(bar(size=7.5)) == "S^{|v_{r}}|"
+
+
+def test_a_script_is_set_on_the_letter_it_was_measured_on():
+    def small(c, x0, x1, oy, size=8.5, font="STIXGeneral-Regular"):
+        return glyph(c, x0, x1, oy, size, font)
+
+    sigma = glyph("σ", 247, 254, 228, 12, "STIXGeneral-Italic")
+    index = [small(c, x, x + 2.8, 230.8, font="STIXGeneral-Italic") for c, x in (("i", 253.9), ("j", 256.7))]
+    # Set over "σ", "∇" comes just after the comma of the text (LS-DYNA Vol. II, p. 269).
+    comma, nabla = glyph(",", 241, 244, 228, 12, "Palatino-Roman"), small("∇", 248.4, 254.4, 220.6)
+    assert scripted(comma, sigma, nabla, *index) == r",\sigma_{ij}^{\nabla}"
+    # The sign and the figure of "kgm⁻³" may be of two sizes (Mazière 2009, p. 2).
+    assert scripted(glyph("m", 241, 251, 228, 12), small("−", 251, 257, 223), small("3", 257, 261, 223, 7.5)) == r"\mathrm{m}^{-3}"
+    # Above or below that letter, wherever the line of the row was found (University Physics, p. 954).
+    row = [glyph("a", 100, 106, 228, 12, "STIXGeneral-Italic"), small("m", 106, 113, 231), small("2", 113, 116, 232.5, 6.5)]
+    for baseline in (228, 232):
+        atoms = pdf2md.row_atoms(row, [], {}, baseline, 12, pdf2md.scripts_of(row))
+        assert pdf2md.latex_of(atoms) == r"a_{\mathrm{m}_{2}}"
+        # The letter ends with the last of its scripts: what follows it is measured from there.
+        assert atoms[0].x1 == 116
+
+
+def test_an_index_slid_under_a_letter_that_leans_is_its_index():
+    def row(c="σ", x=205.7, oy=230.4, size=8.5, fonts=("STIXGeneral-Italic",) * 2, tall=12, after=()):
+        """A letter that covers the start of a "y"."""
+        return scripted(glyph(c, 200, 206.5, 228, tall, fonts[0]), glyph("y", x, x + 4.5, oy, size, fonts[1]), *after)
+
+    # As Word sets it (Park 2020, p. 14), the index in the font of the text or not (Wang 2018, p. 14).
+    assert row() == row(fonts=("STIXGeneral-Italic", "Palatino-Italic")) == r"\sigma_{y}"
+    # Beside it on the line, under its middle, or lower: no index. Nor under a letter of the text.
+    for other in (dict(oy=228.9), dict(x=202.9), dict(oy=234.5), dict(size=12), dict(fonts=("Palatino-Italic", "STIXGeneral-Italic"))):
+        assert row(**other) == r"\sigma y", other
+    # What stands under a sum is a limit, and a tall delimiter carries no index, whole or in pieces.
+    assert row("∑") == r"\sum y"
+    assert row("(", tall=18) == row("⎝") == "(y"
+    # The exponent of the same letter comes after its index.
+    assert row(after=[glyph("2", 210.3, 214.6, 223, 8.5, "STIXGeneral-Regular")]) == r"\sigma_{y}^{2}"
+
+
+def test_the_signs_of_a_slanted_fraction_are_one_script():
+    def row(letter, *signs, size=8.5):
+        """A letter, then signs given by their left ends and their heights over its baseline: (sign, x, height)."""
+        written = scripted(*(glyph("w", 150 + 10 * k, 158 + 10 * k, 228, 12, "STIXGeneral-Italic") for k in range(4)),
+                           glyph(letter, 200, 208, 228, 12, "STIXGeneral-Italic"),
+                           *(glyph(c, x, x + {"⁄": 5.9, "+": 6.5, "−": 6.5}.get(c, 4.8), 228 - up, size, "STIXGeneral-Regular") for c, x, up in signs))
+        assert written.startswith("wwww")
+        return written[4:].strip()
+
+    # The head stands too high for a script (LS-DYNA, theory manual, p. 73), or the foot too low (p. 286).
+    assert row("ε", ("v", 208, -3.3), ("n", 208.1, 7.9), ("+", 213, 7.9), ("1", 219.5, 10.3), ("⁄", 222.9, 7.9), ("2", 227.3, 3.9)) == r"\varepsilon_{\mathrm{v}}^{\mathrm{n}+1/2}"
+    assert row("φ", ("j", 208, -5.1), ("+", 212.9, -5.1), ("3", 219.4, -2.5), ("⁄", 222.8, -5.1), ("2", 227.2, -9.05)) == r"\varphi_{\mathrm{j}+3/2}"
+    # The slash alone was left on the line (Vol. II, p. 718).
+    assert row("V", ("0", 208, -2.8), ("1", 213.3, 8.8), ("⁄", 216.6, 6.4), ("3", 221.1, 2.5)) == "V_{0}^{1/3}"
+    # Several signs above, or below (p. 461).
+    assert row("v", ("−", 208, 8.2), ("1", 214.5, 10.6), ("0", 219.3, 10.6), ("⁄", 222.7, 8.2), ("3", 227.1, 4.3)) == "v^{-10/3}"
+    assert row("E", ("1", 208, 10.6), ("⁄", 211.4, 8.2), ("(", 215.8, 4.3), ("n", 220.6, 4.3), ("−", 225.4, 4.3), ("1", 231.9, 4.3), (")", 236.7, 4.3)) == r"E^{1/(\mathrm{n}-1)}"
+    # A fraction as large as the text stands on the line, and so does a smaller one when its slash does.
+    assert row("v", ("1", 212, 3.4), ("⁄", 216.8, 0), ("2", 222, -5.5), size=12) == "v1/2"
+    assert row("v", ("1", 208.3, 2.4), ("⁄", 211.7, 0), ("2", 216.1, -3.9)) == "v1/2"
+
+    def fractions(*signs, size=8.5):
+        found = pdf2md.slanted_fractions([glyph(c, x, x + 4.8, 228 - up, size if c == "⁄" else 8.5) for c, x, up in signs])
+        return [("".join(g.c for g in signs), whole.x0) for whole, signs in found]
+
+    one, slash, two = ("1", 100, 2.4), ("⁄", 103.4, 0), ("2", 107.8, -3.9)
+    assert fractions(one, slash, two) == [("⁄12", 100)]
+    # Each keeps to its own signs, and a sign of the next line is not one of them.
+    assert fractions(one, slash, two, ("+", 113, 0), ("3", 120, 2.4), ("⁄", 123.4, 0), ("4", 127.8, -3.9)) == [("⁄12", 100), ("⁄34", 120)]
+    assert fractions(("n", 88, 0), ("+", 94, 0), one, slash, two) == [("⁄12", 100)]
+    assert fractions(one, slash, ("2", 107.8, -12)) == fractions(one, slash) == fractions(slash, two) == []
+    # Written in a row, "(k−1)⁄k" would read "k−1⁄k" (theory manual, p. 747): it is not put together. Nor are signs smaller than the slash.
+    assert fractions(("k", 90.4, 2.4), ("−", 95.2, 2.4), one, slash, ("k", 107.8, -3.9)) == fractions(one, slash, two, size=12) == []
+
+
+def test_an_accent_set_after_an_index_is_that_of_the_letter():
+    def sign(c, x=210.8, oy=228, size=12, width=5):
+        return glyph(c, x, x + width, oy, size, "STIXGeneral-Italic")
+
+    def row(*after, letter="ε", script="0", down=2.8):
+        """An "ε", its script and the dot that Word sets after it, as large as the "ε"; then other glyphs."""
+        end = 205.3 + 4.8 * len(script)
+        return scripted(sign(letter, 200, width=5.3), *(sign(c, 205.3 + 4.8 * k, 228 + down, 8.5, 4.8) for k, c in enumerate(script)),
+                        sign("\u0307", end, 228 + down, width=0), *after)
+
+    # LS-DYNA Vol. II, p. 1056, then p. 777; a second letter in the index.
+    assert row(sign("=")) == r"\dot{\varepsilon}_{0}="
+    assert row(script="∗", down=-3.6) == r"\dot{\varepsilon}^{*}"
+    assert row(script="ij") == r"\dot{\varepsilon}_{ij}"
+    # A second index may follow (p. 276), a letter further on, and another accent.
+    assert row(sign("i", oy=230.8, size=8.5)) == r"\dot{\varepsilon}_{0i}"
+    assert row(sign("t", 214)) == r"\dot{\varepsilon}_{0}t"
+    assert row(sign("="), sign("γ", 224), sign("\u0307", 229, width=0)) == r"\dot{\varepsilon}_{0}=\dot{\gamma}"
+    # TeX sets an accent before its letter: against a letter to come, nothing says whose it is.
+    assert row(sign("n")) == r"\varepsilon_{\dot{0}}n"
+    # Nor when what carries the index is no letter.
+    assert row(letter=")") == r")_{\dot{0}}"
+
+    epsilon, zero = sign("ε", 200, width=5.3), sign("0", 205.3, 230.8, 8.5, 4.8)
+    dot, over = sign("\u0307", 210.1, 230.8, width=0), sign("\u0307", 205.3, width=0)
+    def marks(*glyphs):
+        return pdf2md.find_accents(list(glyphs), set())
+    # What stands on the line above changes nothing: a letter, an accent, a small character.
+    assert marks(sign("w", 202, 212), epsilon, zero, dot) == marks(sign("\u0307", 209, 212, width=0), epsilon, zero, dot) == {epsilon: dot}
+    for height in (212, 221):
+        assert marks(sign("w", 190), sign("n", 201, height, 8.5, 4.3), epsilon, over) == {epsilon: over}
+    # A letter keeps the accent it has (p. 886), near the other or not.
+    bar, index = sign("\u0305", 205.3, width=0), [sign(c, 205.3 + 4.8 * k, 230.8, 8.5, 4.8) for k, c in enumerate("ijk")]
+    last = sign("\u0307", 219.7, 230.8, width=0)
+    assert marks(epsilon, bar, zero, dot) == {epsilon: bar, zero: dot} and marks(epsilon, bar, *index, last) == {epsilon: bar, index[2]: last}
+    # In the size of the index, it is the index's; further from it, no one's.
+    small, far = sign("\u0307", 210.1, 230.8, 8.5, 0), sign("\u0307", 214, 230.8, width=0)
+    assert marks(epsilon, zero, small) == {zero: small} and marks(epsilon, zero, far) == {}
+    # A long bar is set in pieces (p. 2112), and the letter before a fraction is not that of its index.
+    pieces = [sign("\u0305", x, 230.8, width=0) for x in (210.1, 211)]
+    assert marks(epsilon, zero, *pieces) == {zero: pieces[0]}
+    assert pdf2md.find_accents([sign("w", 190), epsilon, zero, dot], {epsilon}) == {zero: dot}
+
+
 def test_a_bar_over_an_index_is_the_superscript_of_its_base():
     phi, minus = glyph("φ", 354.8, 360.9, 103.5), glyph("−", 360.9, 366.8, 99.9, 7.6, "MTSYN")
     index = glyph("s", 360.9, 364.1, 106.2, 7.6, "Palatino-Roman")  # φ⁻ₛ, Adams p. 33
     assert pdf2md.find_accents([phi, minus, index], set()) == {}
     v, bar = glyph("v", 200.3, 204.7, 520.1, font="STIXGeneral-Italic"), glyph("–", 200.5, 204.5, 514.7, 8)
     assert pdf2md.find_accents([v, bar], set()) == {v: bar}  # v̄, OpenStax
+    # A larger glyph makes no index of the letter from another line, a "|" 83 points higher (University Physics, p. 952), nor from its own.
+    r, arrow = glyph("r", 94, 98.4, 489), glyph("→", 91.3, 101.1, 484.3)
+    for height in (406, 489):
+        assert pdf2md.find_accents([glyph("|", 91.3, 93.3, height, 13.9), arrow, r], set()) == {r: arrow}
 
 
 def test_a_formula_that_leaves_a_character_of_its_own_in_the_text_stays_text():
@@ -4938,6 +5376,25 @@ def test_a_formula_that_leaves_a_character_of_its_own_in_the_text_stays_text():
     assert pdf2md.whole_runs([whole], glyphs + [sign]) == []
     # A formula that ends against a digit left in the text cuts a number: "+ 9" before "0".
     assert pdf2md.whole_runs([run(plus, nine)], glyphs) == []
+
+
+def test_a_fraction_another_formula_took_something_out_of_stays_text():
+    def fraction(x0, x1, above, below):
+        atom = pdf2md.Atom("frac", x0=x0, x1=x1)
+        atom.num, atom.den = ([pdf2md.Atom("glyph", g) for g in part] for part in (above, below))
+        return [atom], "latex", above[0], [], []
+
+    def kept(x=112, up=0):
+        """Whether each is, of "mₑ/s½t" and of the "½" set apart (University Physics, p. 957)."""
+        half = [glyph("1", x, x + 4, 200.7 + up, 8), glyph("2", x + 0.1, x + 4.1, 208.8 + up, 8)]
+        wide = [glyph("m", 106, 113, 190), glyph("e", 113, 116, 192, 8), glyph("s", 101, 105, 204.3), glyph("t", 117, 120, 204.3)]
+        runs = [fraction(100, 121, wide[:2], wide[2:]), fraction(x, x + 4, half[:1], half[1:])]
+        whole = pdf2md.whole_runs(runs, wide + half)
+        return [run in whole for run in runs]
+
+    assert kept() == [False, True]
+    # Beside it, or on the next line, it takes nothing out of it.
+    assert kept(x=125) == kept(up=16) == [True, True]
 
 
 def test_a_variable_with_a_script_may_follow_another_but_a_note_call_ends_an_italic_word():
