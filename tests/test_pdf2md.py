@@ -4397,6 +4397,26 @@ def test_a_glued_paragraph_converts_to_searchable_words(tmp_path):
     assert not any("missing" in note for _, note in report.notes)
 
 
+def test_a_glued_word_is_not_cut_in_the_link_of_an_image(tmp_path):
+    # The name of the PDF is in that of its images, and may hold the word (Gayda 2002): the image was found no more.
+    pdf = tmp_path / "Tests of a simultaneouspair (2).pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    pixmap = pymupdf.Pixmap(pymupdf.csGRAY, (0, 0, 200, 120), 0)
+    pixmap.clear_with(90)
+    page.insert_image((72, 120, 272, 240), pixmap=pixmap)
+    page.insert_text((72, 280), "The two springs above are not independent, and the solution is that", fontsize=10)
+    page.insert_text((72, 294), "of a", fontsize=10)
+    glued_line(page, 294, "simultaneous pair", x=94)
+    page.insert_text((180, 294), "of equations, as this page says in two lines.", fontsize=10)
+    doc.save(pdf)
+    pdf2md.convert(pdf, tmp_path / "out", log=lambda message: None)
+    text = text_of(tmp_path / "out")
+    assert "of a simultaneous pair of equations" in " ".join(text.split())
+    linked = pdf2md.IMAGE_RE.findall(text)
+    assert linked and all((tmp_path / "out" / "images" / name).is_file() for name in linked)
+
+
 def test_a_number_is_cut_from_a_word_but_not_from_a_lone_letter():
     assert pdf2md.word_boundary("Figure", "2.16is") and pdf2md.word_boundary("2.16", "isone")
     assert pdf2md.word_boundary("pair.", "The") and pdf2md.word_boundary("(A),", "View")
@@ -5665,6 +5685,278 @@ def test_a_bar_goes_with_its_letter_through_a_formula():
     # In a text whose font is not that of formulas, the bar alone makes one.
     set_text(page, set_barred(page, set_text(page, 72, 200, "the mean "), 200, "s", font="tiit"), 200, " there")
     assert row_formulas(page, 70, 188, 500, 204) == [r"\bar{s}"]
+
+
+# --- bars drawn under letters ----------------------------------------------------------
+
+
+def underlined(marks, rules, over=None, zone=(0, 0, 600, 800)):
+    """What the bars under the letters of a zone cover, from the left. Marks as in `covered`; `over`: the bars over letters, those
+    `drawn_bars` finds unless given."""
+    ink = [(c, (x0, top, x1, foot[0] if foot else oy), oy, size) for c, x0, x1, oy, size, top, *foot in marks]
+    strokes = list(rules), []
+    found = pdf2md.drawn_underlines(ink, strokes, zone, pdf2md.drawn_bars(ink, strokes, zone) if over is None else over)
+    return ["".join(ink[i][0] for i in places) for _, places in sorted(found, key=lambda bar: bar[0][0][1])]
+
+
+def test_a_bar_under_a_letter_is_told_from_the_rule_of_a_fraction():
+    # A vector of a text, "V̲" (Maziere 2007, p. 31), its bar longer than the letter.
+    vector, bar = ("V", 350.9, 358.3, 591.8, 10.9, 584.3), (593.4, 350.9, 361.1)
+    assert underlined([vector], [bar]) == ["V"]
+    # Under it, the next line of the text, or what hangs from the bar: it is the rule of a fraction.
+    under = ("h", 352, 358, 605.4, 10.9, 597.7)
+    text = [("s", 340.7, 345, 605.4, 10.9, 600.5), ("e", 345.6, 350.4, 605.4, 10.9, 600.5), under]
+    assert underlined([vector, *text], [bar]) == ["V"] and underlined([vector, under], [bar]) == []
+    # Beside others on its line, the letter is of a text: only what is nearer than the next line hangs from it.
+    beside = ("=", 366, 374.5, 591.8, 10.9, 587.8)
+    assert underlined([vector, beside, under], [bar]) == ["V"]
+    assert underlined([vector, beside, ("h", 352, 358, 603.7, 10.9, 596)], [bar]) == []
+    # Neither those further along or on another line, nor the letter that comes beside the stroke in the next line.
+    assert underlined([vector, ("=", 380, 388.5, 591.8, 10.9, 587.8), under], [bar]) == []
+    assert underlined([vector, ("=", 366, 374.5, 597, 10.9, 593), under], [bar]) == []
+    assert underlined([vector, ("h", 360, 366, 605.4, 10.9, 597.7)], [bar]) == ["V"]
+
+
+def test_the_rule_of_a_fraction_is_no_bar_under_its_numerator():
+    # The exponent before a fraction may be on the line of the numerator (University Physics, p. 281).
+    assert underlined([("1", 302.1, 306.1, 247.8, 8, 242.4), ("3", 312.8, 317.8, 247.8, 10, 241.1), ("2", 312.8, 317.8, 260.4, 10, 253.6)],
+                      [(249.1, 312.2, 318.4)]) == []
+    # So may be a piece of the bars around it, "|Sᵤₜ/σ|" (Peterson, p. 74).
+    ratio = [("S", 339.1, 342.7, 147.5, 7.2, 142.6), ("u", 342.7, 345.7, 149.3, 6, 146.6), ("t", 345.7, 347.4, 149.3, 6, 146), ("σ", 339.9, 343.7, 157.6, 7.2, 154.5)]
+    assert underlined([("|", 334.7, 337.9, 147.5, 10, 142.1, 148.1), *ratio], [(150.3, 339.1, 348)]) == []
+    # The brace after a fraction, on the line of the denominator, makes no text of both (LS-DYNA, theory manual, p. 254).
+    force = [("f", 255.6, 258.9, 289.3, 12, 280.5, 292.6), ("l", 256.6, 259.9, 306, 12, 297.2)]
+    assert underlined([*force, ("{", 265.9, 273, 306, 12, 298.8)], [(295, 255.6, 260.9)]) == []
+    assert underlined([*force, ("a", 262, 267, 306, 12, 300.2)], [(295, 255.6, 260.9)]) == ["f"]
+    # Fractions side by side: the other numerator is no neighbour on a line of text.
+    sides = [("a", 100, 105, 100, 10, 95.5), ("b", 100, 105, 113, 10, 106), ("c", 110, 114.5, 100, 10, 95.5), ("d", 110, 115, 113, 10, 106)]
+    assert underlined(sides, [(102, 99.5, 105.5), (102, 109.5, 115.5)]) == []
+    # The denominator may have a bar over it, as wide as the rule (Li 2022, K418, p. 4, has one on either side).
+    assert underlined([("x", 102.4, 106, 593.4, 8, 589.7), ("ε", 102.4, 105.9, 602.7, 8.2, 598.9)],
+                      outline(595.1, 102.2, 106.2) + outline(597.7, 102.4, 106)) == []
+    # That of a root covers a part of it: what is under the root still hangs from the rule.
+    assert underlined([("a", 100, 105, 100, 10, 95.5), ("b", 105, 110, 100, 10, 93), ("√", 100, 105, 105, 10, 104, 114.5), ("2", 105, 110, 113.5, 10, 107)],
+                      [(102, 99.5, 110.5), (104, 105, 110.5)]) == []
+    # A letter of the numerator has its bar, and one of the denominator, "∂f̲/∂u̲" (Maziere 2007, p. 31): the rule comes between them.
+    rate = [("∂", 100, 105, 100, 10, 93), ("f", 105, 109, 100, 10, 93), ("∂", 100, 105, 111.5, 10, 105), ("u", 105, 110, 111.5, 10, 107)]
+    assert underlined(rate, [(102, 105, 109.4), (104, 99.5, 110.5), (113, 105, 110.4)]) == ["f", "u"]
+    # A sign without a name, as tall as an integral, under the null vector (p. 30).
+    assert underlined([("0", 190.6, 196.8, 568.3, 10.9, 561.1), ("\ufffd", 190.6, 196.6, 576.6, 10.9, 576.6, 600.8)], [(569.8, 190.6, 196.8)]) == ["0"]
+
+
+def test_a_bar_goes_under_a_letter_and_its_index():
+    # "T̲ᵢ" (Maziere 2009, Part I, p. 3): the index alone is against the bar.
+    load = [("T", 275, 279.5, 285.4, 8, 279.5), ("i", 281.1, 283, 286.8, 6.1, 282.1)]
+    assert underlined(load, [(288.3, 274.6, 283.8)]) == ["Ti"]
+    # Its letter tells on which line it is.
+    assert underlined([*load, ("=", 288, 293, 285.4, 8, 282), ("a", 276, 280, 297.5, 8, 294)], [(288.3, 274.6, 283.8)]) == ["Ti"]
+    # "σ̲ᵢⱼ" (LS-DYNA, theory manual, p. 205): Word slides the index under its letter, past the bar.
+    stress = [("σ", 205.2, 212.2, 151.8, 12, 145.9), ("i", 212.2, 214.9, 154.7, 8.5, 149), ("j", 214.9, 217.7, 154.7, 8.5, 149, 157)]
+    assert underlined(stress, [(153.7, 205.2, 213.2)]) == ["σ"]
+    # The line of a text goes through its tails.
+    page = [(c, 100 + 6 * k, 106 + 6 * k, 100, 10, 93, *foot) for k, (c, *foot) in enumerate((("P",), ("a",), ("g", 102)))]
+    assert underlined(page, [(101.2, 100, 118)]) == [] and underlined(page, [(103, 100, 118)]) == ["Pag"]
+
+
+def test_a_line_of_the_layout_is_no_bar_under_a_letter():
+    def above(*rules, letters="E", width=6, after=(), **more):
+        """Letters of this width set from x = 100 on the line y = 100, two points above the rules."""
+        marks = [(c, 100 + width * k, 100 + width * (k + 1), 100, 10, 93) for k, c in enumerate(letters)]
+        return underlined([*marks, *after], rules or [(102, 100, 100 + width * len(letters))], **more)
+
+    assert above() == ["E"] and above(letters="T2") == ["T2"] and above(letters="⊗") == ["⊗"]
+    # A thick bar is two strokes. The line above the letter is not under it.
+    assert above((102, 100, 106), (102.4, 100, 106)) == ["E"] == above(after=[("x", 100, 106, 88, 10, 83)])
+    # Longer or shorter than what it covers, on either side, too far under it, or through it.
+    for rule in ((102, 97.2, 106), (102, 100, 108.8), (102, 102.8, 106), (102, 100, 103.2), (102.9, 100, 106), (99.6, 100, 106)):
+        assert above(rule) == ["E"], rule
+    for rule in ((102, 96.8, 106), (102, 100, 109.2), (102, 103.2, 106), (102, 100, 102.8), (103.1, 100, 106), (99.4, 100, 106)):
+        assert above(rule) == [], rule
+    # A word, a row of signs, or a line as long as one of text.
+    assert above(letters="TUSK") == above(letters="+=") == above(letters="a+b", width=20.5) == [] != above(letters="a+b", width=19.5)
+    # A piece of a line, on either side; two bars apart are not, nor what is drawn at another height.
+    assert above((102, 100, 106), (102, 106.5, 140)) == above((102, 100, 106), (102, 60, 99.5)) == [] != above((102, 100, 106), (103, 106.5, 140))
+    assert above((102, 100, 106), (102, 107.5, 113.5), letters="E", after=[("F", 107.5, 113.5, 100, 10, 93)]) == ["E", "F"]
+    # The bar over a letter of the next line.
+    lower = [("a", 95, 99.5, 110.5, 10, 106), ("E", 100, 106, 110.5, 10, 103.5), ("b", 106.5, 111, 110.5, 10, 103)]
+    assert above(after=lower, over=[]) == ["E"] and above(after=lower, over=[([(102, 100, 106)], [2])]) == []
+
+
+def set_underlined(page, x, y, text, size=10, font="MI", index="", gap=0.0, more=0.0):
+    """Sets letters, and an index if any, over a bar drawn just under them, as TeX does: `gap` ems before the index, the bar `more` ems
+    longer. Returns where the bar ends."""
+    face = pymupdf.Font(MATH_FONTS.get(font, (None, font))[1])
+    foot = y - size * min(0, *(face.glyph_bbox(ord(c)).y0 for c in text))
+    end = set_text(page, x, y, text, size, font)
+    if index:
+        end, foot = set_text(page, end + gap * size, y + 0.18 * size, index, 0.7 * size, font), foot + 0.18 * size
+    page.draw_line((x, foot + 0.14 * size), (end + more * size, foot + 0.14 * size), width=0.4)
+    return end + more * size
+
+
+def test_a_letter_is_written_with_the_bar_drawn_under_it():
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+
+    def line(y, *parts):
+        """A line of text: words as they are, letters over a bar as (letters, index over it, index beside it)."""
+        x = set_text(page, 72, y, "of ")
+        for part in parts:
+            if isinstance(part, str):
+                x = set_text(page, x, y, part)
+                continue
+            letters, above, beside = part
+            x = set_underlined(page, x, y, letters, index=above, more=0.2)
+            x = set_text(page, x + 0.5, y + 3, beside, 7, "MI") if beside else x
+        return row_formulas(page, 70, y - 9, 500, y + 0.5)
+
+    # The box may be drawn around the letters, above the bars.
+    assert line(100, "the vector ", ("V", "", "i"), " and the load ", ("f", "", ""), " there") == [r"\underline{V}_{i}", r"\underline{f}"]
+    # The bar covers the index too, or not that of both (Maziere 2009, Part I, p. 3), or two letters.
+    assert line(130, "the load ", ("T", "i", ""), " and the first ", ("T", "i", "k"), " or ", ("EI", "", ""), " there") == [
+        r"\underline{T_{i}}", r"\underline{T_{i}}_{k}", r"\underline{EI}"]
+    # What comes after two letters under a bar is the index of both.
+    assert line(145, "the beam ", ("EI", "", "m"), " there") == [r"\underline{EI}_{m}"]
+    # A bar over it as well. Over one of the two letters, no formula says it.
+    x = set_text(page, 72, 160, "the mean ")
+    end = set_barred(page, x, 160, "a")
+    set_underlined(page, x, 160, "a")
+    x = set_text(page, end, 160, " and ")
+    set_underlined(page, set_barred(page, x, 160, "b") - pymupdf.Font("tiit").text_length("b", fontsize=10), 160, "bc")
+    assert row_formulas(page, 70, 148, 500, 164) == [r"\underline{\bar{a}}", None]
+
+
+def test_a_bar_under_a_letter_goes_with_it_through_a_formula():
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+    # "∂f̲/∂u̲": three rules, that of the fraction in the middle.
+    left = set_text(page, 72, 100, "its rate ") + 1
+    set_underlined(page, set_text(page, left, 94, "∂", font="MR"), 94, "f")
+    end = set_underlined(page, set_text(page, left, 108, "∂", font="MR"), 108, "u")
+    page.draw_line((left - 1, 98.8), (end + 1, 98.8), width=0.4)
+    set_text(page, end + 2, 100, "= 0", font="MR")
+    assert row_formulas(page, 70, 82, 500, 114) == [r"\frac{\partial\underline{f}}{\partial\underline{u}}=0"]
+
+
+def test_an_accent_goes_on_a_letter_with_a_bar_under_it():
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+    dot = pymupdf.Font("tiro").glyph_bbox(ord("˙")) * 10
+    x = set_text(page, 72, 100, "its rate ")
+    end = set_underlined(page, x, 100, "x")
+    set_text(page, (x + end - dot.x0 - dot.x1) / 2, 95, "˙", font="MR")
+    set_text(page, end, 100, " there")
+    assert row_formulas(page, 70, 85, 500, 104) == [r"\dot{\underline{x}}"]
+
+
+def test_an_underlined_text_is_no_formula():
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+
+    def line(y, letters, font, before="the point ", after=" of a disc", other="helv"):
+        x = set_text(page, 72, y, before, font=other)
+        set_text(page, set_underlined(page, x, y, letters, font=font), y, after, font=other)
+        return row_formulas(page, 70, y - 14, 500, y + 4)
+
+    # In a font of the text, one letter in italic or in bold is a variable, and "0" the null vector.
+    assert line(100, "x", "tiit") == [r"\underline{x}"] and line(120, "x", "tibo") == [r"\underline{\mathbf{x}}"]
+    assert line(140, "0", "helv") == [r"\underline{0}"]
+    # The link of a figure, letters in upright, or several of them, or a sign.
+    assert line(160, "2", "helv") == line(180, "x", "helv") == line(200, "xy", "tiit") == line(210, "x y", "tiit") == line(220, "2", "tibo") == []
+    # The first letter of a word, or the last figure of a number; not what is set against a bracket, or before a letter in another style.
+    assert line(240, "M", "tiit", after="ulti", other="tiit") == line(260, "0", "helv", "1") == []
+    assert line(280, "x", "tiit", "(", ")", "tiit") == [r"(\underline{x})"] and line(300, "x", "tibi", after="dv", other="tiit") == [r"\underline{\boldsymbol{x}}"]
+    # Nor a letter alone between words in its style, whatever the line above it.
+    set_text(page, 72, 310, "the line above is in italic as well", font="tiit")
+    assert line(320, "x", "tiit", "the point ", " of", "tiit") == [r"\underline{x}"]
+
+
+def test_the_index_of_a_letter_with_a_bar_under_it_is_set_lower():
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+    # "f̲ᵢ" (Maziere 2007, p. 31): past the bar, and as near to the next line of the text as to its own.
+    x = set_text(page, 72, 100, "the loads ")
+    x = set_text(page, set_underlined(page, x, 100, "f", more=0.1) + 1.8, 104.4, "i", 7, "MI")
+    set_text(page, x, 100, " and others")
+    set_text(page, 72, 112.4, "do not depend on what comes there")
+    assert row_formulas(page, 70, 90, 500, 116) == [r"\underline{f}_{i}"]
+    # In the font of the text, the index is after a space: inside the bar, and past it (Maziere 2009, Part I, p. 3).
+    x = set_text(page, 72, 150, "the loads ")
+    x = set_underlined(page, x, 150, "T", font="tibi", index="i", gap=0.2)
+    set_text(page, x + 1, 153.9, "0", 7, "tiro")
+    set_text(page, x + 9, 150, "on the disc")
+    assert row_formulas(page, 70, 140, 500, 156) == [r"\underline{\boldsymbol{T}_{\boldsymbol{i}}}_{0}"]
+    # Without a bar, a space ends the script. So does a wider one after the bar.
+    x = set_text(page, set_text(page, 72, 180, "the "), 180, "x", font="MI")
+    set_text(page, set_text(page, x + 2, 183.9, "0", 7, "tiro") + 4, 180, "on the disc")
+    assert row_formulas(page, 70, 170, 500, 186) == ["x"]
+
+    def after(y, right, down, size=7):
+        """What is read where a "0" comes to the right of the bar, and under the line."""
+        x = set_text(page, 72, y, "the loads ")
+        x = set_underlined(page, x, y, "T", font="tibi")
+        set_text(page, set_text(page, x + right, y + down, "0", size, "tiro") + 4, y, "on the disc")
+        return row_formulas(page, 70, y - 10, 500, y + 14)
+
+    assert after(210, 2, 3.9) == [r"\underline{\boldsymbol{T}}_{0}"]
+    # Nor is what stands on the line an index, what is as large as the letter, or what is set in the next line.
+    assert after(240, 7, 3.9) == after(270, 2, 0) == after(300, 2, 3.9, 10) == after(330, 2, 9) == [r"\underline{\boldsymbol{T}}"]
+    # What comes before the bar is not past it: a sign set apart from "F" is no index of it.
+    x = set_text(page, set_text(page, set_text(page, 72, 360, "the sum "), 360, "F", font="MI"), 360, " ")
+    set_text(page, set_underlined(page, set_text(page, x, 363.5, "2", 7, "tiro"), 360, "V", font="tibi"), 360, " on the disc")
+    assert not any("F_" in latex for latex in row_formulas(page, 70, 350, 500, 366))
+    # In lines as near to each other as this, the nearest letter has it.
+    for y, script, shift in ((420, "1", 4.4), (431, "2", -4.1)):
+        x = set_underlined(page, set_text(page, 72, y, "the vector "), y, "V", font="tibi")
+        set_text(page, set_text(page, x + 1, y + shift, script, 7, "tiro") + 2, y, " is the speed of the point")
+    assert row_formulas(page, 70, 410, 500, 436) == [r"\underline{\boldsymbol{V}}_{1}", r"\underline{\boldsymbol{V}}^{2}"]
+    # After a bar over a letter, what is as low is the exponent of the next line.
+    x = set_barred(page, set_text(page, 72, 390, "the mean "), 390, "x")
+    set_text(page, 72, 401, "and the")
+    set_text(page, x + 0.5 - pymupdf.Font("tiit").text_length("a", fontsize=10), 401, "a", font="tiit")
+    set_text(page, x + 0.5, 397, "2", 7, "tiro")
+    assert row_formulas(page, 70, 380, 500, 405)[0] == r"\bar{x}"
+
+
+def test_what_a_formula_leaves_of_a_line_keeps_its_height():
+    def line(*chars):
+        """A line of MuPDF, one span a character: (character, left, top, bottom, baseline)."""
+        spans = [{"bbox": (x, y0, x + 5, y1), "origin": (x, oy), "size": 7, "flags": 4, "char_flags": 16, "font": "F",
+                  "chars": [{"c": c, "bbox": (x, y0, x + 5, y1), "origin": (x, oy)}]} for c, x, y0, y1, oy in chars]
+        return [{"type": 0, "lines": [{"bbox": (chars[0][1], min(c[2] for c in chars), chars[-1][1] + 5, max(c[3] for c in chars)), "spans": spans}]}]
+
+    def left(blocks, *gone):
+        return pdf2md.page_dict(blocks, {(0, 0, s, 0) for s in gone})[0]["lines"][0]["bbox"]
+
+    # The "∼" set under a letter that a formula took elsewhere (Maziere 2009, Part I, p. 2): alone, it would tie its line to the next one.
+    tilde = line(("∼", 344, 544.8, 546.2, 547.6), ("(", 353, 536.1, 543.6, 542.1), ("x", 358, 537.6, 542.1, 542.1))
+    assert left(tilde, 1, 2) == (344, 536.1, 349, 546.2)
+    # What stands on the line has its own height, whatever is taken beside it: a tall bracket, or the index before a word.
+    tall = line((",", 344, 541.2, 543.3, 542.1), ("(", 353, 530, 552, 542.1))
+    word = line(("i", 344, 539.5, 545.2, 545.2), ("a", 353, 537.6, 542.1, 542.1))
+    assert left(tall, 1) == (344, 541.2, 349, 543.3) and left(word, 0) == (353, 537.6, 358, 542.1)
+
+
+def test_a_reading_that_loses_a_bar_under_a_letter_is_seen():
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+    end = set_text(page, set_underlined(page, 100, 120, "σ"), 120, " = a + ", font="MR")
+    set_underlined(page, end, 120, "b")
+    drawn, zone = (pdf2md.page_ink(page), pdf2md.math_strokes(page)), (90, 100, 400, 130)
+
+    def lost(latex, **more):
+        return pdf2md.lost_bars(page, drawn, **{"zone": zone, "latex": latex, "under": True, **more})
+
+    assert [lost(latex) for latex in (r"\underline {\sigma} = a + \underbar{b}", r"\underline{\sigma} = a + b", r"\sigma = a + b")] == [0, 1, 2]
+    # A brace under a sum is no bar, nor is that over a letter. One too many says nothing, and what the page's text gives is not looked for.
+    assert lost(r"\underbrace{\sigma} = \bar{a} + b") == 2 and lost(r"\underline{\sigma} = \underline{a} + \underline{b}") == 0
+    assert lost(r"\sigma = a", given=[(end - 1, 100, 400, 130)]) == 1
+    # Each kind is told by its own sign.
+    assert lost(r"\sigma = a + b", under=False) == 0
+    set_barred(page, set_text(page, 100, 160, "= ", font="MR"), 160, "a")
+    set_underlined(page, set_text(page, 200, 160, "+ ", font="MR"), 160, "c")
+    _, losses, _, _, _ = pdf2md.best_reading(page, (90, 140, 400, 170), "= a + c", lambda png, zone: None, (), (pdf2md.page_ink(page), pdf2md.math_strokes(page)))
+    assert losses[3] == {"¯": 1, "_": 1} and pdf2md.losses_note("glm-ocr", *losses).endswith("it lacks the symbols ¯ _")
 
 
 # Combining marks, and their widths in thousandths of an em: a piece of a bar, TeX's arrow, a wide tilde, and what has none.

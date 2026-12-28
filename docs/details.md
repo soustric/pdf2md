@@ -56,8 +56,11 @@ holds.
   to it, in a table too. The bar of a letter is often a stroke that no character tells: it is read with
   what it covers (`$\bar{\varepsilon}_{p}$`, `$\overline{\sigma_{h}}$`), and the letters around it tell it from
   the rule of a fraction. In a title or a table, where the direct reading strikes the letter ("~~σ~~"), it is
-  written over it: "σ̄". A slanted fraction, "1⁄2", goes in one piece with its index or exponent
-  (`$\varepsilon^{n+1/2}$`). A number or a Greek letter alone stays text, a dollar sign of the text is
+  written over it: "σ̄". The bar drawn under a vector is read too, with what it covers (`$\underline{V}_{i}$`,
+  `$\underline{f_{i}}_{0}$`): a denominator hangs from the rule of a fraction, and nothing from a bar. Since a
+  text is underlined as well, this holds for letters in a math font, or for one letter in italic or in bold, or
+  the null vector "0", alone over its bar. A slanted fraction, "1⁄2", goes in one piece with its index or
+  exponent (`$\varepsilon^{n+1/2}$`). A number or a Greek letter alone stays text, a dollar sign of the text is
   escaped (`\$5`), and a formula that would leave a character of its own in the text, whose fraction lost
   one to another formula, or whose bar covers only a part of an index, stays text, as the PDF gives it.
 - A formula is delimited so that a Markdown reader takes it for one. Valid LaTeX between two
@@ -108,8 +111,8 @@ holds.
 
 - **Formulas** are cropped and read one by one. A formula that cannot be read sends the
   whole page to the model instead. A reading that lacks words, digits or symbols (Greek
-  letters, primes, dots, bars, even drawn as strokes, partials, signs) the PDF prints in the
-  formula's zone (a lost term or line, a misread letter, a table taken for a formula), or whose
+  letters, primes, dots, bars over or under a letter, even drawn as strokes, partials, signs) the PDF
+  prints in the formula's zone (a lost term or line, a misread letter, a table taken for a formula), or whose
   roots do not end where the PDF ends their bars and cannot be put right, is read again at
   150 dpi, then at 400 dpi, and the reading that lacks least is kept; one that
   still lacks something is flagged for review, in the report and by a `<!-- pdf2md: … -->`
@@ -302,9 +305,9 @@ the pages read by a model against the PDF.
   layout takes for a picture, one the reading cannot write whole (a symbol the PDF gives no
   Unicode for), or one in a box that pymupdf4llm's own functions would not write again exactly
   as it did. `--ocr-pages` sends such a page to the model.
-- A stroke drawn over a word of four letters or more, or longer than six times the size of the letters under
-  it, is taken for a line of the layout, not for a bar. The arrow of a vector drawn as strokes is lost,
-  without a word.
+- A stroke drawn over or under a word of four letters or more, or longer than six times the size of its
+  letters, is taken for a line of the layout, not for a bar. The arrow of a vector drawn as strokes is lost,
+  without a word. So is the bar under a letter in a table; in a title, it stays an underline (`<u>V</u>`).
 - In a title or a table, an accent stays where the text of the PDF sets it, and PyMuPDF drops one that is
   written alone at the end of a line.
 - Nothing checks where a root ends on a scan, nor when its sign is typed without a bar ("√3"). In a

@@ -62,11 +62,14 @@ et ce que contient le compte rendu.
   barre d'une lettre est souvent un trait qu'aucun caractère ne donne : elle est lue avec ce qu'elle
   couvre (`$\bar{\varepsilon}_{p}$`, `$\overline{\sigma_{h}}$`), et les lettres qui l'entourent la distinguent du
   trait d'une fraction. Dans un titre ou un tableau, où la lecture directe barre la lettre (« ~~σ~~ »), elle
-  est écrite au-dessus : « σ̄ ». Une fraction penchée, « 1⁄2 », va d'un bloc avec son indice ou son
-  exposant (`$\varepsilon^{n+1/2}$`). Un nombre ou une lettre grecque seuls restent du texte, un signe dollar du
-  texte est échappé (`\$5`), et une formule qui laisserait dans le texte un de ses caractères, dont une
-  fraction en a perdu un au profit d'une autre formule, ou dont une barre ne couvre qu'une partie d'un
-  indice, reste du texte, telle que le PDF la donne.
+  est écrite au-dessus : « σ̄ ». La barre dessinée sous un vecteur est lue aussi, avec ce qu'elle couvre
+  (`$\underline{V}_{i}$`, `$\underline{f_{i}}_{0}$`) : un dénominateur pend au trait d'une fraction, et rien à une
+  barre. Comme un texte peut aussi être souligné, cela vaut pour des lettres en police mathématique, ou pour
+  une lettre en italique ou en gras, ou le vecteur nul « 0 », seuls sur leur barre. Une fraction penchée,
+  « 1⁄2 », va d'un bloc avec son indice ou son exposant (`$\varepsilon^{n+1/2}$`). Un nombre ou une lettre
+  grecque seuls restent du texte, un signe dollar du texte est échappé (`\$5`), et une formule qui
+  laisserait dans le texte un de ses caractères, dont une fraction en a perdu un au profit d'une autre
+  formule, ou dont une barre ne couvre qu'une partie d'un indice, reste du texte, telle que le PDF la donne.
 - Une formule est délimitée de façon qu'un lecteur Markdown la prenne pour une formule. Du
   LaTeX valide entre deux dollars ne suffit pas à Obsidian, et chacun de ces cas a été
   contrôlé sur son rendu : une formule qui ferme un crochet ouvert par le texte
@@ -120,8 +123,8 @@ et ce que contient le compte rendu.
 
 - **Les formules** sont découpées et lues une à une. Si l'une d'elles reste illisible, c'est
   la page entière qui est confiée au modèle. Une lecture à laquelle manquent des mots, des
-  chiffres ou des symboles (lettres grecques, primes, points, barres, même dessinées comme des traits,
-  dérivées partielles, signes) que le PDF
+  chiffres ou des symboles (lettres grecques, primes, points, barres sur ou sous une lettre, même
+  dessinées comme des traits, dérivées partielles, signes) que le PDF
   imprime dans la zone de la formule (un terme ou une ligne perdus, une lettre mal lue, un
   tableau pris pour une formule), ou dont une racine ne s'arrête pas là où le PDF arrête sa
   barre et ne peut pas être corrigée, est refaite à 150 dpi, puis à 400 dpi, et la lecture à
@@ -339,9 +342,10 @@ manquante : relisez en regard du PDF les pages lues par un modèle.
   la lecture ne peut écrire entière (un symbole auquel le PDF ne donne pas d'Unicode), ou celle
   d'un bloc que les fonctions mêmes de pymupdf4llm ne réécriraient pas exactement comme elles
   l'ont fait. `--ocr-pages` confie alors sa page au modèle.
-- Un trait dessiné au-dessus d'un mot de quatre lettres ou plus, ou plus long que six fois la taille des
-  lettres qu'il couvre, est pris pour un filet de la mise en page, pas pour une barre. La flèche d'un
-  vecteur dessinée avec des traits est perdue, sans avertissement.
+- Un trait dessiné au-dessus ou au-dessous d'un mot de quatre lettres ou plus, ou plus long que six fois la
+  taille de ses lettres, est pris pour un filet de la mise en page, pas pour une barre. La flèche d'un
+  vecteur dessinée avec des traits est perdue, sans avertissement. La barre sous une lettre l'est aussi dans
+  un tableau ; dans un titre, elle reste un soulignement (`<u>V</u>`).
 - Dans un titre ou un tableau, un accent reste où le texte du PDF le place, et PyMuPDF abandonne celui qui
   est écrit seul en fin de ligne.
 - Rien ne contrôle où s'arrête une racine sur un scan, ni quand son signe est tapé sans barre

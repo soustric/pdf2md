@@ -50,7 +50,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.75"
+__version__ = "0.9.77"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -2665,7 +2665,8 @@ class Glyph:
         self.key = key  # (block, line, span, char): where to take it out of the page
         self.pieces = ()  # the other pieces of a tall delimiter
         self.after = after  # the next character of its span
-        self.bar = None  # what is drawn over it and others: (its height, how many glyphs it covers, its ends, commands)
+        # The bar drawn over it, or under it, and over others: (its height over a letter, how many glyphs it covers, its ends, commands).
+        self.bar = None
         self.accents = ()  # the commands of the accents hung on it; None for an accent that stands over nothing
 
     @property
@@ -3086,7 +3087,7 @@ def letter_before_script(accent, glyphs):
 def over_bar(accent, letter):
     """Whether an accent stands over the bar drawn over a letter, as the dot of a rate: its ink does, when the bar moved it
     away from where the accent of a letter is looked for."""
-    if letter.bar is None or letter.bar[1] > 1:
+    if letter.bar is None or letter.bar[0] is None or letter.bar[1] > 1:
         return False
     y, _, x0, x1, _ = letter.bar
     reach = 0.1 * letter.size
@@ -3152,9 +3153,11 @@ def under_bars(atoms):
         whole.size, whole.accents = max(atom.size for atom in group), bar[4]
         for side in ("sub", "sup"):
             script = getattr(last, side)
-            if script and not any(g.bar == bar for atom in script for g in atom.glyphs()):
-                setattr(whole, side, script)
-                setattr(last, side, [])
+            beyond = [atom for atom in script if not any(g.bar == bar for g in atom.glyphs())]
+            # Under a vector and its index, the bar ends before the index of both: "f̲ᵢ₀" (Maziere 2009, p. 3).
+            if len(beyond) == len(script) or r"\underline" in bar[4]:
+                setattr(whole, side, beyond)
+                setattr(last, side, [atom for atom in script if atom not in beyond])
         if sum(len(atom.glyphs()) for atom in group) == bar[1]:
             whole.num = group
         out.append(whole)
@@ -3170,7 +3173,7 @@ def row_atoms(glyphs, structures, marks, baseline, main, scripts=None):
     atoms = list(structures)
     for g in glyphs:
         atom = Atom("glyph", g)
-        atom.accents = ((r"\bar",) if g.bar and g.bar[1] == 1 else ()) + (g.accents or ())
+        atom.accents = (g.bar[4] if g.bar and g.bar[1] == 1 else ()) + (g.accents or ())
         if g in marks:
             atom.accents += (MATH_ACCENTS.get(marks[g].c) or MATH_COMBINING[marks[g].c],)
             atom.accent_glyph = marks[g]
@@ -3258,6 +3261,7 @@ def scripts_of(glyphs, spaces=(), marks=None):
     # A tall delimiter hosts no script: what follows it is on the line.
     order = sorted((g for g in glyphs if g.size <= 1.25 * body), key=lambda g: g.x1)
     ends = [g.x1 for g in order]
+    underlined = [g for g in order if g.bar and r"\underline" in g.bar[4]]
     gaps = sorted((s.xc, s.oy) for s in spaces)
 
     def spaced(a, b):
@@ -3278,6 +3282,10 @@ def scripts_of(glyphs, spaces=(), marks=None):
         over = next((h for h in order[bisect.bisect_right(ends, g.x0 + 0.5):bisect.bisect_right(ends, g.x0 + g.size)]
                      if h.math and h.c not in BIG_OPERATORS and h.c not in MATH_PIECES and h.xc < g.x0
                      and g.size < SCRIPT_SIZE * h.size and SCRIPT_SHIFT * h.size < abs(g.oy - h.oy) < 0.5 * h.size), None)
+        if over is None:
+            # Past the bar under a letter, TeX sets an index lower, as near to the next line: "f̲ᵢ" (Maziere 2007, p. 31).
+            over = min((h for h in underlined if -0.1 * h.size < g.x0 - h.bar[3] < 0.3 * h.size and g.size < SCRIPT_SIZE * h.size
+                        and SCRIPT_SHIFT * h.size < abs(g.oy - h.oy) < 0.75 * h.size), key=lambda h: abs(g.oy - h.oy), default=None)
         if over is not None:
             return over
         top, bottom = glyph_band(g)
@@ -3290,8 +3298,8 @@ def scripts_of(glyphs, spaces=(), marks=None):
             if min(bottom, h_bottom) - max(top, h_top) > 0 and (left is None or h.x1 > left.x1):
                 left = h
         # A space ends a script, unless the script is set in a math font: MuPDF writes a space into
-        # the gap a vector's arrow leaves before its index.
-        if left is None or spaced(left, g) and not g.math:
+        # the gap a vector's arrow leaves before its index. Nor does it under one bar.
+        if left is None or spaced(left, g) and not g.math and (g.bar is None or g.bar != left.bar):
             return None
         if left in base:
             if (abs(left.oy - g.oy) < 0.15 * g.size and abs(left.size - g.size) < 0.5
@@ -3331,6 +3339,19 @@ def scripts_of(glyphs, spaces=(), marks=None):
     return base
 
 
+def is_term(underlined, glyphs):
+    """Whether underlined glyphs are a term of a formula: set in a math font, or one letter in italic or in bold, or the null vector, "0̲".
+    A text is underlined too, its words, a figure that is a link, or the first letter of a word."""
+    size = max((g.size for g in underlined), default=0)
+    letters = [g for g in underlined if g.size >= SCRIPT_SIZE * size]
+    if len(letters) != 1 or letters[0].math:
+        return any(g.math for g in letters)
+    letter = letters[0]
+    return (letter.c == "0" or letter.c.isalpha() and (letter.italic or letter.bold)) and not any(
+        g is not letter and g.c.isalnum() and (g.italic, g.bold) == (letter.italic, letter.bold)
+        and abs(g.oy - letter.oy) < 0.1 and max(g.x0 - letter.x1, letter.x0 - g.x1) < 0.15 * size for g in glyphs)
+
+
 def box_rows(blocks, rect, strokes, accents=()):
     """The rows of a layout box that holds mathematics: [(baseline, atoms)], spaces as atoms."""
     rules, steep = strokes
@@ -3339,15 +3360,25 @@ def box_rows(blocks, rect, strokes, accents=()):
     glyphs = hang_accents(stack_pieces(glyphs), accents)
     used = set()
     near = [r for r in rules if rect.y0 - 2 <= r[0] <= rect.y1 + 2 and r[1] >= rect.x0 - 2 and r[2] <= rect.x1 + 2]
-    high = rect + (-2, -5, 2, 2)  # a bar stands over the letters the box is drawn around
-    if any(high.y0 <= y <= high.y1 and x0 < high.x1 and x1 > high.x0 for y, x0, x1 in rules):
+    wide = rect + (-2, -5, 2, 5)  # a bar stands over the letters the box is drawn around, or under them
+    if any(wide.y0 <= y <= wide.y1 and x0 < wide.x1 and x1 > wide.x0 for y, x0, x1 in rules):
         # A bar is no rule: that of a denominator would divide it from the numerator above both, "ε̄ₚ/ε̄_f" (Li 2022, p. 4).
         marks, own = text_ink(blocks), {g.key: g for g in glyphs}
-        for bar, covered in drawn_bars([mark for _, mark in marks], strokes, high):
+        ink = [mark for _, mark in marks]
+        over = drawn_bars(ink, strokes, wide)
+        for bar, covered in over:
             near = [r for r in near if r not in bar]
+            command = r"\bar" if len(covered) == 1 else r"\overline"
             for i in covered:
                 if marks[i][0] in own:
-                    own[marks[i][0]].bar = (bar[0][0], len(covered), *bar[0][1:], (r"\overline",))
+                    own[marks[i][0]].bar = (bar[0][0], len(covered), *bar[0][1:], (command,))
+        for bar, covered in drawn_underlines(ink, strokes, wide, over):
+            under = [own[marks[i][0]] for i in covered if marks[i][0] in own]
+            if not is_term(under, glyphs):
+                continue
+            near = [r for r in near if r not in bar]
+            for g in under:
+                g.bar = (None, len(covered), *bar[0][1:], (*(g.bar[4] if g.bar else ()), r"\underline"))
     if not maths and not any(g.bar for g in glyphs):
         return []
     structures = find_structures(glyphs, near, steep, used, glyphs)
@@ -3752,12 +3783,13 @@ def page_dict(blocks, removed=frozenset(), added=None, escape=False, unlifted=fr
     for b, block in enumerate(blocks):
         lines = []
         for l, line in enumerate(block["lines"]):
-            spans, touched = [], False
+            spans, touched, gone = [], False, []
             for s, span in enumerate(line["spans"]):
                 pieces, current = [], []
                 for i, char in enumerate(span["chars"]):
                     if (b, l, s, i) in removed:
                         touched = True
+                        gone.append(char["origin"][1])
                         if current:
                             pieces.append(current)
                         current = []
@@ -3785,8 +3817,12 @@ def page_dict(blocks, removed=frozenset(), added=None, escape=False, unlifted=fr
             new_line["spans"] = spans
             if touched and spans:
                 inked = [span for span in spans if span["text"].strip()] or spans
-                new_line["bbox"] = (min(span["bbox"][0] for span in spans), min(span["bbox"][1] for span in inked),
-                                    max(span["bbox"][2] for span in spans), max(span["bbox"][3] for span in inked))
+                heights = [span["bbox"] for span in inked]
+                # The "∼" set under a letter stays in the line of that letter: alone, it ties this line to the next one (Maziere 2009, p. 2).
+                if not any(re.search(r"\w", span["text"]) or abs(span["origin"][1] - y) < 0.3 * span["size"] for span in inked for y in gone):
+                    heights = [line["bbox"]]
+                new_line["bbox"] = (min(span["bbox"][0] for span in spans), min(box[1] for box in heights),
+                                    max(span["bbox"][2] for span in spans), max(box[3] for box in heights))
             if spans:
                 lines.append(new_line)
         out.append({**{key: value for key, value in block.items() if key != "lines"}, "lines": lines})
@@ -4352,15 +4388,17 @@ def mended(text, glued, rules, lifted=None, pdf_page=None, barred=frozenset()):
     `read_tables` finds a table in the page's text by its exact text: kept without a repair the
     text had (a struck root, words a justification glued, a drawn underscore), it was found no
     more, and its formulas were not reread. The repairs are for the text's words: the formulas of
-    `inline_formulas` are set aside while they run.
+    `inline_formulas` are set aside while they run, and the links of the images, which hold the name of the PDF:
+    "grain", cut in two on a scan, was cut there too, and the image was found no more (Gayda 2002).
     """
-    formulas = []
+    aside = []
 
     def set_aside(match):
-        formulas.append(match.group())
-        return f"\x00{len(formulas) - 1}\x00"
+        aside.append(match.group())
+        return f"\x00{len(aside) - 1}\x00"
 
-    text = unlift(INLINE_FORMULA_RE.sub(set_aside, re.sub(f" ?{RADICAL_PIECE}+", "", text)), lifted)
+    text = re.sub(f" ?{RADICAL_PIECE}+", "", text)
+    text = unlift(re.sub(f"{RAW_IMAGE_RE.pattern}|{INLINE_FORMULA_RE.pattern}", set_aside, text, flags=re.I), lifted)
     text = re.sub("([\u0304\u0305])\\1+", r"\1", text)  # a bar in pieces
     # The stroke of "≠" goes to the letter before it, "ω̸ =0" (Adams, p. 56), which reads as the contrary.
     text = re.sub(f"{NOT_SIGN}([ _*]*)=", r"\1≠", re.sub(f"=([ _*]*){NOT_SIGN}", r"≠\1", text))
@@ -4368,7 +4406,7 @@ def mended(text, glued, rules, lifted=None, pdf_page=None, barred=frozenset()):
     repaired = repair_page_text(pdf_page, restore_ranges(text, pdf_page)) if pdf_page is not None else repair_math(text)
     text = join_code_blocks(LEADERS_RE.sub(" … ", STRUCK_ROOT_RE.sub("√", repaired)))
     text = restore_underscores(respace(text, glued), rules)
-    return re.sub("\x00(\\d+)\x00", lambda match: formulas[int(match.group(1))], text)
+    return re.sub("\x00(\\d+)\x00", lambda match: aside[int(match.group(1))], text)
 
 
 def unreadable(text):
@@ -5843,16 +5881,64 @@ BAR_WIDTH = 6  # ems: beyond, it is a line of the layout, over a text as wide as
 BAR_REACH = 50  # points around a zone where to look for what tells its bars: the sign of a root, a numerator, a line of text
 
 
-def lost_bars(pdf_page, drawn, zone, latex, given=()):
-    """How many of the bars over the letters of a formula's zone its reading lacks, where the PDF draws some.
+def lost_bars(pdf_page, drawn, zone, latex, given=(), under=False):
+    """How many of the bars over the letters of a formula's zone, or `under` them, its reading lacks, where the PDF draws some.
 
     `formula_losses` counts the symbols the PDF prints: a stroke is none of them (`drawn`: `page_ink` and `math_strokes`).
     """
-    bars = [covered for _, covered in drawn_bars(*drawn, zone) if not in_boxes(drawn[0][covered[0]][1], given)]
+    bars = drawn_bars(*drawn, zone)
+    if under:
+        bars = drawn_underlines(*drawn, zone, bars)
+    bars = [covered for _, covered in bars if not in_boxes(drawn[0][covered[0]][1], given)]
     if not bars:
         return 0
+    if under:
+        return max(0, len(bars) - len(re.findall(r"\\under(?:line|bar)(?![A-Za-z])", latex)))
     printed = formula_symbols(repair_page_text(pdf_page, printed_text(pdf_page, zone, given)))["¯"]
     return max(0, len(bars) + printed - read_symbols(latex)["¯"])
+
+
+def strokes_around(ink, strokes, zone):
+    """The strokes of a zone, from the top, those that draw a thick one together, its outline: [[(y, x0, x1)]]; the strokes around them, and
+    the characters around them: (place in `ink`, character, box, middle, baseline, size)."""
+    left, top, right, bottom = zone
+    own = [rule for rule in strokes[0] if top <= rule[0] <= bottom and left <= (rule[1] + rule[2]) / 2 <= right]
+    if not own:
+        return [], [], []
+    zone = left - BAR_REACH, top - BAR_REACH, right + BAR_REACH, bottom + BAR_REACH
+    rules = [rule for rule in strokes[0] if zone[1] <= rule[0] <= zone[3] and rule[1] < zone[2] and rule[2] > zone[0]]
+    marks = [(i, char, box, (box[0] + box[2]) / 2, baseline, size) for i, (char, box, baseline, size) in enumerate(ink)
+             if in_boxes(box, [zone]) and char not in MATH_COMBINING and char not in MATH_PIECES]
+    bars = []
+    for rule in sorted(own):
+        lately = itertools.takewhile(lambda bar: rule[0] - bar[0][0] < 3, reversed(bars))
+        outline = next((bar for bar in lately if rule[0] - bar[-1][0] < 1.3
+                        and abs(rule[1] - bar[-1][1]) < 1 and abs(rule[2] - bar[-1][2]) < 1), None)
+        if outline:
+            outline.append(rule)
+        else:
+            bars.append([rule])
+    return bars, rules, marks
+
+
+def may_have_bar(bar, covered, size, slack):
+    """Whether a stroke is as wide as the characters along it, `slack` more or less at either end, in ems, and they are letters of a
+    formula: no word, no row of signs, nor a text with a line of the layout along it."""
+    (_, x0, x1), *_ = bar
+    letters = "".join(mark[1] if mark[5] >= SCRIPT_SIZE * size else " " for mark in sorted(covered, key=lambda mark: mark[3]))
+    return (abs(min(mark[2][0] for mark in covered) - x0) <= slack * size and abs(max(mark[2][2] for mark in covered) - x1) <= slack * size
+            and x1 - x0 <= BAR_WIDTH * size and not re.search("[A-Za-z]{4}", letters) and bool(re.search(r"[^\W_]|[⊗\ufffd]", letters)))
+
+
+def runs_past(mark, marks, others, stroke, size):
+    """Whether a character over a stroke, or under it, is in a line of text, which runs on past it. The parts of the fractions beside,
+    over and under the `others` at its height, are no such line."""
+    (_, _, (a, _, b, _), _, level, high), (height, x0, x1) = mark, stroke
+    line = [other[2] for other in marks if abs(other[4] - level) < 0.1
+            and not any(abs(y - height) < 0.3 * size and start - 0.5 <= other[3] <= end + 0.5 for y, start, end in others)]
+    while more := [box for box in line if (box[0] < a or box[2] > b) and box[0] < b + 0.6 * high and box[2] > a - 0.6 * high]:
+        a, b = min(a, *(box[0] for box in more)), max(b, *(box[2] for box in more))
+    return a <= x0 - 0.5 * size or b >= x1 + 0.5 * size
 
 
 def drawn_bars(ink, strokes, zone):
@@ -5862,32 +5948,14 @@ def drawn_bars(ink, strokes, zone):
     neighbours, bar or not, when a denominator hangs under it, the rule on the axis of that line. In a numerator or a
     denominator, alone, a bar is told by what stands on it: nothing but an accent, where a rule has a numerator.
     """
-    left, top, right, bottom = zone
-    own = [rule for rule in strokes[0] if top <= rule[0] <= bottom and left <= (rule[1] + rule[2]) / 2 <= right]
-    if not own:
-        return []
-    zone = left - BAR_REACH, top - BAR_REACH, right + BAR_REACH, bottom + BAR_REACH
-    rules = [rule for rule in strokes[0] if zone[1] <= rule[0] <= zone[3] and rule[1] < zone[2] and rule[2] > zone[0]]
-    marks = [(i, char, box, (box[0] + box[2]) / 2, baseline, size) for i, (char, box, baseline, size) in enumerate(ink)
-             if in_boxes(box, [zone]) and char not in MATH_COMBINING and char not in MATH_PIECES]
-    bars = []  # a thick one is drawn as its outline: two strokes
-    for rule in sorted(own):
-        lately = itertools.takewhile(lambda bar: rule[0] - bar[0][0] < 3, reversed(bars))
-        outline = next((bar for bar in lately if rule[0] - bar[-1][0] < 1.3
-                        and abs(rule[1] - bar[-1][1]) < 1 and abs(rule[2] - bar[-1][2]) < 1), None)
-        if outline:
-            outline.append(rule)
-        else:
-            bars.append([rule])
+    bars, rules, marks = strokes_around(ink, strokes, zone)
 
     def is_bar(bar, inside, covered, baseline, size):
         """Whether a stroke over some characters is their bar, and no other line of the page."""
         (head, x0, x1), foot = bar[0], bar[-1][0]
-        letters = "".join(mark[1] if mark[5] >= SCRIPT_SIZE * size else " " for mark in sorted(covered, key=lambda mark: mark[3]))
         others = [rule for rule in rules if rule not in bar]
-        if (abs(min(mark[2][0] for mark in covered) - x0) > 0.2 * size or abs(max(mark[2][2] for mark in covered) - x1) > 0.2 * size
-                # a line of the layout over a text as wide as itself, or a piece of one
-                or x1 - x0 > BAR_WIDTH * size or re.search("[A-Za-z]{4}", letters) or not re.search(r"[^\W_]|[⊗\ufffd]", letters)
+        if (not may_have_bar(bar, covered, size, 0.2)
+                # a piece of a line of the layout
                 or x1 - x0 > 2 * size and any(abs(y - head) < 0.5 and min(abs(end - x0), abs(start - x1)) < 1 for y, start, end in others)
                 # the grid of a chart, through the text
                 or any(start < x1 and end > x0 and foot + 0.35 * size < y < baseline - 0.5 for y, start, end in others)
@@ -5915,14 +5983,7 @@ def drawn_bars(ink, strokes, zone):
 
         def stands(mark):
             """Whether a character stands on the bar: not on a rule that comes between, nor in a line of text, which runs on past the bar."""
-            _, _, (a, _, b, _), _, level, high = mark
-            if ruled(mark, 0.1 * size, head - level - 0.5):
-                return False
-            line = [other[2] for other in marks if abs(other[4] - level) < 0.1
-                    and not any(abs(y - foot) < 0.3 * size and start - 0.5 <= other[3] <= end + 0.5 for y, start, end in others)]
-            while more := [box for box in line if (box[0] < a or box[2] > b) and box[0] < b + 0.6 * high and box[2] > a - 0.6 * high]:
-                a, b = min(a, *(box[0] for box in more)), max(b, *(box[2] for box in more))
-            return a > x0 - 0.5 * size and b < x1 + 0.5 * size
+            return not ruled(mark, 0.1 * size, head - mark[4] - 0.5) and not runs_past(mark, marks, others, (foot, x0, x1), size)
 
         return not any(head - (0.6 if listed else 0.8) * size < mark[4] < head + 0.1 * size
                        and not (listed and mark[5] < SCRIPT_SIZE * size) and stands(mark) for mark in inside)
@@ -5937,6 +5998,56 @@ def drawn_bars(ink, strokes, zone):
             covered = [mark for mark in inside if mark[2][1] + mark[2][3] > 2 * foot and mark[4] < baseline + 0.5 * size]
             if covered and is_bar(bar, inside, covered, baseline, size):
                 found.append((bar, [mark[0] for mark in covered]))
+    return found
+
+
+def drawn_underlines(ink, strokes, zone, over):
+    """The bars drawn under the letters of a zone, as `drawn_bars` gives those `over` them: a vector, "V̲" (Maziere 2007), or the lower of
+    two stresses, "σ̲" (LS-DYNA).
+
+    The rule of a fraction may be as near to its numerator. But a denominator hangs from it, and nothing from a bar: under it comes
+    the rule of a fraction, when its letter is in the numerator, or a line of text, which runs on past it.
+    """
+    bars, rules, marks = strokes_around(ink, strokes, zone)
+    taken = [rule for bar, _ in over for rule in bar]
+    found = []
+    for bar in bars:
+        (head, x0, x1), foot = bar[0], bar[-1][0]
+        inside = [mark for mark in marks if x0 - 0.5 <= mark[3] <= x1 + 0.5 and mark[2][1] + mark[2][3] < 2 * head]
+        against = [mark for mark in inside if head - mark[2][3] < BAR_GAP * mark[5]]
+        if not against or bar[0] in taken:
+            continue
+        # An index hangs lower than its letter, and is alone against the bar of both: "T̲ᵢ" (Maziere 2009, p. 3).
+        level, size = max(((mark[4], mark[5]) for mark in against), key=lambda line: line[1])
+        covered = [mark for mark in inside if mark[4] > level - 0.5 * size]
+        level, size = max(((mark[4], mark[5]) for mark in covered), key=lambda line: line[1])
+        # That of a letter goes down past the bar where Word slides it under the letter: "σ̲ᵢⱼ" (LS-DYNA, theory manual, p. 205).
+        covered = [mark for mark in covered if mark[5] >= SCRIPT_SIZE * size or mark[2][3] < head + 0.05 * size]
+        others = [rule for rule in rules if rule not in bar]
+        if (not may_have_bar(bar, covered, size, 0.3)
+                # the underline of a text, which goes through its tails: "Page"
+                or any(mark[2][3] > head + 0.05 * size for mark in covered)
+                # a piece of a line of the layout
+                or any(abs(y - head) < 0.5 and min(abs(end - x0), abs(start - x1)) < 1 for y, start, end in others)):
+            continue
+        # A tall bracket, or a piece of one, stands on no line.
+        plain = [mark for mark in marks if mark[1] not in "{|}" and mark[2][3] - mark[2][1] < 1.3 * size]
+        # Under a letter that has others beside it, the next line of text may be nearer than the denominators of Word.
+        listed = any(abs(mark[4] - level) < 0.1 and mark[5] >= SCRIPT_SIZE * size
+                     and not x0 - 0.5 <= mark[3] <= x1 + 0.5 and x0 - 1.5 * size < mark[3] < x1 + 1.5 * size
+                     and not any(abs(y - head) < 0.3 * size and start - 0.5 <= mark[3] <= end + 0.5 for y, start, end in others)
+                     for mark in plain)
+
+        def hangs(mark):
+            """Whether a character is a denominator, or a part of one, that hangs from the stroke."""
+            _, _, _, middle, baseline, high = mark
+            return (x0 - 0.5 <= middle <= x1 + 0.5 and 0.3 * high < baseline - foot < (1 if listed else 1.5) * high
+                    and not any(foot < rule[0] < baseline - 0.3 * high and rule[1] < x0 + 0.5 and rule[2] > x1 - 0.5
+                                for rule in others if rule not in taken)
+                    and not runs_past(mark, plain, others, (foot, x0, x1), size))
+
+        if not any(map(hangs, plain)):
+            found.append((bar, [mark[0] for mark in covered]))
     return found
 
 
@@ -6641,8 +6752,9 @@ def best_reading(pdf_page, zone, latex, reading, given, drawn):
         if any(roots) and (right := mend_roots(pdf_page, drawn, zone, latex, given)):
             latex, roots, mended = right, mended, roots
         *lost, symbols = formula_losses(pdf_page, zone, latex, given)
-        if bars := lost_bars(pdf_page, drawn, zone, latex, given):
-            symbols = {**symbols, "¯": bars}
+        for sign, under in (("¯", False), ("_", True)):
+            if bars := lost_bars(pdf_page, drawn, zone, latex, given, under):
+                symbols = {**symbols, sign: bars}
         return latex, (*lost, symbols), roots, mended
 
     kept, kept_dpi = measure(latex), ZONE_DPI
