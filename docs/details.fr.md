@@ -191,6 +191,18 @@ et ce que contient le compte rendu.
   signalé à la place, et une formule lue seule est relue, quand le PDF imprime les deux, quand une somme est
   au-dessus ou au-dessous d'une barre penchée (« k−1⁄k » : elle ne dit pas que « k−1 » entier est divisé), ou
   quand un indice, un exposant ou une prime vient ensuite.
+- **Une somme que divise une barre penchée,** « k−1⁄k » dans un exposant ou un indice, est mise entre parenthèses
+  quand un modèle les omet, `x^{(k-1)/k}` pour `x^{k-1/k}` : la pente dit ce qui est divisé, tout ce qui se tient
+  au-dessus de la ligne de la barre, et par quoi. Le compte rendu dit de quelle somme il s'agit. L'exposant doit
+  contenir exactement les signes que le PDF imprime. Il est signalé à la place, et une formule lue seule est relue,
+  quand le PDF imprime ces signes des deux façons, ou quand une prime suit la somme placée sous la barre.
+- **Une formule que MathJax refuse,** et dont Obsidian montre alors le code LaTeX, est cherchée dans tout ce que lit
+  un modèle, scans compris. Un terme à deux exposants ou à deux indices garde les deux, `{x^{a}}^{b}` pour
+  `x^{a}^{b}`, et le compte rendu le dit. Un `\left(` ou un `\right)` sans son pendant devient une parenthèse
+  simple, sans avertissement quand la formule en ouvre autant qu'elle en ferme. Une formule à laquelle il manque de
+  quoi être entière, une parenthèse, une accolade, la fin d'un tableau, est relue si elle est lue seule ; si aucune
+  lecture n'est entière, elle est refermée de façon à s'afficher, et signalée. Une commande que MathJax ne connaît
+  pas n'est pas cherchée.
 - **Les tableaux que la mise en page a réunis** sont séparés d'après les filets de la page,
   sans modèle.
 - **Un tableau dessiné avec des filets** que la lecture directe n'écrit pas case pour case est
@@ -362,8 +374,9 @@ manquante : relisez en regard du PDF les pages lues par un modèle.
   une racine que le modèle a omise n'est pas vue.
 - Un exposant refermé avant sa barre de fraction n'est pas vu sur un scan, même avec une couche OCR, dont les
   signes ne sont pas là où la page les imprime ; ni quand un de ses signes est mal lu, ou quand il porte lui-même un
-  exposant ou un indice avant la barre. Une fraction penchée dont une somme occupe le haut ou le bas, qu'un modèle
-  laisse dans son exposant mais sans parenthèses, `x^{k-1/k}` pour `x^{(k-1)/k}`, n'est pas vue non plus.
+  exposant ou un indice avant la barre. Il en va de même pour une somme à laquelle ses parenthèses manquent, où que
+  soit cet exposant ou cet indice.
+- Une parenthèse perdue ou mal lue n'est pas vue dans une formule que MathJax accepte sans elle.
 - Deux tableaux consécutifs sans filets restent réunis.
 - Un PDF sans signets donne un seul fichier.
 - Les figures d'une page scannée ne sont pas extraites, ni celles d'une page dont les polices ne

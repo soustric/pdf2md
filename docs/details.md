@@ -173,6 +173,17 @@ holds.
   holds, and none of these slashes on the line; the report says which. It is flagged instead, and a formula read
   alone is read again, when the PDF prints both, when a sum stands above or below a slanted slash ("k−1⁄k": it
   does not say that all of "k−1" is divided), or when an index, an exponent or a prime comes next.
+- **A sum that a slanted slash divides,** "k−1⁄k" in an exponent or an index, is written between parentheses where a
+  model leaves them out, `x^{(k-1)/k}` for `x^{k-1/k}`: the slant tells what is divided, all that stands above the
+  line of the slash, and by what. The report says which sum it was. The script has to hold the very signs the PDF
+  prints. It is flagged instead, and a formula read alone is read again, when the PDF prints these signs both
+  ways, or when a prime follows the sum under the slash.
+- **A formula that MathJax refuses,** whose LaTeX Obsidian then shows as it is, is looked for in all that a model
+  reads, scans included. A term given two exponents or two indices keeps both, `{x^{a}}^{b}` for `x^{a}^{b}`, and the
+  report says so. A `\left(` or a `\right)` without the other becomes a plain bracket, without a word when
+  the formula holds as many opening brackets as closing ones. A formula that lacks something to be whole, a
+  bracket, a brace, the end of an array, is read again if it is read alone; if no reading is whole, it is closed so
+  that it shows, and flagged. A command that MathJax does not know is not looked for.
 - **Tables merged by the layout** are split along the ruling lines of the page, without a
   model.
 - **A table drawn with rules** that the direct reading does not write cell for cell is written
@@ -321,9 +332,9 @@ the pages read by a model against the PDF.
   formula read alone, two wrong roots are not seen when one leaves out the very letters the other
   takes in. In a table, or on a page read whole, a root the model left out altogether is not seen.
 - A script closed before its slash is not seen on a scan, even with an OCR layer, whose signs are not where the page
-  prints them; nor when one of its signs is misread, or when it holds a script of its own before the slash. A slanted
-  fraction with a sum above or below its slash, which a model leaves in its script but without parentheses,
-  `x^{k-1/k}` for `x^{(k-1)/k}`, is not seen either.
+  prints them; nor when one of its signs is misread, or when it holds a script of its own before the slash. The same
+  holds for a sum that lacks its parentheses there, wherever the script of its own stands.
+- A bracket lost or misread is not seen in a formula that MathJax accepts without it.
 - Two consecutive tables without ruling lines stay merged.
 - A PDF without bookmarks gives a single file.
 - The figures of a scanned page are not extracted, nor are those of a page whose fonts give no

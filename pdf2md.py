@@ -50,7 +50,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.78"
+__version__ = "0.9.79"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -5775,7 +5775,9 @@ LATEX_SIGNS = {sign: sign for sign in PRINTED_SIGNS.values()} | {
 # Left out of both: a stop or a comma, which a bar may run over, the sign of a root in a root, a bar
 # set as glyphs, a brace under a formula, the other pieces of a tall bracket, the "_" of a name.
 UNCOUNTED = frozenset(".,;√⎷\u2060⏞⏟_") | frozenset(MATH_PIECES) - frozenset(PRINTED_SIGNS)
-OPENING, CLOSING = frozenset(("(", "[", r"\{", r"\langle")), frozenset((")", "]", r"\}", r"\rangle"))
+PAIRS = {"(": ")", "[": "]", r"\{": r"\}", r"\langle": r"\rangle"}
+OPENING, CLOSING = frozenset(PAIRS), frozenset(PAIRS.values())
+PARTNERS = PAIRS | {closing: opening for opening, closing in PAIRS.items()}
 BRACKETS = OPENING | CLOSING | {"|", r"\|"}
 JOINING = frozenset(MATH_RELATIONS.values()) | {":", "/"}  # what a term goes on after
 MAX_WAYS = 256  # of giving the roots of a formula their bars, each tried in some milliseconds
@@ -6425,11 +6427,19 @@ def check_roots(pdf_page, drawn, zone, text):
 SLASHES = "⁄∕/"
 SCRIPT_RE = re.compile(r"(?<!\\)[\^_]\s*")
 PAST_SCRIPT_RE = re.compile(r"(\s*/\s*)(?:[\^_]\s*)?")  # "p^{n+1}/_{2}" too (p. 748)
+GOES_ON_RE = re.compile(r"\s*(?:[\^_'{]|\\prime)")  # a term with a script or a prime, a command with another argument
 
 
 def script_slashes(pdf_page, ink, zone, given=()):
     """The slashes a zone prints in its scripts, or just after one: [(the signs of the script before the slash, those after
-    it, the script as printed, whether its fraction holds a sum)].
+    it, the script as printed, whether its fraction holds a sum)]."""
+    return [(before, after, shown, not {"+", "-"}.isdisjoint((*head, *foot)[1:]))
+            for before, after, shown, head, foot in slanted_scripts(pdf_page, ink, zone, given)]
+
+
+def slanted_scripts(pdf_page, ink, zone, given=()):
+    """The slashes of `script_slashes`, with the head and the foot of their fractions: [(the signs of the script before the slash,
+    those after it, the script as printed, the signs above the line of the slash, those below)]. The head of "n+1⁄2" is "1".
 
     A script is a run of signs of one size that a sign of another line carries: "2/3" alone in a cell is none. Its primes
     are left out: the PDF may set them on the letter. Nothing stands before the slash that comes after a script, "x^n/2".
@@ -6482,7 +6492,8 @@ def script_slashes(pdf_page, ink, zone, given=()):
         if head and (number or not any(map(carries, marks))):
             continue
         shown = repair_page_text(pdf_page, "".join(mark[0] for mark in run))
-        found.append((signs(head), signs(foot), shown, not {"+", "-"}.isdisjoint(signs(filter(is_off, run))[1:])))
+        above, below = (list(itertools.takewhile(is_off, part)) for part in (reversed(head), foot))
+        found.append((signs(head), signs(foot), shown, signs(reversed(above)), signs(below)))
     return found
 
 
@@ -6499,6 +6510,44 @@ def term_end(latex, start, signs):
     return None
 
 
+def read_scripts(text):
+    """The scripts of the formulas of a text: [(where its formula starts, the formula, its place there, its signs but for the
+    primes, the slash that follows it)]."""
+    scripts = []
+    for match in MATH_SPAN_RE.finditer(text):
+        latex = match.group()
+        for start, end in root_spans(latex, SCRIPT_RE):
+            named = map(token_content, LATEX_TOKEN_RE.findall(latex[start:end]))
+            signs = tuple(sign for content in named for sign in content if sign != "'")
+            scripts.append((match.start(), latex, (start, end), signs, PAST_SCRIPT_RE.match(latex, end)))
+    return scripts
+
+
+def counted(names):
+    """Names with their counts, as a note gives them: "“n+1⁄2” ×2, “n−1⁄2”"."""
+    return ", ".join(f"“{name}”" + (f" ×{count}" if count > 1 else "") for name, count in names.items())
+
+
+def rewritten(text, edits, wrong, rank):
+    """A text with its formulas edited, and what was wrong with them, as `check_roots` gives it, at a rank of FAULTS.
+
+    Both by the place of the formula in the text: `edits`, [(start, end, what goes there)], and `wrong`, {(script as the PDF
+    prints it, whether it is put right): count}.
+    """
+    done, last, found = "", 0, []
+    for match in MATH_SPAN_RE.finditer(text):
+        first, latex = match.start(), match.group()
+        done, last = done + text[last:first], match.end()
+        for sure in (True, False):
+            names = {shown: count for (shown, kind), count in wrong[first].items() if kind is sure}
+            if names:
+                found.append((len(done), ("",) * rank + (counted(names),), sure))
+        for start, end, new in sorted(edits[first], reverse=True):
+            latex = latex[:start] + new + latex[end:]
+        done += latex
+    return done + text[last:], found
+
+
 def mend_scripts(pdf_page, drawn, zone, text, given=()):
     """A text with formulas a model read, the scripts it closed before their slash closed where the PDF ends them, and what
     was wrong with them, as `check_roots` gives it: [(where the formula starts in the text, ("", "", its scripts as the PDF
@@ -6508,13 +6557,7 @@ def mend_scripts(pdf_page, drawn, zone, text, given=()):
     holds, and fewer slashes with the same signs just after a script than the reading does. With one such slash nothing
     tells which script is wrong, and the slash alone does not tell what a sum is divided by, "x^k−1⁄k": those are flagged.
     """
-    formulas = [(match.start(), match.group()) for match in MATH_SPAN_RE.finditer(text)]
-    scripts = []  # (where its formula starts, the formula, its place there, its signs, the slash that follows it)
-    for first, latex in formulas:
-        for start, end in root_spans(latex, SCRIPT_RE):
-            named = map(token_content, LATEX_TOKEN_RE.findall(latex[start:end]))
-            signs = tuple(sign for content in named for sign in content if sign != "'")
-            scripts.append((first, latex, (start, end), signs, PAST_SCRIPT_RE.match(latex, end)))
+    scripts = read_scripts(text)
     # The OCR layer of a scan sets its words where it can: "k/m" on the line looks like a script (Den Hartog, p. 125).
     if not any(slash for *_, slash in scripts) or ocr_layer(pdf_page):
         return text, []
@@ -6529,8 +6572,10 @@ def mend_scripts(pdf_page, drawn, zone, text, given=()):
                 for key, count in printed.items() if count > 0 and key[0] == signs}
         if any(ends.values()):
             key = max(filter(ends.get, ends), key=lambda key: len(key[1]))  # "1⁄20", not "1⁄2"
-            goes_on = re.match(r"\s*([\^_'{]|\\prime)", latex[ends[key]:]) is not None  # a script of its own, another argument
-            cut[key].append((first, span, slash, ends[key], goes_on))
+            start, end = span
+            braced = latex.startswith("{", start)
+            edit = [(end - 1, end, "") if braced else (start, start, "{"), (*slash.span(), slash[1]), (ends[key], ends[key], "}")]
+            cut[key].append((first, edit, GOES_ON_RE.match(latex, ends[key]) is not None))
     edits, wrong = collections.defaultdict(list), collections.defaultdict(collections.Counter)
     for key, places in cut.items():
         rivals = sum(not before and after[:len(key[1])] == key[1] for before, after, _, _ in slashes)
@@ -6538,21 +6583,192 @@ def mend_scripts(pdf_page, drawn, zone, text, given=()):
             continue
         shown, holds_sum = kinds[key]
         sure = not rivals and not holds_sum and len(places) <= printed[key] and not any(goes_on for *_, goes_on in places)
-        for first, *edit, _ in places:
+        for first, edit, _ in places:
             wrong[first][shown, sure] += 1
-            edits[first] += [edit] if sure else []
+            edits[first] += edit if sure else []
+    return rewritten(text, edits, wrong, 2)
+
+
+def is_sum(signs):
+    """Whether signs hold a sum out of any bracket: "k-1", and not "(n-1)" or "-1"."""
+    level = 0
+    for place, sign in enumerate(signs):
+        level += (sign in OPENING) - (sign in CLOSING)
+        if place and not level and sign in ("+", "-"):
+            return True
+    return False
+
+
+def mend_sums(pdf_page, drawn, zone, text, given=()):
+    """A text with formulas a model read, the sums a slanted slash divides in their scripts put between parentheses, and what
+    was wrong with them, as `mend_scripts` gives it.
+
+    The slant tells what the slash divides: in "Q^k−1⁄k", all of "k−1" stands above its line, Q^((k-1)/k). glm-ocr writes
+    "Q ^ {k - 1 / k}", another power, and no sign is lacking (LS-DYNA, theory manual, p. 747). A script is flagged where the
+    PDF prints the same signs both ways, or where a prime follows the foot: nothing tells what it goes with.
+    """
+    scripts = read_scripts(text)
+    if not any("/" in signs for _, _, _, signs, _ in scripts) or ocr_layer(pdf_page):
+        return text, []
+    sums, names = collections.defaultdict(set), {}  # by the signs of a script and the place of a slash among them
+    for before, after, shown, *parts in slanted_scripts(pdf_page, drawn[0], zone, given):
+        key, sizes = ((*before, "/", *after), len(before)), tuple(len(part) if is_sum(part) else 0 for part in parts)
+        sums[key].add(sizes)
+        if any(sizes):
+            names[key] = shown
+    edits, wrong = collections.defaultdict(list), collections.defaultdict(collections.Counter)
+    for first, latex, (start, end), signs, _ in scripts:
+        places = [token.span() for token in LATEX_TOKEN_RE.finditer(latex, start, end)
+                  for sign in token_content(token.group()) if sign != "'"]
+        for key, shown in names.items():
+            if key[0] != signs:
+                continue
+            slash, ((head, foot), *others), edit = key[1], sums[key], []
+            sure = not others
+            if head:
+                # Before the braces its first sign stands in, "\mathrm {k} - 1 / k", but for those of the script itself.
+                inner = latex[start + 1:places[slash - head][0]]
+                opening = start + 1 + re.search(r"(?:(?:\\[A-Za-z]+\s*)?\{\s*)*$", inner).start()
+                closing = len(latex[:places[slash][0]].rstrip())
+                edit += [(opening, opening, "("), (closing, closing, ")")]
+            if foot:
+                opening = re.compile(r"\s*").match(latex, places[slash][1]).end()
+                closing = term_end(latex, opening, signs[slash + 1:slash + 1 + foot]) or places[slash + foot][1]
+                edit += [(opening, opening, "("), (closing, closing, ")")]
+                sure = sure and not GOES_ON_RE.match(latex, closing)
+            wrong[first][shown, sure] += 1
+            edits[first] += edit if sure else []
+    return rewritten(text, edits, wrong, 3)
+
+
+# Obsidian shows the source of a formula that MathJax refuses: one that does not close what it opens, or gives a term two
+# exponents. glm-ocr wrote 12 of them in the second volume of the LS-DYNA manual (seen on 2026-12-28).
+# The pieces of a formula: a bracket is one with the "\left" or the "\big" that sizes it, the index of a root with its root.
+SIZE_RE = re.compile(r"\\(?:left|right|[Bb]igg?[lrm]?)(?![A-Za-z])")
+PIECE_RE = re.compile(r"\s*(?:\\(?:begin|end)\s*\{[^{}]*\}|" + SIZE_RE.pattern + r"\s*(?:\\[A-Za-z]+|\\.|[^\s\\])"
+                      r"|\\sqrt\s*\[[^\]]*\]|\\[A-Za-z]+|\\.|\S)", re.S)
+# What a piece opens or closes: a group, or a cell. The number of the formula stands out of them all.
+GROUP_RE = re.compile(r"[{}&]|\\(?:begin|end|left|right|tag)(?![A-Za-z])|")
+# The commands that make one term with their argument, the first ones with two: "\dot {x}", "\frac {a} {b}", and not "\times {x}".
+ARGUMENTS_RE = re.compile(r"\\(?:([dt]?(?:frac|binom)|overset|underset|stackrel)|(?:over|under|wide|math)[a-z]+|text[a-z]*|operatorname"
+                          r"|boldsymbol|d*dot|bar|hat|tilde|vec|check|breve|sqrt.*)", re.S)
+# The formulas of a text a model wrote, and its code: there, a dollar starts a comment of a deck.
+CODE_OR_FORMULA_RE = re.compile(CODE_BLOCK_RE.pattern + r"|`[^`\n]*`|(?<!\\)\$\$(?s:.+?)\$\$|" + INLINE_FORMULA_RE.pattern, re.M)
+
+
+def close_groups(latex):
+    """A formula that closes all it opens and nothing else, and what it lacked to do so: (LaTeX, {sign: count}).
+
+    A "\\left(" without its "\\right" becomes a plain "(": glm-ocr closes some with ")", or on another row with "\\Bigg)". The
+    formula then lacks a bracket if it does not hold as many of both. A brace that is lost goes where its group has to end
+    at the latest, and one too many goes: nothing tells where the other was.
+    """
+    pieces = PIECE_RE.findall(latex)
+    tail = latex[sum(map(len, pieces)):]
+    tokens = ["".join(piece.split()) for piece in pieces]
+    kinds = [GROUP_RE.match(token)[0] for token in tokens]
+    signs = [LATEX_SIGNS.get(SIZE_RE.sub("", token)) for token in tokens]
+    before, lacked = collections.defaultdict(str), collections.Counter()
+    # Places of pieces: what is still open, the "\left" and "\right" without the other, the number of the formula.
+    opened, lone, tag = [], [], -1
+    single = []  # the brackets that "\left." or "\right." leaves without a partner
+
+    def close(level, place):
+        """Closes just before a place what is open beyond a level."""
+        while len(opened) > level:
+            i = opened.pop()
+            if kinds[i] == r"\left":
+                lone.append(i)
+            else:
+                closing = "}" if kinds[i] == "{" else tokens[i].replace("begin", "end")
+                before[tag if i < tag else place] += closing
+                lacked[closing] += 1
+
+    for i, (token, kind) in enumerate(zip(tokens, kinds)):
+        if kind in ("{", r"\begin", r"\left"):
+            opened.append(i)
+        elif kind == r"\right" and opened and kinds[opened[-1]] == r"\left":
+            pair = signs[opened.pop()], signs[i]
+            single += pair if "." in pair else ()
+        elif kind == r"\right":
+            lone.append(i)
+        elif kind == r"\tag":
+            tag = i
+        elif kind:
+            # A brace closes no environment. A cell ends what was opened in it.
+            opening = {"}": "{", "&": r"\begin"}.get(kind) or token.replace("end", "begin")
+            level = max((level for level, j in enumerate(opened) if tokens[j].startswith(opening)), default=-1)
+            if level < 0 or kind == "}" and r"\begin" in (kinds[j] for j in opened[level:]):
+                lacked[opening] += 1
+                pieces[i] = " "
+                continue
+            close(level + 1, i)
+            if kind != "&":
+                opened.pop()
+    close(0, len(pieces))
+    sizes = {PARTNERS[sign]: SIZE_RE.match(token)[0].rstrip("lrm") for token, sign in zip(tokens, signs)
+             if sign in PARTNERS and token[1:4] in ("big", "Big")}
+    count = collections.Counter(signs) - collections.Counter(single)
+    for sign, partner in PARTNERS.items() if lone else ():
+        lacked[partner] += max(0, count[sign] - count[partner])
+    for i in lone:
+        pieces[i] = " " + sizes.get(signs[i], "") + SIZE_RE.sub("", tokens[i]).removeprefix(".")
+        if signs[i] not in PARTNERS and (signs[i] not in ("|", r"\|") or count[signs[i]] % 2):  # bars go by two
+            lacked[r"\right" if kinds[i] == r"\left" else r"\left"] += 1
+    return "".join(before[i] + piece for i, piece in enumerate(pieces + [tail])), +lacked
+
+
+def brace_terms(latex):
+    """A formula that gives each term one exponent and one index at most, and to how many it gave two: (LaTeX, count).
+
+    "x^a^b" becomes "{x^a}^b": the PDF prints the second one beside the first, "σ^vM ²" (LS-DYNA, Vol. II, p. 1353), an
+    exponent of the whole term. LaTeX takes a prime for an exponent: it refuses the "2" of "ε'_{12}^2".
+    """
+    pieces, doubled = PIECE_RE.findall(latex), 0
+    tail = latex[sum(map(len, pieces)):]
+    terms = [(None, "", 0)]  # of each open group: where its last term starts, the sides that have a script, the arguments to come
+    for i, piece in enumerate(pieces):
+        token = piece.strip()
+        kind = GROUP_RE.match(token)[0]
+        start, sides, awaited = terms[-1]
+        if kind in ("}", r"\right", r"\end") and len(terms) > 1:
+            terms.pop()
+        elif token in ("&", r"\\"):
+            terms[-1] = (None, "", 0)
+        elif token in ("^", "_", "'"):
+            side = "_" if token == "_" else "^"
+            start = i if start is None else start
+            if side in sides and not (side == "^" and pieces[i - 1].strip() == "'"):  # "x'^2" is one exponent
+                pieces[start] = re.sub(r"(?=\S)", "{", pieces[start], count=1)
+                pieces[i - 1] += "}"
+                sides, doubled = "", doubled + 1
+            terms[-1] = (start, sides + side, 0 if token == "'" else 1)
+        elif token not in (r"\limits", r"\nolimits"):
+            if not awaited:
+                start, sides, awaited = i, "", 1
+            command = ARGUMENTS_RE.fullmatch(token)
+            terms[-1] = (start, sides, awaited - 1 + (0 if not command else 2 if command[1] else 1))
+            if kind in ("{", r"\begin", r"\left"):
+                terms.append((None, "", 0))
+    return "".join(pieces) + tail, doubled
+
+
+def mend_syntax(text):
+    """A text a model wrote, with formulas that MathJax accepts, and what was wrong with them, as `mend_scripts` gives it. A
+    second exponent is put right; a formula that lacked something to be whole is flagged."""
     done, last, found = "", 0, []
-    for first, latex in formulas:
-        done, last = done + text[last:first], first + len(latex)
-        for sure in (True, False):
-            names = [f"“{shown}”" + (f" ×{count}" if count > 1 else "")
-                     for (shown, kind), count in wrong[first].items() if kind is sure]
-            if names:
-                found.append((len(done), ("", "", ", ".join(names)), sure))
-        for (start, end), slash, place in sorted(edits[first], key=lambda edit: -edit[2]):
-            script = latex[start + 1:end - 1] if latex.startswith("{", start) else latex[start:end]
-            latex = latex[:start] + "{" + script + slash[1] + latex[slash.end():place] + "}" + latex[place:]
-        done += latex
+    for match in CODE_OR_FORMULA_RE.finditer(text):
+        mark = re.match(r"\$*", match[0])[0]
+        if not mark:
+            continue
+        latex, lacked = close_groups(match[0][len(mark):-len(mark)])
+        latex, doubled = brace_terms(latex)
+        done, last = done + text[last:match.start()], match.end()
+        if doubled:
+            found.append((len(done), ("",) * 4 + ("a term" if doubled == 1 else f"{doubled} terms",), True))
+        if lacked:
+            found.append((len(done), ("",) * 5 + (counted(lacked),), False))
+        done += mark + latex + mark
     return done + text[last:], found
 
 
@@ -6568,12 +6784,27 @@ def line_above(pdf_page, zone, count=6):
     return " ".join(repair_page_text(pdf_page, word[4]) for word in line[-count:])
 
 
+# What may be wrong with a formula a model read, and what a note says of it: the reading "leaves" a term out of its root, or
+# "left" it when it is put right. In this order: the two of `root_errors`, then `mend_scripts`, `mend_sums`, `mend_syntax`.
+FAULTS = (("leaves", "left", "“{}” out of a root whose bar covers it in the PDF"),
+          ("takes", "took", "“{}” into a root whose bar does not cover it in the PDF"),
+          ("closes", "closed", "a script before its slash, {} in the PDF"),
+          ("leaves", "left", "without parentheses a sum its slash divides, {} in the PDF"),
+          ("gives", "gave", "{} a second exponent or index"),
+          ("lacks", "lacked", "{} to be whole"))
+
+
+def side_by_side(faults, between):
+    """Several lists of faults in the order of FAULTS, as one."""
+    return tuple(between.join(filter(None, same)) for same in itertools.zip_longest(*faults, fillvalue=""))
+
+
 def losses_note(model, words, digits, total, symbols, context="", roots=("", "")):
     """The note that sends a formula whose reading lacks what the PDF prints to the review.
 
     It says what share is lacking, and where the formula is: "the digits 1 2 3x2" alone
     did not tell a reader that two terms of nine were gone (2026-12-07). `roots` is what
-    `root_errors` gives, with the scripts `mend_scripts` could not put right if there are any.
+    `root_errors` gives, with the other faults that could not be put right, as FAULTS orders them.
     """
     lacks = []
     if digits:
@@ -6585,15 +6816,9 @@ def losses_note(model, words, digits, total, symbols, context="", roots=("", "")
     if symbols:
         lacks.append("the symbols " + " ".join(sym if count == 1 else f"{sym}×{count}" for sym, count in symbols.items()))
     says = ["it lacks " + " and ".join(lacks)] if lacks else []
-    left_out, taken_in, *scripts = roots
-    if left_out:
-        says.append(f"it leaves “{left_out}” out of a root whose bar covers it in the PDF")
-    if taken_in:
-        says.append(f"it takes “{taken_in}” into a root whose bar does not cover it in the PDF")
-    if any(scripts):
-        says.append(f"it closes a script before its slash, {scripts[0]} in the PDF")
+    says += [f"it {now} {what.format(fault)}" for (now, _, what), fault in zip(FAULTS, roots) if fault]
     where = f", after “{context}”" if context else ""
-    fault = "have lost terms or a line" if lacks else f"have a wrong {'root' if left_out or taken_in else 'script'}"
+    fault = "have lost terms or a line" if lacks or any(roots[5:]) else f"have a wrong {'root' if any(roots[:2]) else 'script'}"
     return f"formula read by {model} may {fault}{where}: " + "; ".join(says)
 
 
@@ -6603,12 +6828,9 @@ def review_comment(note):
 
 
 def mended_note(model, context, roots):
-    """The note on a formula `mend_roots` or `mend_scripts` put right. `roots` is what `root_errors` gave before, with the
-    scripts if there are any."""
-    left_out, taken_in, *scripts = roots
-    says = [f"it left “{left_out}” out of a root whose bar covers it in the PDF"] if left_out else []
-    says += [f"it took “{taken_in}” into a root whose bar does not cover it in the PDF"] if taken_in else []
-    says += [f"it closed a script before its slash, {scripts[0]} in the PDF"] if any(scripts) else []
+    """The note on a formula that was put right. `roots` is what `root_errors` gave before, with the other faults that are put
+    right, as FAULTS orders them."""
+    says = [f"it {then} {what.format(fault)}" for (_, then, what), fault in zip(FAULTS, roots) if fault]
     where = f", after “{context}”" if context else ""
     return f"formula read by {model} put right{where}: " + "; ".join(says)
 
@@ -6625,18 +6847,17 @@ def words_before(text, place, count=6):
 
 
 def settle_roots(pdf_page, zone, text, model):
-    """The table or the page a model read, its wrong scripts and roots put right, or flagged just before their paragraph.
-    Returns the text and the notes."""
-    if "/" not in text and not ROOT_RE.search(text):
-        return text, []
-    drawn, notes = (page_ink(pdf_page), math_strokes(pdf_page)), []
-    for check, sign in ((mend_scripts, "/"), (check_roots, r"\sqrt")):
-        text, found = check(pdf_page, drawn, zone, text) if sign in text else (text, [])
+    """The table or the page a model read, what is wrong with its formulas put right, or flagged just before their paragraph.
+    Returns the text and the notes. Without a page, for a scan, only what LaTeX itself refuses is looked for."""
+    notes = []
+
+    def settled(text, found):
+        """The text with a comment before each formula that is flagged, `found` as a check gives it."""
         formulas, comments = collections.defaultdict(list), []
         for start, moved, mended in found:
             formulas[start, mended].append(moved)
         for (start, mended), roots in sorted(formulas.items()):
-            context, moved = words_before(text, start), [" ".join(filter(None, side)) for side in zip(*roots)]
+            context, moved = words_before(text, start), side_by_side(roots, " ")
             if mended:
                 notes.append(mended_note(model, context, moved))
             else:
@@ -6645,6 +6866,14 @@ def settle_roots(pdf_page, zone, text, model):
                 comments.append((paragraph, review_comment(notes[-1]) + "\n\n"))
         for place, comment in reversed(comments):
             text = text[:place] + comment + text[place:]
+        return text
+
+    text = settled(*mend_syntax(text))
+    if pdf_page is not None and ("/" in text or ROOT_RE.search(text)):
+        drawn = page_ink(pdf_page), math_strokes(pdf_page)
+        for check, sign in ((mend_scripts, "/"), (mend_sums, "/"), (check_roots, r"\sqrt")):
+            if sign in text:
+                text = settled(*check(pdf_page, drawn, zone, text))
     return text, notes
 
 
@@ -6891,7 +7120,10 @@ def best_reading(pdf_page, zone, latex, reading, given, drawn):
     its roots as `root_errors` does, those that were mended, its resolution). Wrong scripts go with the roots.
     """
     def measure(latex):
-        latex, scripts = mend_scripts(pdf_page, drawn, zone, latex, given)
+        latex, found = mend_syntax(latex)
+        for mend in (mend_scripts, mend_sums):
+            latex, wrong = mend(pdf_page, drawn, zone, latex, given)
+            found += wrong
         roots, mended = root_errors(pdf_page, drawn, zone, latex, given), ("", "")
         if any(roots) and (right := mend_roots(pdf_page, drawn, zone, latex, given)):
             latex, roots, mended = right, mended, roots
@@ -6899,10 +7131,8 @@ def best_reading(pdf_page, zone, latex, reading, given, drawn):
         for sign, under in (("¯", False), ("_", True)):
             if bars := lost_bars(pdf_page, drawn, zone, latex, given, under):
                 symbols = {**symbols, sign: bars}
-        if scripts:
-            wrong, right = (", ".join(what[2] for _, what, sure in scripts if sure is kind) for kind in (False, True))
-            roots, mended = (*roots, wrong), (*mended, right)
-        return latex, (*lost, symbols), roots, mended
+        wrong, right = ([what for _, what, sure in found if sure is kind] for kind in (False, True))
+        return latex, (*lost, symbols), side_by_side([roots, *wrong], ", "), side_by_side([mended, *right], ", ")
 
     kept, kept_dpi = measure(latex), ZONE_DPI
     for dpi in REREAD_DPIS:
@@ -7727,8 +7957,9 @@ def read_with_models(doc, pages, models, ocr, dpi, log, zones=True, tables=True)
             page.notes.append(f"answer from {model} truncated, the end of the page may be missing")
         if scan:
             if text:
-                page.text, page.reader = text, model
-                page.notes += strays
+                page.text, wrong = settle_roots(None, (), text, model)
+                page.reader = model
+                page.notes += strays + wrong
             continue
         if page.expected is None:
             missing, total = lost_words(page.text, text)

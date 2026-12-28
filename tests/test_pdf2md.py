@@ -3627,6 +3627,77 @@ def test_a_term_ends_where_its_signs_are_given_and_its_braces_closed():
         assert pdf2md.term_end(latex, 0, tuple(signs)) == end
 
 
+def summed(page, text, zone=(0, 0, 600, 800), given=()):
+    """What `mend_sums` makes of a reading, and the scripts it found wrong, whether they are put right."""
+    text, found = pdf2md.mend_sums(page, (pdf2md.page_ink(page), None), zone, text, given)
+    assert {start for start, _, _ in found} <= {match.start() for match in pdf2md.MATH_SPAN_RE.finditer(text)}
+    return text, [(shown, sure) for _, (_, _, _, shown), sure in found]
+
+
+def test_a_sum_that_a_slanted_slash_divides_goes_between_parentheses():
+    for script, read, right, shown in (
+            ("^{k−1}⁄k", "{k - 1 / k}", "{(k - 1) / k}", "k−1⁄k"),
+            ("^1⁄{1−b}", "{1 / 1 - b}", "{1 / (1 - b)}", "1⁄1−b"),
+            ("^{a+b}⁄{c−d}", "{a+b/c-d}", "{(a+b)/(c-d)}", "a+b⁄c−d"),
+            # What stands on the line of the slash, before the fraction or after it, is not divided.
+            ("^n{k−1}⁄kn", "{n k - 1 / k n}", "{n (k - 1) / k n}", "nk−1⁄kn"),
+            ("^n+1⁄{1−b}+n", "{n + 1 / 1 - b + n}", "{n + 1 / (1 - b) + n}", "n+1⁄1−b+n"),
+            # A bracket ends before the sum does, and the primes are left out.
+            ("^{(a+b)−c}⁄k", "{(a + b) - c / k}", "{((a + b) - c) / k}", "(a+b)−c⁄k"),
+            ("^{k′−1}⁄k", r"{k ^ {\prime} - 1 / k '}", r"{(k ^ {\prime} - 1) / k '}", "k′−1⁄k"),
+            # A command goes with its argument.
+            ("^{k−1}⁄k", r"{\mathrm {k} - 1 / k}", r"{(\mathrm {k} - 1) / k}", "k−1⁄k"),
+            ("^{k−1}⁄k", r"{\mathbf {\mathrm {k}} - 1 / k}", r"{(\mathbf {\mathrm {k}} - 1) / k}", "k−1⁄k"),
+            ("^1⁄{1−b}", r"{1 / 1 - \mathrm {b}}", r"{1 / (1 - \mathrm {b})}", "1⁄1−b"),
+            ("^1⁄{1−b}", r"{\mathrm {1 / 1 - b}}", r"{\mathrm {1 / (1 - b)}}", "1⁄1−b"),
+            ("^{a+b}⁄{c−d}", "{{a + b} / {c - d}}", "{({a + b}) / ({c - d})}", "a+b⁄c−d"),
+            ("^1⁄{1−b}c", r"{1 / 1 - \mathrm {b c}}", r"{1 / (1 - \mathrm {b) c}}", "1⁄1−bc")):
+        page = scripted_page(("Q", script, " = y"))
+        assert summed(page, f"$$Q ^ {read} = y$$") == (f"$$Q ^ {right} = y$$", [(f"“{shown}”", True)])
+        assert summed(page, f"$$Q ^ {right} = y$$") == (f"$$Q ^ {right} = y$$", [])
+    # Each formula of a text, by its place in what the text becomes, and each script.
+    page = scripted_page(("Q", "^{k−1}⁄k", " = y", "^{k+1}⁄k", " + z", "^{k−1}⁄k"))
+    text = "Of $Q^{k-1/k}$ and\n\n$$y ^ {k + 1 / k} + z ^ {k - 1 / k} + u ^ {k - 1 / k}$$"
+    right = "Of $Q^{(k-1)/k}$ and\n\n$$y ^ {(k + 1) / k} + z ^ {(k - 1) / k} + u ^ {(k - 1) / k}$$"
+    assert summed(page, text) == (right, [("“k−1⁄k”", True), ("“k+1⁄k”, “k−1⁄k” ×2", True)])
+    assert [start for start, _, _ in pdf2md.mend_sums(page, (pdf2md.page_ink(page), None), (0, 0, 600, 800), text)[1]] == [
+        right.index("$"), right.index("$$")]
+    # Where no script holds a slash, the page is not looked at.
+    text = "$$a / b ^ {k - 1} / k$$ and/or $c$"
+    assert pdf2md.mend_sums(None, None, None, text) == (text, [])
+
+
+def test_what_a_slash_divides_stays_as_it_is_where_the_pdf_does_not_say_otherwise():
+    def silent(page, text, **options):
+        return summed(page, text, **options) == (text, [])
+
+    for script, read in (("^n+1⁄2", "n + 1 / 2"), ("^{−1}⁄k", "- 1 / k"), ("^{(k−1)}⁄k", "(k - 1) / k"), ("^{e(k−1)}⁄k", "e (k - 1) / k"),
+                         # On the line, or read as a fraction, or another script.
+                         ("^k−1/k", "k - 1 / k"), ("^{k−1}⁄k", r"\frac {k - 1}{k}"), ("^{k−1}⁄k", "k - 1 / 2"), ("^{k−1}⁄k", "j - 1 / k")):
+        assert silent(scripted_page(("Q", script, " = y")), f"$$Q ^ {{{read}}} = y$$")
+    # The same signs printed both ways: one may be right, and nothing tells which.
+    page = scripted_page(("Q", "^{k−1}⁄k", " = y", "^k−1⁄k"), ("u", "^{n−1}⁄n", " = v"))
+    text = "$$Q ^ {k - 1 / k} = y ^ {k - 1 / k} + u ^ {n - 1 / n}$$"
+    assert summed(page, text) == (text.replace("n - 1", "(n - 1)"), [("“n−1⁄n”", True), ("“k−1⁄k” ×2", False)])
+    text = "$$Q ^ {1 / 1 - b} = y ^ {1 / 1 - b}$$"
+    assert summed(scripted_page(("Q", "^1⁄{1−b}", " = y", "^1⁄1−b")), text) == (text, [("“1⁄1−b” ×2", False)])
+    # A prime after the foot: closed before it, the sum would lose it.
+    for end in (r"b ^ {\prime}", r"b \prime", "b '"):
+        text = f"$$Q ^ {{1 / 1 - {end}}} = y$$"
+        assert summed(scripted_page(("Q", "^1⁄{1−b′}", " = y")), text) == (text, [("“1⁄1−b′”", False)])
+    # Only what the zone of the formula prints counts, without the lines the page gives as text.
+    text = "$$u ^ {n - 1 / n} = v$$"
+    assert silent(page, text, zone=(90, 100, 400, 130)) and silent(page, text, given=[(90, 140, 400, 170)])
+    # Nor do the signs of a scan, that its OCR layer sets where it can.
+    for mode, read in ((0, "(k + 1) / k"), (3, "k + 1 / k")):
+        page = pymupdf.open().new_page()
+        page.insert_image(page.rect, pixmap=pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 60, 80), False))
+        put(page, (100, 120), "Q", 12, mode)
+        for x, y, signs in ((110, 109.6, "k+1"), (124, 112, "⁄"), (126, 116, "k")):
+            put(page, (x, y), signs, 8.5, mode)
+        assert summed(page, "$$Q ^ {k + 1 / k}$$")[0] == f"$$Q ^ {{{read}}}$$"
+
+
 def test_a_script_is_told_from_the_line_by_what_carries_it():
     # Signs as `page_ink` gives them, with the places read in the PDFs: (character, x0, y0, x1, y1, baseline, size).
     def slashes(*marks, page=None):
@@ -3740,6 +3811,161 @@ def test_a_script_of_a_table_or_of_a_page_read_whole_is_put_right_or_flagged_too
     assert text.endswith(answer.replace("1} / 2", "1 / 2}") + "\n\nThe speed is $u = \\sqrt{2 g h}$.")
     # Nothing to look for: the page is not even read.
     assert pdf2md.settle_roots(None, (), "$a = b$", "glm-ocr") == ("$a = b$", [])
+    assert pdf2md.settle_roots("no page", (), "$a = b$", "glm-ocr") == ("$a = b$", [])
+
+
+def test_a_formula_closes_all_it_opens_and_says_what_it_lacked():
+    # Each checked against MathJax 4.1.3, which Obsidian uses: it refuses the first form and accepts the second.
+    for latex, right, *lacked in (
+            # A sized bracket without its other half is a plain one, as large as the one that closes it.
+            (r"\left( a + b )", " ( a + b )"),
+            (r"\left ( a ) + \left\{ b \} + \left\langle c \rangle", r" ( a ) + \{ b \} + \langle c \rangle"),
+            (r"( a + b \right) ^ {2}", "( a + b ) ^ {2}"),
+            (r"\begin{array}{l} x \left( a \\ + b \Biggr) \\ \end{array}", r"\begin{array}{l} x \Bigg( a \\ + b \Biggr) \\ \end{array}"),
+            (r"\left( \frac {a} {b} \bigg)", r" \bigg( \frac {a} {b} \bigg)"),
+            (r"\begin{array}{l l} \left( a & b \right) \end{array}", r"\begin{array}{l l} ( a & b ) \end{array}"),
+            (r"\max\left.x + \left( a )", r"\max x + ( a )", r"\right"),
+            # A bracket is lost if there are not as many of both, but for those that "\right." leaves alone.
+            (r"\left( a + ( b )", " ( a + ( b )", ")"),
+            (r"\left\{ \left[ a \right) + b \right\} \right]", r"\left\{ \left[ a \right) + b \right\} ]", "("),
+            (r"\left( a \right. + \left[ b ]", r"\left( a \right. + [ b ]"),
+            (r"\left[ \left( a \right. + b", r" [ \left( a \right. + b", "]"),
+            # Bars go by two, and what is no bracket is never sure.
+            (r"\left| a | + \left\| b \|", r" | a | + \| b \|"),
+            (r"\left\| a + b", r" \| a + b", r"\right"),
+            (r"\left| a \right| + b \right|", r"\left| a \right| + b |", r"\left"),
+            (r"\left\lfloor a \rfloor", r" \lfloor a \rfloor", r"\right"),
+            # A group ends with its cell or its environment, before the number of the formula, or with it.
+            (r"\begin{array}{l l} \frac {a} {b & c \end{array}", r"\begin{array}{l l} \frac {a} {b} & c \end{array}", "}"),
+            (r"\begin{array}{l} \frac {a} {b \end{array} + c", r"\begin{array}{l} \frac {a} {b} \end{array} + c", "}"),
+            (r"\frac {a} {b \tag {1}", r"\frac {a} {b} \tag {1}", "}"),
+            (r"x \tag {1} \frac {a} {b", r"x \tag {1} \frac {a} {b}", "}"),
+            (r"\begin{array}{l} \frac {a} {b", r"\begin{array}{l} \frac {a} {b}\end{array}", "}", r"\end{array}"),
+            (r"\sqrt {a + \frac {b} {c ", r"\sqrt {a + \frac {b} {c}} ", "}", "}"),
+            (r"\begin{array}{l} a \\ b", r"\begin{array}{l} a \\ b\end{array}", r"\end{array}"),
+            (r"\begin{array}{l} \begin{aligned} a \end{array}", r"\begin{array}{l} \begin{aligned} a\end{aligned} \end{array}", r"\end{aligned}"),
+            # What closes nothing goes.
+            ("a } + b", "a  + b", "{"),
+            (r"\begin{array}{l} a } \\ b \end{array}", r"\begin{array}{l} a  \\ b \end{array}", "{"),
+            (r"{ \begin{array}{l} a } \\ b \end{array} }", r"{ \begin{array}{l} a  \\ b \end{array} }", "{"),
+            ("a & b", "a  b", r"\begin"),
+            (r"a \\ b \end{array}", r"a \\ b ", r"\begin{array}")):
+        assert pdf2md.close_groups(latex) == (right, collections.Counter(lacked))
+    # Whole, whatever the brackets: an interval, a case, signs that are escaped, a bracket that is one with its size.
+    for latex in (r"\left( a \right] + \left\{ \begin {array}{l l} x & y \\ z & t \end {array} \right. \tag {1} ", r"\{ a ) \& \% \Bigg( b |",
+                  r"\left ( { \left[ a \right] } \right ) \leftarrow \begin {array}{l} \begin{array}{l} a \end {array} \\ {b} \end{array}"):
+        assert pdf2md.close_groups(latex) == (latex, {})
+
+
+def test_a_term_has_one_exponent_and_one_index():
+    for latex, right in (
+            ("x ^ {a} ^ {b}", "{x ^ {a}} ^ {b}"),
+            ("x _ i _ j + y _ k", "{x _ i} _ j + y _ k"),
+            ("x ^ a _ b ^ c", "{x ^ a _ b} ^ c"),
+            ("x ^ a _ b ^ c _ d", "{x ^ a _ b} ^ c _ d"),
+            ("x ^ a ^ b ^ c", "{{x ^ a} ^ b} ^ c"),
+            ("^ a ^ b", "{^ a} ^ b"),
+            # A prime is an exponent, and one with the exponent that follows it.
+            ("x '' ^ 2 + y ^ 2 '", "x '' ^ 2 + {y ^ 2} '"),
+            ("x _ a ' _ b", "{x _ a '} _ b"),
+            (r"\dot {x} ' _ {1} ^ {2}", r"{\dot {x} ' _ {1}} ^ {2}"),
+            # A term starts with the command it is the argument of, and a script goes as far as its own.
+            (r"a \frac {a} {b} ^ 2 ^ 3", r"a {\frac {a} {b} ^ 2} ^ 3"),
+            (r"\sqrt [3] {x} ^ 2 ^ 3", r"{\sqrt [3] {x} ^ 2} ^ 3"),
+            (r"\dot x ^ 2 ^ 3", r"{\dot x ^ 2} ^ 3"),
+            (r"\times {x} ^ 2 ^ 3", r"\times {{x} ^ 2} ^ 3"),
+            (r"x ^ \frac {a} {b} ^ c", r"{x ^ \frac {a} {b}} ^ c"),
+            (r"\sum \limits _ {i} \limits ^ {n} _ {j}", r"{\sum \limits _ {i} \limits ^ {n}} _ {j}"),
+            # What a group holds has terms of its own.
+            ("x ^ {y ^ a ^ b} _ c", "x ^ {{y ^ a} ^ b} _ c"),
+            (r"\left( x ^ a \right) ^ b ^ c", r"{\left( x ^ a \right) ^ b} ^ c"),
+            (r"\begin{array}{l} x ^ a \end{array} ^ d ^ e ", r"{\begin{array}{l} x ^ a \end{array} ^ d} ^ e "),
+            (r"\begin{array}{l l} x & ^ a ^ b \\ ^ c ^ d \end{array}", r"\begin{array}{l l} x & {^ a} ^ b \\ {^ c} ^ d \end{array}")):
+        assert pdf2md.brace_terms(latex) == (right, right.count("{") - latex.count("{"))
+        assert pdf2md.brace_terms(right) == (right, 0)
+    for command in ("mathbf", "text", "textbf", "overline", "underline", "widehat", "operatorname", "boldsymbol", "ddot", "bar", "hat",
+                    "tilde", "vec", "check", "breve"):
+        assert pdf2md.brace_terms(rf"\{command} {{x}} ^ 2 ^ 3") == (rf"{{\{command} {{x}} ^ 2}} ^ 3", 1)
+    for command in ("dfrac", "tfrac", "binom", "overset", "underset", "stackrel"):
+        assert pdf2md.brace_terms(rf"\{command} {{x}} {{y}} ^ 2 ^ 3") == (rf"{{\{command} {{x}} {{y}} ^ 2}} ^ 3", 1)
+    for latex in ("x ^ a _ b y ^ b", "x ' ^ 2 y ' z ^ 2", r"y _ \mathrm {T} \ddot {x} _ i {z} _ j", r"x ^ \frac {a} {b} y ^ c", r"x ^ a \, ^ b {} ^ c",
+                  r"\begin{array}{l l} x ^ a & ^ b \\ ^ c \end{array}", r"\sum \limits _ {i} \limits ^ {n}", r"x \_ i \_ j"):
+        assert pdf2md.brace_terms(latex) == (latex, 0)
+
+
+def test_the_formulas_of_a_text_are_made_readable_and_not_its_code():
+    text = "Of $x^2^3$ and $y$:\n\n$$\\left( a ^ {b} ^ {c} + d ^ {e} ^ {f}\n\\tag{1}$$\n\nor `$x^2^3$`:\n\n```\n$x^2^3$\n```\n\n~~~\n$$ {\n$$\n~~~\n"
+    right = text.replace("$x^2^3$ and", "${x^2}^3$ and").replace(r"\left( a ^ {b}", " ( {a ^ {b}}").replace("d ^ {e}", "{d ^ {e}}")
+    lone = right.index("$$")
+    assert pdf2md.mend_syntax(text) == (right, [
+        (3, ("", "", "", "", "a term"), True), (lone, ("", "", "", "", "2 terms"), True), (lone, ("", "", "", "", "", "“)”"), False)])
+    # A dollar of the text is no formula, nor are those that stand apart.
+    for text in (r"It costs \$x^2^3\$ or $ x^2^3 $.", "No formula: {x^2^3", ""):
+        assert pdf2md.mend_syntax(text) == (text, [])
+
+
+def test_a_formula_mathjax_refuses_is_put_right_or_read_again_then_flagged():
+    text, notes = read_script("$$ v ^ {n} ^ {+ 1 / 2} = u + 3 $$")
+    assert "$${v ^ {n}} ^ {+ 1 / 2} = u + 3$$" in text and "<!--" not in text
+    assert notes == ["formula read by glm-ocr put right, after “Relative volume:”: it gave a term a second exponent or index"]
+    # What a formula lacks to be whole is a guess: it is read again, and flagged if no reading is whole.
+    cut, whole = "$$ v ^ {n + 1 / 2} = \\left( u + 3 $$", "$$ v ^ {n + 1 / 2} = u + 3 $$"
+    text, notes = read_script(cut, whole)
+    assert "$$v ^ {n + 1 / 2} = u + 3$$" in text and "<!--" not in text and len(notes) == 1 and "again at 150 dpi" in notes[0]
+    text, notes = read_script(cut, cut, cut)
+    assert notes == ["formula read by glm-ocr may have lost terms or a line, after “Relative volume:”: it lacks “)” to be whole"]
+    assert f"<!-- pdf2md: {notes[0]}; check it against the PDF -->\n\n$$v ^ {{n + 1 / 2}} = ( u + 3$$" in text
+    # Several faults make one note of each kind.
+    text, notes = read_script(*["$$ v ^ {n + 1} / 2 = u ^ {} ^ {} + \\frac {3 $$"] * 3)
+    assert "$$v ^ {n + 1 / 2} = {u ^ {}} ^ {} + \\frac {3}$$" in text
+    assert notes == ["formula read by glm-ocr put right, after “Relative volume:”: it closed a script before its slash, “n+1⁄2” in "
+                     "the PDF; it gave a term a second exponent or index",
+                     "formula read by glm-ocr may have lost terms or a line, after “Relative volume:”: it lacks “}” to be whole"]
+
+
+def test_a_sum_without_its_parentheses_is_put_right_without_the_model():
+    lone = scripted_page(("Q", "^{k−1}⁄k", " = u", "^k−1⁄k"))
+    lone.insert_text((72, 80), "Flow:", fontsize=11)
+    ink, readings = (pdf2md.page_ink(lone), pdf2md.math_strokes(lone)), []
+    latex, _, roots, mended, dpi = pdf2md.best_reading(
+        lone, (90, 100, 140, 135), "$$Q ^ {k - 1 / k}$$", lambda *args: readings.append(args), (), ink)
+    assert latex == "$$Q ^ {(k - 1) / k}$$" and not any(roots) and dpi == pdf2md.ZONE_DPI and readings == []
+    assert pdf2md.mended_note("glm-ocr", "", mended) == (
+        "formula read by glm-ocr put right: it left without parentheses a sum its slash divides, “k−1⁄k” in the PDF")
+    # Printed both ways, it is read again, then flagged as a wrong script.
+    both = "$$Q ^ {k - 1 / k} = u ^ {k - 1 / k}$$"
+    latex, losses, roots, mended, _ = pdf2md.best_reading(
+        lone, (90, 100, 400, 135), both, lambda *args: readings.append(args), (), ink)
+    assert latex == both and not any(mended) and len(readings) == len(pdf2md.REREAD_DPIS)
+    assert pdf2md.losses_note("glm-ocr", *losses, "", roots) == (
+        "formula read by glm-ocr may have a wrong script: it leaves without parentheses a sum its slash divides, “k−1⁄k” ×2 in the PDF")
+
+
+def test_the_formulas_of_a_table_a_page_or_a_scan_are_made_readable_too():
+    page = scripted_page(("NAME VALUE",), ("FLOW Q = x", "^{k−1}⁄k"))
+    answer = "| NAME | VALUE |\n|---|---|\n| FLOW | $Q = x ^ {k - 1 / k} + y ^ a ^ b$ |\n| LIMIT | $\\frac {c} {d$ |"
+    right = answer.replace("k - 1 / k", "(k - 1) / k").replace("y ^ a", "{y ^ a}").replace("{d", "{d}")
+    text, notes = pdf2md.settle_roots(page, tuple(page.rect), answer, "glm-ocr")
+    doubled, cut, summed = (
+        "formula read by glm-ocr put right, after “FLOW”: it gave a term a second exponent or index",
+        "formula read by glm-ocr may have lost terms or a line, after “LIMIT”: it lacks “}” to be whole",
+        "formula read by glm-ocr put right, after “FLOW”: it left without parentheses a sum its slash divides, “k−1⁄k” in the PDF")
+    assert notes == [doubled, cut, summed] and text == f"<!-- pdf2md: {cut}; check it against the PDF -->\n\n{right}"
+    # A scan has no text to look at: only what LaTeX refuses is known to be wrong.
+    text, notes = pdf2md.settle_roots(None, (), answer, "glm-ocr")
+    assert notes == [doubled, cut] and text.endswith(right.replace("(k - 1)", "k - 1"))
+
+
+def test_a_scan_read_by_a_model_shows_all_its_formulas(tmp_path):
+    scans(tmp_path / "scan.pdf", 1)
+    answer = "Speed:\n\n$$v ^ {a} ^ {b}$$\n\nThe flow $q$:\n\n$$q = \\sqrt {2 g$$"
+    report = pdf2md.convert(tmp_path / "scan.pdf", tmp_path / "out", ocr=lambda model, png: (answer, False), log=lambda message: None,
+                            models={"formulas": "glm-ocr", "scan": "glm-ocr"})
+    notes = [note for _, note in report.notes if note.startswith("formula")]
+    assert notes == ["formula read by glm-ocr put right, after “Speed:”: it gave a term a second exponent or index",
+                     "formula read by glm-ocr may have lost terms or a line, after “The flow”: it lacks “}” to be whole"]
+    assert read(tmp_path / "out")["0 - scan.md"].rstrip().endswith(
+        f"Speed:\n\n$${{v ^ {{a}}}} ^ {{b}}$$\n\nThe flow $q$:\n\n<!-- pdf2md: {notes[1]}; check it against the PDF -->\n\n$$q = \\sqrt {{2 g}}$$")
 
 
 def test_a_sentence_read_as_a_run_of_letters_comes_back_in_the_words_of_the_pdf():
