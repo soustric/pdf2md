@@ -5608,8 +5608,9 @@ def test_an_arrow_is_no_rule():
 
 
 def row_formulas(page, *box):
-    """The formulas read in a box of a page, from its characters and its strokes."""
-    rows = pdf2md.box_rows(pdf2md.raw_text_blocks(page), pymupdf.Rect(box), pdf2md.math_strokes(page))
+    """The formulas read in a box of a page, from its characters, its strokes and its accents."""
+    blocks = pdf2md.raw_text_blocks(page)
+    rows = pdf2md.box_rows(blocks, pymupdf.Rect(box), pdf2md.math_strokes(page), pdf2md.drawn_accents(page, blocks))
     return [pdf2md.latex_of(run) for _, atoms in rows for run in pdf2md.formula_runs(atoms)]
 
 
@@ -5664,6 +5665,443 @@ def test_a_bar_goes_with_its_letter_through_a_formula():
     # In a text whose font is not that of formulas, the bar alone makes one.
     set_text(page, set_barred(page, set_text(page, 72, 200, "the mean "), 200, "s", font="tiit"), 200, " there")
     assert row_formulas(page, 70, 188, 500, 204) == [r"\bar{s}"]
+
+
+# Combining marks, and their widths in thousandths of an em: a piece of a bar, TeX's arrow, a wide tilde, and what has none.
+# The last one is no accent: Word writes a row of it under a tall bracket.
+ACCENTS = {"\u0305": 140, "\u20d7": 500, "\u0303": 1220, "\u0307": 0, "\u0338": 0, "\u0301": 0, "\u034f": 0}
+
+
+def accent_font(page, name="Accents"):
+    """A font of `ACCENTS`, "cour", that draws nothing: only the place and the width of a glyph count."""
+    doc, font = page.parent, page.insert_font(fontname="cour")
+    glyph, table = doc.get_new_xref(), doc.get_new_xref()
+    for xref, stream in (glyph, b"0 0 d0"), (table, table_of({65 + k: sign for k, sign in enumerate(ACCENTS)}, digits=2)):
+        doc.update_object(xref, "<<>>")
+        doc.update_stream(xref, stream)
+    doc.update_object(font, f"<</Type/Font/Subtype/Type3/Name/{name}/FontBBox[0 0 1000 1000]/FontMatrix[.001 0 0 .001 0 0]/Resources<<>>"
+                            f"/FirstChar 65/LastChar {64 + len(ACCENTS)}/Widths[{' '.join(map(str, ACCENTS.values()))}]"
+                            f"/Encoding<</Differences[65{'/a' * len(ACCENTS)}]>>/CharProcs<</a {glyph} 0 R>>/ToUnicode {table} 0 R>>")
+
+
+def set_accent(page, sign, x, y, end=None, **options):
+    """Sets an accent of `ACCENTS` at (x, y); up to `end`, a row of pieces, the last of which goes back to end there."""
+    step, places = ACCENTS[sign] / 100, [x]
+    if end is not None:
+        places = [x + step * k for k in range(int((end - x) / step))] + [end - step]
+    for place in places:
+        page.insert_text((place, y), chr(65 + list(ACCENTS).index(sign)), fontname="cour", fontsize=10, **options)
+
+
+def accented_page():
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+    accent_font(page)
+    return page
+
+
+def test_an_accent_goes_to_the_letter_the_page_draws_it_over():
+    page = accented_page()
+    # Word sets the accent after its letter, a bar in pieces: "B̅̅̅̅̅" (LS-DYNA, theory manual, p. 74), the dot of a rate above.
+    x = set_text(page, 72, 100, "the tensor ")
+    end = set_text(page, x, 100, "B", font="MB")
+    set_accent(page, "\u0305", x, 98, end)
+    x = set_text(page, end, 100, " at the rate ")
+    end = set_text(page, x, 100, "ε", font="MI")
+    set_accent(page, "\u0305", x, 100, end)
+    set_accent(page, "\u0307", x + 4.5, 98)
+    set_text(page, end, 100, " there")
+    assert row_formulas(page, 70, 90, 500, 104) == [r"\bar{\mathbf{B}}", r"\dot{\bar{\varepsilon}}"]
+    # Two bars, one above the other (p. 294).
+    x = set_text(page, 72, 130, "or ")
+    end = set_text(page, x, 130, "χ", font="MI")
+    for y in (130, 128):
+        set_accent(page, "\u0305", x, y, end)
+    set_text(page, end, 130, " there")
+    assert row_formulas(page, 70, 120, 500, 134) == [r"\bar{\bar{\chi}}"]
+    # The dot comes after the index, or the prime, of its letter (LS-DYNA Vol. II, p. 1056).
+    x = set_text(page, 72, 160, "or ")
+    end = set_text(page, x, 160, "ε", font="MI")
+    after = set_text(page, end, 162, "0", 7, "MR")
+    set_accent(page, "\u0307", x + 4.5, 160)
+    x = set_text(page, after, 160, " and ")
+    end = set_text(page, x, 160, "w", font="MI")
+    after = set_text(page, end, 157, "k", 7, "MI")
+    set_accent(page, "\u0307", x + 6, 160)
+    set_text(page, after, 160, " there")
+    assert row_formulas(page, 70, 150, 500, 164) == [r"\dot{\varepsilon}_{0}", r"\dot{w}^{k}"]
+    # TeX draws it before its letter: MuPDF hangs the arrow on the letter before, or on the text (z-mat, p. 133).
+    x = set_text(page, 72, 190, "the normal ")
+    set_accent(page, "\u20d7", x + 0.5, 188)
+    end = set_text(page, x, 190, "n", font="MI") + 1
+    end = set_text(page, set_text(page, end, 190, "=", font="MR") + 1, 190, "u", font="MI")
+    after = set_text(page, end, 192, "N", 7, "MI")
+    set_accent(page, "\u20d7", after + 0.3, 190)
+    set_text(page, set_text(page, after, 190, "v", font="MI"), 190, " there")
+    assert row_formulas(page, 70, 180, 500, 194) == [r"\vec{n}=u_{N}\vec{v}"]
+    # Of two, it draws the highest first.
+    x = set_text(page, 72, 310, "the rate ")
+    set_accent(page, "\u0307", x + 6, 306)
+    set_accent(page, "\u0305", x, 308, x + 6.67)
+    set_text(page, set_text(page, x, 310, "w", font="MI"), 310, " there")
+    assert row_formulas(page, 70, 298, 500, 314) == [r"\dot{\bar{w}}"]
+    # A letter of the text's italic under an arrow is a variable, even against another: "F⃗ = ma⃗" (Adams, p. 246).
+    x = set_text(page, 72, 220, "the law ")
+    set_accent(page, "\u20d7", x + 1, 217)
+    x = set_text(page, set_text(page, x, 220, "F", font="MI") + 1, 220, "=", font="MR") + 1
+    x = set_text(page, x, 220, "m", font="tiit")
+    set_accent(page, "\u20d7", x, 220)
+    set_text(page, set_text(page, x, 220, "a", font="tiit"), 220, " there")
+    assert row_formulas(page, 70, 210, 500, 224) == [r"\vec{F}=m\vec{a}"]
+    # The stroke of "≠" is drawn before its "=" (z-mat, p. 84).
+    x = set_text(page, set_text(page, set_text(page, 72, 250, "where "), 250, "k", font="MI"), 250, "=", font="MR")
+    x = set_text(page, x, 250, "i", font="MI") + 2
+    set_accent(page, "\u0338", x, 250)
+    set_text(page, set_text(page, set_text(page, x, 250, "=", font="MR") + 2, 250, "j", font="MI"), 250, " there")
+    assert row_formulas(page, 70, 240, 500, 254) == [r"k=i\neq j"]
+    # What a gradient is that of: no letter, though it bears an accent as one (Adams, p. 213).
+    page.insert_font(fontname="nabla", fontbuffer=pymupdf.Font("cjk").buffer)
+    x = set_text(page, 72, 280, "the slope ")
+    set_accent(page, "\u20d7", x + 2.5, 280)
+    page.insert_text((x, 280), "∇", fontname="nabla", fontsize=10)
+    set_text(page, set_text(page, x + 10, 280, "p", font="MI"), 280, " there")
+    assert row_formulas(page, 70, 270, 500, 284) == [r"\vec{\nabla}p"]
+
+
+def test_an_accent_makes_a_formula_by_its_font_and_none_in_a_word():
+    # The letters of "F⃗ = ma⃗" are in the italic of the text, their arrows in a math font (Adams, p. 230).
+    for name, formulas in (("CMMI10", [r"\vec{F}=m\vec{a}"]), ("Accents", [])):
+        page = pymupdf.open().new_page()
+        math_fonts(page)
+        accent_font(page, name)
+        x = set_text(page, 72, 100, "the law ")
+        set_accent(page, "\u20d7", x + 1, 97)
+        x = set_text(page, set_text(page, set_text(page, x, 100, "F", font="tiit") + 1, 100, "=") + 1, 100, "m", font="tiit")
+        set_accent(page, "\u20d7", x, 100)
+        set_text(page, set_text(page, x, 100, "a", font="tiit"), 100, " there")
+        assert row_formulas(page, 70, 90, 500, 104) == formulas
+    # The accents of a language are no mathematics.
+    x = set_text(page, 72, 130, "the r")
+    set_accent(page, "\u0301", x + 4.5, 130)
+    x = set_text(page, x, 130, "esum")
+    set_accent(page, "\u0301", x + 4.5, 130)
+    set_text(page, set_text(page, x, 130, "e of "), 130, "x", font="MI")
+    assert row_formulas(page, 70, 120, 500, 134) == ["x"]
+
+
+def test_a_wide_accent_is_that_of_all_it_covers():
+    page = accented_page()
+
+    def scripted_letter(x, y, letter, below="", above=""):
+        """A letter with an index and an exponent one under the other. Returns the end of the widest."""
+        end = set_text(page, x, y, letter, font="MI")
+        return max([end] + [set_text(page, end, y + shift, script, 7, "MI")
+                            for script, shift in ((below, 2), (above, -5)) if script])
+
+    # "U_s" under one bar, its exponent beside it (LS-DYNA Vol. I, p. 4258), or under it too, though set higher (Vol. II, p. 2112).
+    x = set_text(page, 72, 100, "the force ")
+    end = scripted_letter(x, 100, "U", "s")
+    set_accent(page, "\u0305", x, 97, end)
+    x = set_text(page, set_text(page, end, 96, "k", 7, "MI"), 100, " and ")
+    end = scripted_letter(x, 100, "λ", "A", "e")
+    set_accent(page, "\u0305", x, 97, end)
+    set_text(page, end, 100, " there")
+    assert row_formulas(page, 70, 88, 500, 104) == [r"\overline{U_{s}}^{k}", r"\overline{\lambda_{A}^{e}}"]
+    # A dot above the bar is that of the whole, one below it that of its letter (Vol. II, p. 2213 and 2143).
+    x = set_text(page, 72, 130, "the rate ")
+    end = set_text(page, x, 130, "ab", font="MI")
+    set_accent(page, "\u0305", x, 128, end)
+    set_accent(page, "\u0307", x + 5, 126)
+    x = set_text(page, end, 130, " and ")
+    end = set_text(page, x, 130, "ab", font="MI")
+    set_accent(page, "\u0307", x + 5.5, 130)
+    set_accent(page, "\u0305", x, 128, end)
+    set_text(page, end, 130, " there")
+    assert row_formulas(page, 70, 118, 500, 134) == [r"\dot{\overline{ab}}", r"\overline{\dot{a}b}"]
+    # A tilde over a name in the font of the text (p. 1998).
+    x = set_text(page, set_text(page, set_text(page, 72, 160, "where "), 160, "k", font="MI"), 160, " is set to ")
+    end = set_text(page, x, 160, "FT")
+    set_accent(page, "\u0303", x, 158)
+    set_text(page, end, 160, " there")
+    assert row_formulas(page, 70, 148, 500, 164) == ["k", r"\widetilde{\mathrm{FT}}"]
+    # One wider than its letter is no less that of the letter it is centred on.
+    x = set_text(page, 72, 280, "the mean ")
+    set_accent(page, "\u0303", x + (6.67 - 12.2) / 2, 278)
+    x = set_text(page, set_text(page, set_text(page, x, 280, "wi", font="MI"), 280, " and "), 280, "i", font="MI")
+    set_accent(page, "\u0303", x + (6.67 - 12.2) / 2, 278)
+    set_text(page, set_text(page, x, 280, "w", font="MI"), 280, " there")
+    assert row_formulas(page, 70, 268, 500, 284) == [r"\tilde{w}i", r"i\tilde{w}"]
+    # An arrow over a letter and its dot, or under the dot (Adams, p. 140 and 74), and a bar over a wide letter and its dot.
+    dot = pymupdf.Font("tiro").glyph_bbox(ord("˙")) * 10
+    x = set_text(page, 72, 190, "the spin ")
+    end = set_text(page, x, 190, "θ", font="MI")
+    set_text(page, (x + end - dot.x0 - dot.x1) / 2, 186, "˙", font="MR")
+    set_accent(page, "\u20d7", x, 183.7)
+    x = set_text(page, end, 190, " and ")
+    end = set_text(page, x, 190, "H", font="MI")
+    set_accent(page, "\u20d7", x + 1.2, 187.7)
+    set_text(page, (x + end - dot.x0 - dot.x1) / 2, 185.1, "˙", font="MR")
+    x = set_text(page, end, 190, " or ")
+    end = set_text(page, x, 190, "M", font="MI")
+    set_text(page, (x + end - dot.x0 - dot.x1) / 2, 186, "˙", font="MR")
+    set_accent(page, "\u0305", x, 185, end)
+    set_text(page, end, 190, " there")
+    assert row_formulas(page, 70, 176, 500, 194) == [r"\vec{\dot{\theta}}", r"\dot{\vec{H}}", r"\bar{\dot{M}}"]
+    # An arrow that reaches the index of a narrow letter is that of the letter. A bar has the pieces it takes.
+    x = set_text(page, 72, 220, "the normal ")
+    end = scripted_letter(x, 220, "t", "i")
+    set_accent(page, "\u20d7", x - 0.7, 218)
+    x = set_text(page, end, 220, " and ")
+    end = set_text(page, x, 220, "ij", font="MI")
+    set_accent(page, "\u0305", x, 218, end)
+    set_text(page, end, 220, " there")
+    assert row_formulas(page, 70, 208, 500, 224) == [r"\vec{t}_{i}", r"\overline{ij}"]
+    # No formula says a bar over a part of what another covers.
+    x = set_text(page, 72, 250, "the mean ")
+    end = set_text(page, x, 250, "abc", font="MI")
+    set_accent(page, "\u0305", x + 5, 248, end)
+    set_accent(page, "\u0305", x, 246, end)
+    set_text(page, end, 250, " there")
+    assert row_formulas(page, 70, 238, 500, 254) == [None]
+
+
+def test_an_accent_is_that_of_no_letter_beside_it():
+    page = accented_page()
+    # Over the bracket of "ε(w)" (Ressa 2023, p. 49), which no formula says: it stays text.
+    x = set_text(page, 72, 100, "the rate ")
+    x = set_text(page, x, 100, "ε", font="MI")
+    end = set_text(page, x, 100, "(", font="MR")
+    set_text(page, end, 100, "w", font="MI")
+    set_accent(page, "\u0307", (x + end) / 2 + 3, 100)
+    x = set_text(page, set_text(page, end + 6.67, 100, ")", font="MR"), 100, " there")
+    assert row_formulas(page, 70, 90, 500, 104) == []
+    # A bar alone, on its line above another (LS-DYNA Vol. I, p. 2857).
+    set_accent(page, "\u0305", 80, 130, 90)
+    x = set_text(page, 72, 139, "or ")
+    set_text(page, set_text(page, x, 139, "H", font="MI"), 139, " there")
+    assert row_formulas(page, 70, 120, 500, 143) == ["H"]
+    # Nearer to the index than to its letter, which it is as large as, or to a sign (Vol. II, p. 2113 and 777).
+    x = set_text(page, 72, 170, "the rate ")
+    end = set_text(page, x, 170, "ε", font="MI")
+    after = set_text(page, end, 172, "A", 7, "MI")
+    set_accent(page, "\u0307", x + 7.5, 170)
+    x = set_text(page, after, 170, " and ")
+    end = set_text(page, x, 170, "ε", font="MI")
+    after = set_text(page, end, 170, "*", font="MR")
+    set_accent(page, "\u0307", x + 7.5, 170)
+    set_text(page, after, 170, " there")
+    assert row_formulas(page, 70, 160, 500, 174) == [r"\dot{\varepsilon}_{A}", r"\dot{\varepsilon}*"]
+    # The arrow of an index is none of the accents of the next line (Vol. II, p. 212, Peterson, p. 460).
+    end = set_text(page, 72, 200, "of the gradient ")
+    for gap in (0, 1.5):
+        end = set_text(page, end, 200, "J", font="MI")
+        for sign, font in (("s", "MI"), ("→", "MR"), ("t", "MI")):
+            end = set_text(page, end, 202.6, sign, 7, font) + gap
+        end = set_text(page, end, 200, " there ")
+    set_text(page, 72, 212.2, "between the configuration at both ends of it")
+    assert row_formulas(page, 70, 190, 500, 216) == [r"J_{s\to t}"] * 2
+    # That of a vector may come close after an exponent as high as it, or after another (University Physics, p. 196), and a dot
+    # touch an exponent.
+    end = set_text(page, set_text(page, set_text(page, 72, 240, "where "), 240, "ω", font="MI"), 235.3, "2", 8, "MR")
+    set_text(page, end + 4.3, 235.3, "→", font="MB")
+    x = set_text(page, set_text(page, end + 4.7, 240, "r", font="MB"), 240, " and ")
+    for letter in "DD":
+        set_text(page, x, 234, "→", font="MB")
+        x = set_text(page, x, 240, letter, font="MB")
+    x = set_text(page, set_text(page, set_text(page, x, 240, " or "), 240, "w", font="MI"), 236, "2", 7, "MR")
+    set_text(page, x, 236, "˙", font="MR")
+    set_text(page, set_text(page, x, 240, "r", font="MI"), 240, " there")
+    assert row_formulas(page, 70, 228, 500, 244) == [r"\omega^{2}\ \vec{\mathbf{r}}", r"\vec{\mathbf{D}}\vec{\mathbf{D}}",
+                                                     r"w^{2}\dot{r}"]
+
+
+def test_the_accents_that_are_moved_or_dropped_are_found_in_the_trace():
+    def accents(draw):
+        """The accents of a page of "w" and "y" side by side, at 200: [(how many characters tell each, what it stands over)]."""
+        page = accented_page()
+        draw(page)
+        blocks = pdf2md.raw_text_blocks(page)
+        letters = {(b, l, s, i): char["c"] for b, block in enumerate(blocks) for l, line in enumerate(block["lines"])
+                   for s, span in enumerate(line["spans"]) for i, char in enumerate(span["chars"])}
+        return [(len(marks), "".join(letters[place] for place in under))
+                for _, marks, under in pdf2md.drawn_accents(page, blocks)]
+
+    def letters(page, gap=0.0):
+        return set_text(page, set_text(page, 100, 200, "w", font="MI") + gap, 200, "y", font="MI")
+
+    # An accent that ends a line is dropped by PyMuPDF: "J" lost the arrow drawn before it (z-mat, p. 132).
+    def last(page):
+        letters(page)
+        set_accent(page, "\u0307", 106.3, 200)
+
+    assert accents(last) == [(0, "w")]
+
+    # A mark of another kind is no accent, and MuPDF sets the next one as if it were not there.
+    def marked(page):
+        end = letters(page)
+        set_accent(page, "\u034f", 104, 200)
+        set_accent(page, "\u0307", 106.3, 200)
+        set_text(page, end, 200, " there")
+
+    assert accents(marked) == [(1, "w")]
+
+    # Of two dots after their letters, MuPDF sets the first where the second is, which it drops as the same: one character
+    # tells both.
+    def after(page):
+        end = letters(page)
+        set_accent(page, "\u0307", 106.3, 200)
+        set_accent(page, "\u0307", end, 200)
+        set_text(page, end, 200, " there")
+        assert page.get_text().count("\u0307") == 2 and sum(char["c"] == "\u0307" for block in pdf2md.raw_text_blocks(page)
+                                                            for line in block["lines"] for span in line["spans"]
+                                                            for char in span["chars"]) == 1
+
+    assert accents(after) == [(1, "w"), (1, "y")]
+
+    # Two bars at one height, one for each letter, or one for both, which goes on over the space after them.
+    def bars(page):
+        end = letters(page, gap=2)
+        set_accent(page, "\u0305", 100, 198, 106.67)
+        set_accent(page, "\u0305", 108.67, 198, end)
+        set_text(page, end, 200, " there")
+
+    def bar(page):
+        end = letters(page)
+        set_accent(page, "\u0305", 100, 198, end + 1.5)
+        set_text(page, end, 200, " there")
+
+    assert [under for _, under in accents(bars)] == ["w", "y"] and [under for _, under in accents(bar)] == ["wy"]
+
+    # Each drawn after its letter, two bars that touch are two (LS-DYNA, theory manual, p. 183).
+    def touching(page):
+        x = 100
+        for letter in "wy":
+            end = set_text(page, x, 200, letter, font="MI")
+            set_accent(page, "\u0305", x, 198, end)
+            x = end
+        set_text(page, x, 200, " there")
+
+    assert [under for _, under in accents(touching)] == ["w", "y"]
+
+    # So are a bar and a dot of one letter, though at one height, and the dot of a letter and the arrow of the next, that
+    # MuPDF sets at the same place.
+    def pair(page):
+        end = letters(page)
+        set_accent(page, "\u0305", 100, 198, 106.67)
+        set_accent(page, "\u0307", 106.3, 198)
+        set_text(page, end, 200, " there")
+
+    def between(page):
+        x = set_text(page, 100, 200, "w", font="MI")
+        set_accent(page, "\u0307", 106.3, 200)
+        set_accent(page, "\u20d7", x, 198)
+        set_text(page, x, 200, "y", font="MI")
+
+    assert [under for _, under in accents(pair)] == ["w", "w"] and accents(between) == [(1, "w"), (1, "y")]
+
+    # An accent that opens a line of MuPDF's, first of the page or after a drawing, keeps its place.
+    def first(page):
+        set_accent(page, "\u20d7", 101, 200)
+        letters(page)
+
+    def drawn_after(page):
+        set_text(page, 100, 100, "Text")
+        page.insert_image((100, 110, 120, 130), pixmap=pymupdf.Pixmap(pymupdf.csGRAY, (0, 0, 8, 8), 0))
+        first(page)
+
+    assert accents(first) == accents(drawn_after) == [(1, "w")]
+
+    # A text struck twice, to look bold, has one accent: MuPDF drops the second.
+    def twice(page):
+        for shift in (0, 0.3):
+            set_text(page, 100 + shift, 200 + shift, "w", font="MI")
+            set_accent(page, "\u0307", 106.3 + shift, 200 + shift)
+            set_text(page, 107 + shift, 200 + shift, " there")
+
+    assert accents(twice) == [(1, "w")]
+
+    # One under the letters is that of none.
+    def under(page):
+        set_accent(page, "\u20d7", 101, 204.5)
+        letters(page)
+
+    assert accents(under) == [(1, "")]
+
+    # A stroke goes with a sign that it crosses, not with a letter.
+    def stroke(page):
+        set_accent(page, "\u0338", 100, 200)
+        letters(page)
+
+    assert accents(stroke) == [(1, "")]
+
+    # Text set upwards has no accent here, and is under none.
+    def upwards(page):
+        last(page)
+        set_accent(page, "\u0307", 110.5, 198, rotate=90)
+
+    def over_upwards(page):
+        set_accent(page, "\u20d7", 101, 200)
+        page.insert_text((106, 203), "w", fontname="MI", fontsize=10, rotate=90)
+
+    assert accents(upwards) == [(0, "w")] and accents(over_upwards) == [(0, "")]
+
+    # A turned page is traced as it was before it was turned.
+    def turned(page):
+        last(page)
+        page.set_rotation(90)
+
+    assert accents(turned) == []
+
+
+def test_an_accent_follows_its_letter_where_no_formula_is_written_too(tmp_path):
+    page = accented_page()
+    set_text(page, 72, 100, "The element has one point, and its strain is the mean over the whole of its volume.")
+    x = set_text(page, 72, 114, "It uses the tensor ")
+    end = set_text(page, x, 114, "B", font="MB")
+    set_accent(page, "\u0305", x, 112, end)
+    x = set_text(page, end, 114, " in each of them, with a gas at ")
+    end = set_text(page, x, 114, "T", font="MI")
+    set_accent(page, "\u0305", x, 112, end)
+    set_accent(page, "\u0307", x + 5, 110)
+    set_text(page, set_text(page, end, 114, "_gas", font="MI"), 114, " inside.")  # no formula says "_"
+    x = set_text(page, 72, 128, "The normal of a face is ")
+    set_accent(page, "\u20d7", x + 0.5, 126)
+    x = set_text(page, set_text(page, x, 128, "n", font="MI") + 1, 128, "=", font="MR") + 1
+    set_accent(page, "\u20d7", x + 0.5, 126)
+    x = set_text(page, set_text(page, x, 128, "u", font="MI"), 128, ", and its traction ")
+    set_accent(page, "\u20d7", x - 0.8, 126)
+    set_text(page, set_text(page, x, 128, "t_n", font="MI"), 128, " on the other side.")
+
+    def note():
+        page.parent.save(tmp_path / "mesh.pdf")
+        pdf2md.convert(tmp_path / "mesh.pdf", tmp_path / "out", ocr=None, log=lambda message: None, overwrite=True)
+        return read(tmp_path / "out")["0 - mesh.md"]
+
+    assert ("It uses the tensor $\\bar{\\mathbf{B}}$ in each of them, with a gas at _T\u0305\u0307_gas_ inside. The normal of a face is "
+            "$\\vec{n}=\\vec{u}$, and its traction _t\u20d7_n_ on the other side.") in note()
+    # On a page without a font of formulas, whose paragraphs are otherwise as they were.
+    page = pymupdf.open().new_page()
+    accent_font(page)
+    set_text(page, 72, 100, "The element has one point, and its strain is the mean over the whole of its volume.")
+    x = set_text(page, 72, 114, "It costs $5, for a normal ")
+    set_accent(page, "\u20d7", x + 0.5, 112)
+    x = set_text(page, set_text(page, x, 114, "n", font="tiit"), 114, " and two faces where ") + 2
+    x = set_text(page, x, 114, "i ", font="tiit")
+    set_accent(page, "\u0338", x, 114)
+    set_text(page, set_text(page, set_text(page, x, 114, "= ", font="tiro"), 114, "j", font="tiit"), 114, " in all.")
+    assert "It costs $5, for a normal _n\u20d7_ and two faces where _i_ ≠ _j_ in all." in note()
+    # One that opens a paragraph leaves the end of the one before, where MuPDF sets it. Over two letters, it follows both; over
+    # nothing, it stays.
+    blocks = [{"lines": [{"spans": [{"chars": [{"c": c} for c in chars]}]}]} for chars in ("n\u20d7", "ab")]
+    before, after = ([(b, 0, 0, 0), (b, 0, 0, 1)] for b in (0, 1))
+    assert [pdf2md.accented_text(blocks, [("\u20d7", before[1:], after)], set(places)) for places in (before, after)] == [
+        {before[1]: ""}, {after[1]: "b\u20d7"}]
+    assert pdf2md.accented_text(blocks, [("\u20d7", before[1:], [])], set(before)) == {}
+
+
+def test_a_row_of_bars_is_one_and_a_stroke_goes_through_its_sign_in_a_table_too():
+    # LS-DYNA Vol. II, p. 1003, Adams, p. 56, z-mat, p. 84.
+    assert pdf2md.mended("|σ\u0305\u0305\u0305\u0305 or E\u0304|_ω\u0338_ =0|i = \u0338 j|", {}, []) == "|σ\u0305 or E\u0304|_ω_ ≠0|i ≠  j|"
 
 
 def test_a_reading_that_loses_a_drawn_bar_is_seen():

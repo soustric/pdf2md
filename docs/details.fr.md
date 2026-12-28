@@ -53,13 +53,17 @@ et ce que contient le compte rendu.
   l'exposant d'un exposant, qui se tient à mi-chemin de la ligne du dessus, reste sur sa
   ligne. Une lettre garde son indice et son exposant quand ils sont l'un au-dessus de l'autre
   (`$S_{ij}^{n+1}$`), et l'indice que Word glisse sous une lettre penchée (`$\sigma_{y}$`).
-  Un indice ou un exposant continue après son propre indice (`$e^{-c|v_{r}|}$`), et l'accent que Word
-  place après un indice est celui de la lettre (`$\dot{\varepsilon}_{0}$`). La barre d'une lettre est souvent
-  un trait qu'aucun caractère ne donne : elle est lue avec ce qu'elle couvre (`$\bar{\varepsilon}_{p}$`,
-  `$\overline{\sigma_{h}}$`), et les lettres qui l'entourent la distinguent du trait d'une fraction. Dans un
-  titre ou un tableau, où la lecture directe barre la lettre (« ~~σ~~ »), elle est écrite au-dessus :
-  « σ̄ ». Une fraction penchée, « 1⁄2 », va d'un bloc avec son indice ou son exposant
-  (`$\varepsilon^{n+1/2}$`). Un nombre ou une lettre grecque seuls restent du texte, un signe dollar du
+  Un indice ou un exposant continue après son propre indice (`$e^{-c|v_{r}|}$`). Un accent est celui
+  de ce que la page en couvre, une lettre ou plusieurs (`$\widehat{\mathbf{x}'}$`), où que le texte du
+  PDF le place : TeX écrit la flèche de `$\vec{n}$` avant la lettre, Word le point de
+  `$\dot{\varepsilon}_{0}$` après l'indice, et une barre large est une suite de morceaux qui vient après
+  tout ce qu'elle couvre. Là où aucune formule ne peut être écrite, chaque accent suit sa lettre :
+  « T̅gas ». Le trait que TeX tire à travers le « = » de « ≠ » lui revient, dans un tableau aussi. La
+  barre d'une lettre est souvent un trait qu'aucun caractère ne donne : elle est lue avec ce qu'elle
+  couvre (`$\bar{\varepsilon}_{p}$`, `$\overline{\sigma_{h}}$`), et les lettres qui l'entourent la distinguent du
+  trait d'une fraction. Dans un titre ou un tableau, où la lecture directe barre la lettre (« ~~σ~~ »), elle
+  est écrite au-dessus : « σ̄ ». Une fraction penchée, « 1⁄2 », va d'un bloc avec son indice ou son
+  exposant (`$\varepsilon^{n+1/2}$`). Un nombre ou une lettre grecque seuls restent du texte, un signe dollar du
   texte est échappé (`\$5`), et une formule qui laisserait dans le texte un de ses caractères, dont une
   fraction en a perdu un au profit d'une autre formule, ou dont une barre ne couvre qu'une partie d'un
   indice, reste du texte, telle que le PDF la donne.
@@ -338,6 +342,8 @@ manquante : relisez en regard du PDF les pages lues par un modèle.
 - Un trait dessiné au-dessus d'un mot de quatre lettres ou plus, ou plus long que six fois la taille des
   lettres qu'il couvre, est pris pour un filet de la mise en page, pas pour une barre. La flèche d'un
   vecteur dessinée avec des traits est perdue, sans avertissement.
+- Dans un titre ou un tableau, un accent reste où le texte du PDF le place, et PyMuPDF abandonne celui qui
+  est écrit seul en fin de ligne.
 - Rien ne contrôle où s'arrête une racine sur un scan, ni quand son signe est tapé sans barre
   (« √3 »). Dans une formule lue seule, deux racines fausses ne sont pas vues quand l'une laisse
   dehors les lettres mêmes que l'autre prend en trop. Dans un tableau, ou sur une page lue entière,

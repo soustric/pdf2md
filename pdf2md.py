@@ -50,7 +50,7 @@ import urllib.request
 
 import pymupdf
 
-__version__ = "0.9.74"
+__version__ = "0.9.75"
 
 MAX_DPI = 600
 MIN_CHARS = 20  # below this, and under a large image, the page is taken for a scan
@@ -2601,6 +2601,8 @@ MATH_ACCENTS = {"→": r"\vec", "⃗": r"\vec", "^": r"\hat", "ˆ": r"\hat", "�
 MATH_COMBINING = {"̅": r"\bar", "̄": r"\bar", "̇": r"\dot", "̈": r"\ddot", "̂": r"\hat",
                   "̃": r"\tilde", "⃗": r"\vec", "̆": r"\breve", "̌": r"\check",
                   "́": r"\acute", "̀": r"\grave"}
+WIDE_ACCENTS = {r"\bar": r"\overline", r"\hat": r"\widehat", r"\tilde": r"\widetilde", r"\vec": r"\overrightarrow"}
+NOT_SIGN = "\u0338"  # the stroke TeX draws through the "=" of "≠"
 TEX_GREEK = {"α": "alpha", "β": "beta", "γ": "gamma", "δ": "delta", "ε": "varepsilon", "ϵ": "epsilon",
              "ζ": "zeta", "η": "eta", "θ": "theta", "ϑ": "vartheta", "ι": "iota", "κ": "kappa",
              "λ": "lambda", "μ": "mu", "ν": "nu", "ξ": "xi", "π": "pi", "ρ": "rho", "σ": "sigma",
@@ -2648,7 +2650,8 @@ INLINE_CLASSES = ("text", "caption", "footnote", "list-item")
 
 class Glyph:
     """A character of the page, as `extractRAWDICT` gives it, with what the formulas need of its span."""
-    __slots__ = ("c", "x0", "y0", "x1", "y1", "oy", "size", "bold", "italic", "math", "key", "pieces", "after", "bar")
+    __slots__ = ("c", "x0", "y0", "x1", "y1", "oy", "size", "bold", "italic", "math", "key", "pieces", "after", "bar",
+                 "accents")
 
     def __init__(self, char, span, key, after=""):
         self.c = char["c"]
@@ -2662,7 +2665,8 @@ class Glyph:
         self.key = key  # (block, line, span, char): where to take it out of the page
         self.pieces = ()  # the other pieces of a tall delimiter
         self.after = after  # the next character of its span
-        self.bar = None  # the bar drawn over it: (its height, how many glyphs it covers, its ends)
+        self.bar = None  # what is drawn over it and others: (its height, how many glyphs it covers, its ends, commands)
+        self.accents = ()  # the commands of the accents hung on it; None for an accent that stands over nothing
 
     @property
     def xc(self):
@@ -2757,6 +2761,92 @@ def math_strokes(pdf_page):
     return [rule for rule in rules if not (points and is_arrow(*rule))], steep
 
 
+def traced_accents(pdf_page):
+    """The combining accents of the page's horizontal text, the pieces of a bar made one:
+    [[sign, end of the character drawn before it, x, y, x0, x1, size, how many pieces]]."""
+    accents, pen = [], None
+    for span in pdf_page.get_texttrace():
+        for code, _, (x, y), (x0, _, x1, _) in span["chars"]:
+            sign = chr(code)
+            if unicodedata.category(sign) != "Mn":
+                pen = x1, y
+            elif (accents and accents[-1][:2] == [sign, pen] and abs(accents[-1][3] - y) < 0.1
+                    and x0 - accents[-1][5] < 0.1 * span["size"]):
+                accents[-1][5] = x1
+                accents[-1][7] += 1
+            elif (sign in MATH_COMBINING or sign == NOT_SIGN) and abs(span["dir"][0] - 1) < 1e-3:
+                accents.append([sign, pen, x, y, x0, x1, span["size"], 1])
+    return accents
+
+
+def drawn_accents(pdf_page, blocks):
+    """The combining accents of raw blocks and what the page draws each over, from the letters up:
+    [(sign, places of its characters, places of what it covers)], a place being (block, line, span, character).
+
+    MuPDF sets such a character at the end of the one drawn before it, whatever its place, and PyMuPDF drops those that end
+    a line. But TeX draws the arrow of a vector before its letter, Word the dot of "ε̇₀" after its index, and a bar in pieces
+    over all it covers. Only the trace of the page says where they stand.
+    """
+    traced = [] if pdf_page.rotation else traced_accents(pdf_page)  # a turned page is traced as it was before
+    if not traced:
+        return []
+    chars = [((b, l, s, i), char, span["size"]) for b, block in enumerate(blocks) for l, line in enumerate(block["lines"])
+             if abs(line["dir"][0] - 1) < 1e-3 for s, span in enumerate(line["spans"]) for i, char in enumerate(span["chars"])]
+    marks = [(place, char["c"], char["origin"]) for place, char, _ in chars
+             if char["c"] in MATH_COMBINING or char["c"] == NOT_SIGN]
+    inked = sorted((char["origin"][1], char["bbox"][0], char["bbox"][2], char["c"], size, place) for place, char, size in chars
+                   if char["c"].strip() and unicodedata.category(char["c"]) != "Mn")
+
+    def covered(sign, x, y, x0, x1, size, pieces):
+        """The places of what an accent stands over, left to right."""
+        rows = bisect.bisect_left(inked, (y - 0.3 * size,)), bisect.bisect_left(inked, (y + 0.8 * size,))
+        # Above the accent, an exponent may be under it, and another accent is over it.
+        near = sorted((a, b, c, high, place) for level, a, b, c, high, place in inked[slice(*rows)]
+                      if level > y - 0.1 or c not in MATH_ACCENTS)
+        if sign == NOT_SIGN:
+            return [place for a, _, c, _, place in near
+                    if abs(a - x) < 0.1 * size and len(unicodedata.normalize("NFC", c + sign)) == 1]
+        under = [item for item in near if x0 <= (item[0] + item[1]) / 2 <= x1]
+        # An arrow of TeX's, half an em wide, may reach the index of a narrow letter: it is that of a letter, and of its dot.
+        most = 1 + sum(item[2] in MATH_ACCENTS for item in under) if pieces == 1 and x1 - x0 < 0.6 * size else len(under)
+        if (1 < len(under) <= most and abs(under[0][0] - x0) < 0.2 * size
+                and abs(max(item[1] for item in under) - x1) < 0.2 * size):
+            return [item[-1] for item in under]
+        # One letter, then: the ink of an accent without a width is left of its origin.
+        middle = (x0 + x1) / 2 if x1 - x0 > 0.1 else x - 0.3 * size
+        letters = [(abs((a + b) / 2 - middle), place) for a, b, c, high, place in near
+                   if high >= SCRIPT_SIZE * size and (c.isalnum() or c == "∇")]
+        return [place for off, place in [min(letters)] if off < 0.35 * size] if letters else []
+
+    found = []
+    for sign, pen, x, y, x0, x1, size, pieces in sorted(traced, key=lambda accent: -accent[3]):
+        # One that opens a line of MuPDF's keeps its own place.
+        own = [place for place, c, (a, b) in marks
+               if c == sign and any(abs(a - left) + abs(b - level) < 0.1 for left, level in (pen or (x, y), (x, y)))]
+        letters = covered(sign, x, y, x0, x1, size, pieces)
+        # A text struck twice, to look bold, has one accent: two bars, "χ̅̅", stand further apart.
+        twin = next((other for other in found if (other[0], other[2]) == (sign, letters) and other[3] - y < 0.1 * size), None)
+        if twin:
+            twin[1].extend(own)
+        else:
+            found.append((sign, own, letters, y))
+    return [accent[:3] for accent in found]
+
+
+def accented_text(blocks, accents, places):
+    """What the accents change in the text of raw blocks, at `places`: {place: text}. A letter is followed by its accents, "u⃗"
+    for the "⃗u" of MuPDF, and an accent is no more where MuPDF set it, be it at the end of the paragraph before."""
+    told = {}
+    for sign, marks, letters in accents:
+        if not letters:
+            continue
+        told.update((place, "") for place in marks if place in places)
+        if letters[-1] in places:
+            b, l, s, i = letters[-1]
+            told[letters[-1]] = told.get(letters[-1], blocks[b]["lines"][l]["spans"][s]["chars"][i]["c"]) + sign
+    return told
+
+
 def box_glyphs(blocks, rect):
     """The glyphs and the spaces of the raw blocks that the renderer puts in `rect`; horizontal text only.
 
@@ -2803,6 +2893,38 @@ def stack_pieces(glyphs):
         lead.oy = max(g.oy for g in stack)
         leads.append(lead)
     return [g for g in glyphs if g.c not in MATH_PIECES] + leads
+
+
+def hang_accents(glyphs, accents):
+    """The glyphs less the `accents` that the page draws over others (`drawn_accents`), hung on them: on a letter, or on all
+    that a wide one covers. One that stands over nothing stays, and no formula is made of it."""
+    own, groups = {g.key: g for g in glyphs}, []
+    for sign, marks, letters in accents:
+        if not letters:
+            for place in marks:
+                if place in own:
+                    own[place].accents = None
+            continue
+        for place in marks:
+            own.pop(place, None)
+        under = [own[place] for place in letters if place in own]
+        if not under:
+            continue
+        command = MATH_COMBINING.get(sign)
+        group = next((group for group in groups if any(g in group[0] for g in under)), None)
+        if command is None:
+            under[0].c = unicodedata.normalize("NFC", under[0].c + sign)
+        elif group:  # above the accent of several letters, it is that of them all, and no formula says it is that of others too
+            group[1] = group[1] + (command,) if set(under) <= set(group[0]) else (None,)
+        elif len(under) > 1:
+            single = sum(g.c not in MATH_ACCENTS for g in under) == 1  # a letter and its dot
+            groups.append([under, (command if single else WIDE_ACCENTS.get(command),)])
+        else:
+            under[0].accents += (command,)
+    for under, commands in groups:
+        for g in under:
+            g.bar = None, len(under), under[0].x0, under[-1].x1, commands
+    return list(own.values())
 
 
 def common_size(glyphs):
@@ -2966,7 +3088,7 @@ def over_bar(accent, letter):
     away from where the accent of a letter is looked for."""
     if letter.bar is None or letter.bar[1] > 1:
         return False
-    y, _, x0, x1 = letter.bar
+    y, _, x0, x1, _ = letter.bar
     reach = 0.1 * letter.size
     return -reach < y - accent.y1 < 3 * reach and x0 - reach < accent.xc < x1 + reach
 
@@ -2976,7 +3098,7 @@ def find_accents(glyphs, used):
     marks = {}
     bases = [g for g in glyphs if g not in used and (g.c.isalnum() or g.c in TEX_GREEK)]
     for g in glyphs:
-        if g in used or g.c not in MATH_COMBINING:
+        if g in used or g.c not in MATH_COMBINING or g.accents is None:
             continue
         before = [b for b in bases if b not in marks and (over_bar(g, b) or abs(b.oy - g.oy) < 0.2 * b.size
                                                           and b.x0 < g.x0 + 0.01 and g.x0 - b.x1 < 0.3 * b.size)]
@@ -2991,6 +3113,8 @@ def find_accents(glyphs, used):
             continue
         if g.c in "−-–" and g.after.isalnum():
             continue  # the minus of a script, "−1" above an index (LS-DYNA manuals)
+        if g.c == "→" and any(h.c.isalnum() and abs(h.oy - g.oy) < 0.1 and abs(g.x0 - h.x1) < 0.3 * g.size for h in glyphs):
+            continue  # the arrow of an index, "s→t", above a letter of the next line (LS-DYNA Vol. II, p. 212)
         under = [b for b in bases if b is not g and b not in marks and (over_bar(g, b) or 0.35 * b.size < b.oy - g.oy < 1.0 * b.size
                  and min(b.x1, g.x1) - max(b.x0, g.x0) >= 0.5 * min(g.x1 - g.x0, b.x1 - b.x0)
                  and not lowered_after(b, glyphs))]
@@ -3025,7 +3149,7 @@ def under_bars(atoms):
             out += group
             continue
         whole, last = Atom("bar", x0=group[0].x0, x1=group[-1].x1), group[-1]
-        whole.size = max(atom.size for atom in group)
+        whole.size, whole.accents = max(atom.size for atom in group), bar[4]
         for side in ("sub", "sup"):
             script = getattr(last, side)
             if script and not any(g.bar == bar for atom in script for g in atom.glyphs()):
@@ -3046,8 +3170,7 @@ def row_atoms(glyphs, structures, marks, baseline, main, scripts=None):
     atoms = list(structures)
     for g in glyphs:
         atom = Atom("glyph", g)
-        if g.bar and g.bar[1] == 1:
-            atom.accents = (r"\bar",)
+        atom.accents = ((r"\bar",) if g.bar and g.bar[1] == 1 else ()) + (g.accents or ())
         if g in marks:
             atom.accents += (MATH_ACCENTS.get(marks[g].c) or MATH_COMBINING[marks[g].c],)
             atom.accent_glyph = marks[g]
@@ -3208,11 +3331,12 @@ def scripts_of(glyphs, spaces=(), marks=None):
     return base
 
 
-def box_rows(blocks, rect, strokes):
+def box_rows(blocks, rect, strokes, accents=()):
     """The rows of a layout box that holds mathematics: [(baseline, atoms)], spaces as atoms."""
     rules, steep = strokes
     glyphs, spaces = box_glyphs(blocks, rect)
-    glyphs = stack_pieces(glyphs)
+    maths = any(g.math for g in glyphs)
+    glyphs = hang_accents(stack_pieces(glyphs), accents)
     used = set()
     near = [r for r in rules if rect.y0 - 2 <= r[0] <= rect.y1 + 2 and r[1] >= rect.x0 - 2 and r[2] <= rect.x1 + 2]
     high = rect + (-2, -5, 2, 2)  # a bar stands over the letters the box is drawn around
@@ -3223,8 +3347,8 @@ def box_rows(blocks, rect, strokes):
             near = [r for r in near if r not in bar]
             for i in covered:
                 if marks[i][0] in own:
-                    own[marks[i][0]].bar = (bar[0][0], len(covered), *bar[0][1:])
-    if not any(g.math or g.bar for g in glyphs):
+                    own[marks[i][0]].bar = (bar[0][0], len(covered), *bar[0][1:], (r"\overline",))
+    if not maths and not any(g.bar for g in glyphs):
         return []
     structures = find_structures(glyphs, near, steep, used, glyphs)
     marks = find_accents(glyphs, used)
@@ -3407,8 +3531,8 @@ def atom_kind(atoms, i):
     previous = atoms[i - 1] if i else None
     if is_math(atom):
         # An italic word that ends on a note's call is prose: "_et al._³". A letter before it that
-        # carries a script is a variable: "m₁v₁²" (Adams, p. 73).
-        if (not atom.base.math if atom.kind == "glyph" else False) and previous is not None \
+        # carries a script is a variable: "m₁v₁²" (Adams, p. 73), and one under an arrow too: "ma⃗" (p. 246).
+        if (not atom.base.math if atom.kind == "glyph" else False) and r"\vec" not in atom.accents and previous is not None \
                 and previous.kind == "glyph" and previous.plain() is not None and previous.base.c.isalpha() \
                 and previous.x1 > atom.x0 - 0.15 * atom.size:
             return "prose"
@@ -3545,9 +3669,11 @@ def latex_of(atoms, nested=False):
             i += 1
         elif atom.kind == "bar":
             inner = latex_of(atom.num, True)
-            if not inner:
+            if not inner or None in atom.accents:
                 return None
-            piece, previous = rf"\overline{{{inner}}}", "other"
+            piece, previous = inner, "other"
+            for accent in atom.accents:
+                piece = rf"{accent}{{{piece}}}"
             i += 1
         else:
             g = atom.base
@@ -3616,12 +3742,12 @@ def raw_text_blocks(pdf_page):
     return [block for block in textpage.extractRAWDICT()["blocks"] if block["type"] == 0]
 
 
-def page_dict(blocks, removed=frozenset(), added=None, escape=False, unlifted=frozenset()):
+def page_dict(blocks, removed=frozenset(), added=None, escape=False, unlifted=frozenset(), told=None):
     """`extractDICT` blocks made from raw ones: without the characters `removed`, with the spans
     `added` ({(block, line): [span]}) in their lines, with each "$" of the text escaped if
-    `escape`, so that only a formula's dollars open one, and without the superscript flag of the
-    spans `unlifted` ({(block, line, span)})."""
-    added = added or {}
+    `escape`, so that only a formula's dollars open one, without the superscript flag of the
+    spans `unlifted` ({(block, line, span)}), and with some characters `told` otherwise ({place: text})."""
+    added, told = added or {}, told or {}
     out = []
     for b, block in enumerate(blocks):
         lines = []
@@ -3636,20 +3762,20 @@ def page_dict(blocks, removed=frozenset(), added=None, escape=False, unlifted=fr
                             pieces.append(current)
                         current = []
                     else:
-                        current.append(char)
+                        current.append((char, told.get((b, l, s, i), char["c"])))
                 if current:
                     pieces.append(current)
                 for piece in pieces:
                     new = {key: value for key, value in span.items() if key != "chars"}
-                    new["text"] = "".join(char["c"] for char in piece)
+                    new["text"] = "".join(text for _, text in piece)
                     if escape and not span["flags"] & pymupdf.TEXT_FONT_MONOSPACED:
                         new["text"] = new["text"].replace("$", r"\$")
                     if (b, l, s) in unlifted:
                         new["flags"] = span["flags"] & ~pymupdf.TEXT_FONT_SUPERSCRIPT
                     if len(piece) != len(span["chars"]):
-                        new["bbox"] = (min(char["bbox"][0] for char in piece), span["bbox"][1],
-                                       max(char["bbox"][2] for char in piece), span["bbox"][3])
-                        new["origin"] = piece[0]["origin"]
+                        new["bbox"] = (min(char["bbox"][0] for char, _ in piece), span["bbox"][1],
+                                       max(char["bbox"][2] for char, _ in piece), span["bbox"][3])
+                        new["origin"] = piece[0][0]["origin"]
                     spans.append(new)
             extra = added.get((b, l), [])
             if extra:
@@ -4101,18 +4227,20 @@ def inline_formulas(pdf_page, chunk):
 
     The boxes of running text that hold a math font are read again glyph by glyph, and rendered
     again by pymupdf4llm's functions from the same characters, those of each formula written
-    whole in LaTeX replaced by a span of it; a formula that is not stays text. The renderer must
-    first give back, from the untouched characters, exactly what pymupdf4llm wrote: a box it would
-    write otherwise is left as it is. Returns the text, the boxes, with their positions in the text
-    moved to match, and the characters the formulas took (`char_key`).
+    whole in LaTeX replaced by a span of it; a formula that is not stays text, each accent after
+    its letter (`accented_text`). The renderer must first give back, from the untouched characters,
+    exactly what pymupdf4llm wrote: a box it would write otherwise is left as it is. Returns the
+    text, the boxes, with their positions in the text moved to match, and the characters the
+    formulas took (`char_key`).
     """
     text, boxes = chunk["text"], [dict(box) for box in chunk["page_boxes"]]
     candidates = [box for box in boxes if box["class"] in INLINE_CLASSES]
     if not candidates:
         return text, boxes, frozenset()
     blocks = raw_text_blocks(pdf_page)
-    if not any(MATH_FONT_RE.search(span["font"]) for block in blocks for line in block["lines"]
-               for span in line["spans"]):
+    accents = drawn_accents(pdf_page, blocks)
+    if not accents and not any(MATH_FONT_RE.search(span["font"]) for block in blocks for line in block["lines"]
+                               for span in line["spans"]):
         return text, boxes, frozenset()
     taken = set()
     strokes, lifted = math_strokes(pdf_page), lifted_spans(blocks)
@@ -4122,14 +4250,15 @@ def inline_formulas(pdf_page, chunk):
         # A cell of a list (`set_name_lists`) may be one line, all of it a formula: the size of
         # the text, which tells an index from a letter, is read in the column it is cut from.
         own = {g.key for g in glyphs + spaces} if "around" in box else None
-        for baseline, atoms in box_rows(blocks, pymupdf.Rect(box.get("around", box["bbox"])), strokes):
+        for baseline, atoms in box_rows(blocks, pymupdf.Rect(box.get("around", box["bbox"])), strokes, accents):
             for run in formula_runs(atoms):
                 latex = latex_of(run)
                 marks = glued_marks(atoms, run) if latex else ()
                 if latex and (own is None or run_keys(run, *marks) <= own):
                     runs.append((run, latex, anchor_of(run, atoms, baseline), *marks))
-        runs = whole_runs(runs, glyphs)
-        if not runs:
+        told = accented_text(blocks, accents, {g.key for g in glyphs})
+        runs = whole_runs(runs, [g for g in glyphs if told.get(g.key) != ""])
+        if not runs and not told:
             continue
         start, end = box["pos"]
         old = text[start:end]
@@ -4143,7 +4272,7 @@ def inline_formulas(pdf_page, chunk):
             added.setdefault(where, []).append(span)
         # Text MuPDF marked superscript after an index set lower is text again here: `unlift`
         # would no longer find it whole, a formula now cutting it.
-        new = render_box(page_dict(blocks, removed, added, escape=True, unlifted=lifted), box, level)
+        new = render_box(page_dict(blocks, removed, added, bool(runs), lifted, told), box, level)
         # The renderer joins two spans side by side with the same flags: two formulas so joined,
         # "$a$$b$", would open a displayed one.
         texts = [span["text"] for spans in added.values() for span in spans]
@@ -4232,6 +4361,9 @@ def mended(text, glued, rules, lifted=None, pdf_page=None, barred=frozenset()):
         return f"\x00{len(formulas) - 1}\x00"
 
     text = unlift(INLINE_FORMULA_RE.sub(set_aside, re.sub(f" ?{RADICAL_PIECE}+", "", text)), lifted)
+    text = re.sub("([\u0304\u0305])\\1+", r"\1", text)  # a bar in pieces
+    # The stroke of "≠" goes to the letter before it, "ω̸ =0" (Adams, p. 56), which reads as the contrary.
+    text = re.sub(f"{NOT_SIGN}([ _*]*)=", r"\1≠", re.sub(f"=([ _*]*){NOT_SIGN}", r"≠\1", text))
     text = STRUCK_LETTER_RE.sub(lambda match: letter + "\u0304" if (letter := match[1] or match[2]) in barred else match[0], text)
     repaired = repair_page_text(pdf_page, restore_ranges(text, pdf_page)) if pdf_page is not None else repair_math(text)
     text = join_code_blocks(LEADERS_RE.sub(" … ", STRUCK_ROOT_RE.sub("√", repaired)))

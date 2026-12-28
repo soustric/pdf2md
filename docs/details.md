@@ -48,15 +48,18 @@ holds.
   `$x^{p^{n}}$`): the exponent of an exponent, which stands halfway to the line above, stays
   on its own line. A letter keeps its index and its exponent when they stand one above the
   other (`$S_{ij}^{n+1}$`), and the index that Word slides under a letter that leans
-  (`$\sigma_{y}$`). A script goes on past its own index (`$e^{-c|v_{r}|}$`), and the accent that Word
-  sets after an index is that of the letter (`$\dot{\varepsilon}_{0}$`). The bar of a letter is often a
-  stroke that no character tells: it is read with what it covers (`$\bar{\varepsilon}_{p}$`,
-  `$\overline{\sigma_{h}}$`), and the letters around it tell it from the rule of a fraction. In a title or a
-  table, where the direct reading strikes the letter ("~~σ~~"), it is written over it: "σ̄". A slanted
-  fraction, "1⁄2", goes in one piece with its index or exponent (`$\varepsilon^{n+1/2}$`). A number or
-  a Greek letter alone stays text, a dollar sign of the text is escaped (`\$5`), and a formula that
-  would leave a character of its own in the text, whose fraction lost one to another formula, or whose
-  bar covers only a part of an index, stays text, as the PDF gives it.
+  (`$\sigma_{y}$`). A script goes on past its own index (`$e^{-c|v_{r}|}$`). An accent is that of
+  what the page draws it over, a letter or several (`$\widehat{\mathbf{x}'}$`), wherever the text of the PDF
+  sets it: TeX writes the arrow of `$\vec{n}$` before the letter, Word the dot of `$\dot{\varepsilon}_{0}$` after
+  the index, and a wide bar is a row of pieces that follows all it covers. Where no formula can be
+  written, each accent follows its letter: "T̅gas". The stroke TeX draws through the "=" of "≠" goes back
+  to it, in a table too. The bar of a letter is often a stroke that no character tells: it is read with
+  what it covers (`$\bar{\varepsilon}_{p}$`, `$\overline{\sigma_{h}}$`), and the letters around it tell it from
+  the rule of a fraction. In a title or a table, where the direct reading strikes the letter ("~~σ~~"), it is
+  written over it: "σ̄". A slanted fraction, "1⁄2", goes in one piece with its index or exponent
+  (`$\varepsilon^{n+1/2}$`). A number or a Greek letter alone stays text, a dollar sign of the text is
+  escaped (`\$5`), and a formula that would leave a character of its own in the text, whose fraction lost
+  one to another formula, or whose bar covers only a part of an index, stays text, as the PDF gives it.
 - A formula is delimited so that a Markdown reader takes it for one. Valid LaTeX between two
   dollars is not enough for Obsidian, and each of these was checked against its rendering:
   a formula that closes a bracket the text opened ("[time]⁻¹" read `[time $]^{-1}$`) gives
@@ -302,6 +305,8 @@ the pages read by a model against the PDF.
 - A stroke drawn over a word of four letters or more, or longer than six times the size of the letters under
   it, is taken for a line of the layout, not for a bar. The arrow of a vector drawn as strokes is lost,
   without a word.
+- In a title or a table, an accent stays where the text of the PDF sets it, and PyMuPDF drops one that is
+  written alone at the end of a line.
 - Nothing checks where a root ends on a scan, nor when its sign is typed without a bar ("√3"). In a
   formula read alone, two wrong roots are not seen when one leaves out the very letters the other
   takes in. In a table, or on a page read whole, a root the model left out altogether is not seen.
