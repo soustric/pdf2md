@@ -27,6 +27,8 @@ et ce que contient le compte rendu.
   tous deux « 0.01 ». Un tel signe est lu dans la table que la police contient elle-même, quand elle
   s'accorde avec le PDF sur les autres signes. Une lettre que la police ne nomme pas est lue par sa place,
   comme ci-dessus. Ce que ni l'une ni l'autre ne donne est perdu, sans avertissement.
+- La police des articles d'Elsevier donne la barre d'une racine comme les accents d'une lettre (« √b̅̅̅ »).
+  Elle est lue comme cette barre, et ne reste pas dans le texte.
 - Un paragraphe que la mise en page a coupé en deux au sein d'une page, là où une ligne porte
   des signes plus hauts comme les flèches des vecteurs, est recollé quand sa première partie
   s'arrête sans finir sa phrase et que la seconde continue par une minuscule, juste en dessous.
@@ -52,11 +54,15 @@ et ce que contient le compte rendu.
   ligne. Une lettre garde son indice et son exposant quand ils sont l'un au-dessus de l'autre
   (`$S_{ij}^{n+1}$`), et l'indice que Word glisse sous une lettre penchée (`$\sigma_{y}$`).
   Un indice ou un exposant continue après son propre indice (`$e^{-c|v_{r}|}$`), et l'accent que Word
-  place après un indice est celui de la lettre (`$\dot{\varepsilon}_{0}$`). Une fraction penchée,
-  « 1⁄2 », va d'un bloc avec son indice ou son exposant (`$\varepsilon^{n+1/2}$`). Un nombre ou une
-  lettre grecque seuls restent du texte, un signe dollar du texte est échappé (`\$5`), et une formule
-  qui laisserait dans le texte un de ses caractères, ou dont une fraction en a perdu un au profit
-  d'une autre formule, reste du texte, telle que le PDF la donne.
+  place après un indice est celui de la lettre (`$\dot{\varepsilon}_{0}$`). La barre d'une lettre est souvent
+  un trait qu'aucun caractère ne donne : elle est lue avec ce qu'elle couvre (`$\bar{\varepsilon}_{p}$`,
+  `$\overline{\sigma_{h}}$`), et les lettres qui l'entourent la distinguent du trait d'une fraction. Dans un
+  titre ou un tableau, où la lecture directe barre la lettre (« ~~σ~~ »), elle est écrite au-dessus :
+  « σ̄ ». Une fraction penchée, « 1⁄2 », va d'un bloc avec son indice ou son exposant
+  (`$\varepsilon^{n+1/2}$`). Un nombre ou une lettre grecque seuls restent du texte, un signe dollar du
+  texte est échappé (`\$5`), et une formule qui laisserait dans le texte un de ses caractères, dont une
+  fraction en a perdu un au profit d'une autre formule, ou dont une barre ne couvre qu'une partie d'un
+  indice, reste du texte, telle que le PDF la donne.
 - Une formule est délimitée de façon qu'un lecteur Markdown la prenne pour une formule. Du
   LaTeX valide entre deux dollars ne suffit pas à Obsidian, et chacun de ces cas a été
   contrôlé sur son rendu : une formule qui ferme un crochet ouvert par le texte
@@ -110,7 +116,8 @@ et ce que contient le compte rendu.
 
 - **Les formules** sont découpées et lues une à une. Si l'une d'elles reste illisible, c'est
   la page entière qui est confiée au modèle. Une lecture à laquelle manquent des mots, des
-  chiffres ou des symboles (lettres grecques, primes, points, barres, dérivées partielles, signes) que le PDF
+  chiffres ou des symboles (lettres grecques, primes, points, barres, même dessinées comme des traits,
+  dérivées partielles, signes) que le PDF
   imprime dans la zone de la formule (un terme ou une ligne perdus, une lettre mal lue, un
   tableau pris pour une formule), ou dont une racine ne s'arrête pas là où le PDF arrête sa
   barre et ne peut pas être corrigée, est refaite à 150 dpi, puis à 400 dpi, et la lecture à
@@ -151,7 +158,9 @@ et ce que contient le compte rendu.
   `\circ`, `\dots`, `\ln` et `\sin` sont comparées par leur
   sens, sans masquer une prime ailleurs dans la cellule. Un tiret demi-cadratin en exposant natif
   compte comme une barre et n'est canonisé que si l'autre lecture porte le `\bar`/`\overline`
-  correspondant ; les exposants `-` et `−` ne sont pas réparés. Un en-tête majuscule tronqué n'est complété
+  correspondant ; les exposants `-` et `−` ne sont pas réparés. Une cellule lue avec les caractères
+  du PDF mais sans ses indices et ses exposants (« 3.0×104 » pour « 3.0 × 10⁴ ») reçoit ceux du PDF.
+  Un en-tête majuscule tronqué n'est complété
   que dans la ligne d'en-tête, avec un suffixe exact, un préfixe de une ou deux majuscules et des
   mots du PDF qui contiennent le mot complété mais pas le fragment tronqué ; sans ce témoin du
   compteur PDF, la complétion reste refusée. Ce contrôle ne prouve pas toute la sémantique LaTeX
@@ -293,7 +302,8 @@ La section « Conversion » de la note d'entrée liste les pages à vérifier : 
 un modèle, avec les mots qu'ajoute une lecture entière, celles où manquent des mots du PDF
 (avec ces mots), les pages non lues, et les signets introuvables. Elle compte aussi, par page, les tableaux
 dessinés que la conversion ne rend pas tels qu'ils sont dessinés : laissés en image, écrits en
-texte simple, ou écrits avec d'autres cases que celles des filets ; et ce qu'un lecteur Markdown ne
+texte simple, ou écrits avec d'autres cases que celles des filets ; les lettres d'un titre, d'un tableau ou
+d'un paragraphe restées sans la barre que le PDF dessine au-dessus ; et ce qu'un lecteur Markdown ne
 montrerait pas : rangées plus longues que leur en-tête, code ou formules laissés ouverts, caractères
 illisibles. Les pages qui perdent plusieurs mots (de trois lettres ou plus) sont
 données sous la forme d'une option `--ocr-pages`, pour les faire lire en entier par un
@@ -325,6 +335,9 @@ manquante : relisez en regard du PDF les pages lues par un modèle.
   la lecture ne peut écrire entière (un symbole auquel le PDF ne donne pas d'Unicode), ou celle
   d'un bloc que les fonctions mêmes de pymupdf4llm ne réécriraient pas exactement comme elles
   l'ont fait. `--ocr-pages` confie alors sa page au modèle.
+- Un trait dessiné au-dessus d'un mot de quatre lettres ou plus, ou plus long que six fois la taille des
+  lettres qu'il couvre, est pris pour un filet de la mise en page, pas pour une barre. La flèche d'un
+  vecteur dessinée avec des traits est perdue, sans avertissement.
 - Rien ne contrôle où s'arrête une racine sur un scan, ni quand son signe est tapé sans barre
   (« √3 »). Dans une formule lue seule, deux racines fausses ne sont pas vues quand l'une laisse
   dehors les lettres mêmes que l'autre prend en trop. Dans un tableau, ou sur une page lue entière,

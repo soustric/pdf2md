@@ -2448,6 +2448,38 @@ def test_an_ambiguous_table_alignment_keeps_the_pdf_with_a_note():
     assert len(page.notes) == 1 and "ambiguous" in page.notes[0]
 
 
+def test_a_cell_read_without_its_scripts_is_given_those_of_the_pdf():
+    # The cell of the PDF, that of the model, and what is kept, as in the LS-DYNA manuals and Xie 2023.
+    cells = [("5.1 × 10<sup>7</sup>[2]", "5.1×107[2]", "5.1×10<sup>7</sup>[2]"),
+             ("in N.m<sup>-2</sup>K<sup>-1</sup>", "in N.m-2K-1", "in N.m<sup>-2</sup>K<sup>-1</sup>"),
+             ("_A_ 1(mm<sup>2</sup>)", "A1(mm2)", "A1(mm<sup>2</sup>)"),
+             ("**Rate (ms**<sup>_−_1</sup>**)**", "Rate (ms-1)", "Rate (ms<sup>-1</sup>)"),
+             ("T<sub>ref</sub>of the bath", "Tref of the bath", "T<sub>ref</sub> of the bath"),
+             # The line of the PDF breaks, its space is lost after the exponent, and a model types its signs.
+             ("The plate’s ﬁrst and<br>3<sup>rd</sup>layers", "The plate's first and 3rd layers",
+              "The plate's first and 3<sup>rd</sup> layers"),
+             ("Scale, 10<sup>−6</sup>.", "Scale,<br>10-6", "Scale,<br>10<sup>-6</sup>"),
+             # Nothing to add to the scripts of a model, whatever it writes them with, nor to other signs.
+             ("A1(mm<sup>2</sup>)", "A<sub>1</sub>(mm<sup>2</sup>)", "A<sub>1</sub>(mm<sup>2</sup>)"),
+             ("5 mm<sup>2</sup>", "5 mm²", "5 mm²"), ("2<sup>1</sup>⁄<sub>2</sub> in", "2½ in", "2½ in"),
+             ("7 mm<sup>2</sup>", "7 mm3", "7 mm3")]
+    native, read, kept = ("\n".join(f"|{i}|{cell}|" + "\n|---|---|" * (i == 0) for i, cell in enumerate(column))
+                          for column in zip(*cells))
+    assert pdf2md.scripts_kept(native, read).split("\n") == kept.split("\n")
+    # In a table of another shape, nothing says which cell is which.
+    for other in (read.replace("|0|", "|"), read + "\n|11|a|"):
+        assert pdf2md.scripts_kept(native, other) == other
+    # So in the page, beside a formula.
+    native, read, kept = (f"|{head}|\n|---|---|\n|3845|536|" for head in (
+        "A (mm<sup>2</sup>)|_σ̄_ h(MPa)", "A (mm2)|$\\bar{\\sigma}_{h}$(MPa)", "A (mm<sup>2</sup>)|$\\bar{\\sigma}_{h}$(MPa)"))
+    doc = pymupdf.open()
+    doc.new_page()
+    page = pdf2md.Page(1, f"Before.\n\n{native}\n\nAfter.", reason="tables with formulas",
+                       table_boxes={7: ((50.0, 100.0, 400.0, 200.0), native, None)})
+    text, *_ = pdf2md.read_tables(doc[0], page, page.text, "glm-ocr", lambda model, png, kind=False: (read, False))
+    assert text == f"Before.\n\n{kept}\n\nAfter." and page.notes == []
+
+
 def test_a_page_reading_that_loses_a_number_is_rejected():
     words = " ".join(f"mot{chr(97 + i)}" for i in range(26))
     for answer, kept in ((f"{words} vaut 16.688 Mbar", True), (f"{words} vaut 1.6688 Mbar", False)):
@@ -5429,6 +5461,362 @@ def test_an_upright_letter_against_a_symbol_is_the_formulas_and_a_wide_gap_ends_
                    ("=", 152.0, 157.0, "MT-Symbol"), ("0", 160.0, 164.0, "WarnockPro"),
                    ("F", 171.9, 176.6, "WarnockPro-It"), ("=", 179.0, 184.0, "MT-Symbol"))
     assert [[a.base.c for a in part] for part in pdf2md.split_gaps(labels)] == [["k", "δ", "=", "0"], ["F", "="]]
+
+
+# --- bars drawn over letters -----------------------------------------------------------
+
+
+def covered(marks, rules, zone=(0, 0, 600, 800)):
+    """What the bars of a zone cover, from the left. Marks as (character, left, right, baseline, size, top of its ink,
+    and its foot where that is not the baseline)."""
+    ink = [(c, (x0, top, x1, foot[0] if foot else oy), oy, size) for c, x0, x1, oy, size, top, *foot in marks]
+    found = pdf2md.drawn_bars(ink, (list(rules), []), zone)
+    return ["".join(ink[i][0] for i in places) for _, places in sorted(found, key=lambda bar: bar[0][0][1])]
+
+
+def outline(y, x0, x1):
+    """A bar as Elsevier's articles draw it, the outline of a thin rectangle: two strokes."""
+    return [(y, x0, x1), (y + 0.3, x0, x1)]
+
+
+def test_a_bar_is_told_from_the_rule_of_a_fraction():
+    # "D = (ε̄ₚ/ε̄_f)" (Li 2022, K418, p. 4): each letter has its bar, and the rule none.
+    line = [("D", 82.7, 88.5, 597.3, 8, 592.1), ("=", 90.7, 96.8, 597.3, 8, 594.3), ("(", 99, 102.1, 597.3, 8, 591.3),
+            (")", 108.7, 111.8, 597.3, 8, 591.3)]
+    parts = [("ε", 102.1, 105.6, 591.8, 8.2, 588.1), ("p", 105.6, 108.2, 593, 5.2, 590.7),
+             ("ε", 102.4, 105.9, 602.7, 8.2, 598.9), ("f", 106, 107.7, 604, 5.2, 600.4)]
+    over, rule, under = outline(586.8, 102.1, 105.6), outline(595.1, 102.1, 108.7), outline(597.7, 102.4, 106)
+    assert covered(line + parts, over + rule + under) == ["ε", "ε"]
+    # A rule as wide as the letter under it, and as near: the line of its neighbours passes on it.
+    tall, near = ("E", 102.4, 107.6, 602.7, 8, 597.3), outline(595.1, 102.4, 107.6)
+    assert covered([*line, tall], near) == []
+    # Without them, the numerator that stands on it does. It is a bar where nothing does, or where the line above runs on.
+    above = ("a", 103, 107, 591, 8, 587.3)
+    assert covered([above, tall], near) == [] and covered([tall], near) == ["E"]
+    assert covered([above, ("b", 108.5, 113, 591, 8, 586), tall], near) == ["E"]
+    # The numerator may be a little wider than the rule, and a word stand on its line, further off.
+    assert covered([("m", 101.4, 108.6, 591, 8, 587.3), tall], near) == covered([above, ("b", 160, 165, 591, 8, 586), tall], near) == []
+    # "3M/(EI)", a bar over "EI" (LS-DYNA, theory manual, p. 214): the rule comes between the bar and the numerator.
+    beam = [("=", 277.7, 286.8, 299.2, 12, 294.5), ("3", 290.2, 296.1, 290.5, 12, 282.3), ("M", 296.2, 307.5, 290.5, 12, 282.2),
+            ("(", 290.2, 295.2, 309.4, 12, 301.4), ("E", 295.2, 302.5, 309.4, 12, 301.1), ("I", 302.5, 306.5, 309.4, 12, 301.1),
+            (")", 307.2, 312.3, 309.4, 12, 301.4), ("x", 312.2, 317, 312.1, 8.5, 308)]
+    assert covered(beam, [(296.2, 290.2, 317.5), (299.3, 295.2, 307.1)]) == ["EI"]
+    # A high numerator, "= ∂u/∂D" and its brace (LS-DYNA Vol. II, p. 153): nothing is beside the denominator.
+    rate = [("=", 315.8, 324.9, 181.1, 12, 176.4), ("⎨", 300, 306, 209.8, 12, 195.5), ("∂", 329.5, 336.4, 190.7, 12, 181.9),
+            ("u", 336.4, 343, 190.7, 12, 184.9), ("∂", 330.8, 337.7, 209.8, 12, 201), ("D", 337.7, 347, 209.8, 12, 201.5)]
+    assert covered(rate, [(199.2, 329.5, 348.4)]) == []
+    # Fractions side by side: "1/c ∂g/∂σ" (Z-mat, p. 166), and "1/X² + 1/Y²" (LS-DYNA Vol. II, p. 1175).
+    flow = [("1", 136.6, 142, 614.6, 10.9, 607.4), ("∂", 145.5, 151.3, 614.6, 10.9, 606.8), ("g", 152, 157.2, 614.6, 10.9, 609.8),
+            ("c", 136.9, 141.6, 629.5, 10.9, 624.7), ("∂", 144.4, 150.2, 629.5, 10.9, 621.7), ("σ", 150.8, 158.3, 629.5, 10.9, 624.6)]
+    assert covered(flow, [(619.3, 136.6, 142), (619.3, 144.4, 158.7)]) == []
+    sides = [("1", 399.4, 405.3, 392.6, 12, 384.3), ("X", 395.2, 403.8, 410.6, 12, 402.3), ("2", 404.3, 409.1, 406.4, 8.5, 400.6),
+             ("1", 427.9, 433.9, 392.6, 12, 384.3), ("Y", 424.1, 432.1, 410.6, 12, 402.2), ("2", 432.6, 437.4, 406.4, 8.5, 400.6)]
+    assert covered(sides, [(398.3, 395.2, 409.6), (398.3, 424.1, 437.8)]) == []
+
+
+def test_a_bar_may_stand_close_under_the_line_above():
+    # Two rows of a column (LS-DYNA, theory manual, p. 70): the one above runs on past the bar.
+    rows = [("γ", 302.5, 309.7, 565.6, 12, 559.8), ("2", 309.7, 314.5, 569.6, 8.5, 563.8), ("ς", 315, 320.7, 565.6, 12, 559.8),
+            ("γ", 302, 309.2, 581.3, 12, 575.5), ("2", 309.2, 314, 585.4, 8.5, 579.5), ("ξ", 314.5, 320, 581.3, 12, 572.7)]
+    assert covered(rows, [(573.7, 302, 309.2)]) == ["γ"]
+    # A list of symbols (Xie 2023, p. 2): each is alone on the line of its meaning, the one above nearer than a numerator climbs.
+    listed = [("σ", 49.4, 53.4, 546.3, 8.2, 542.6), ("h", 53.7, 56.6, 547.7, 5.6, 543.6),
+              ("σ", 49.4, 53.4, 556.8, 8.2, 553.1), ("L", 53.7, 56.6, 558, 5.6, 554.2)]
+    meaning = [("A", 85.3, 90.7, oy, 8, oy - 5.5) for oy in (546.3, 556.8)]
+    assert covered(listed + meaning, outline(541.4, 49.4, 57.1) + outline(551.8, 49.4, 57.1)) == ["σh", "σL"]
+    # Without its meaning, the lower one is a denominator.
+    assert covered(listed, outline(541.4, 49.4, 57.1) + outline(551.8, 49.4, 57.1)) == ["σh"]
+    # A dot stands on the bar as on the letter (Li 2022, K418, p. 7).
+    assert covered([("˙", 63.8, 66, 392.9, 8, 387.6, 388.5), ("u", 62.9, 66.9, 394.6, 8, 391.1)], outline(389.9, 62.9, 66.9)) == ["u"]
+    # A combining accent is no letter of its own (LS-DYNA Vol. II, p. 1828), even where its ink reaches the bar.
+    assert covered([("ε", 388.4, 393.8, 286.1, 12, 280.3), ("\u0307", 393.8, 393.8, 286.1, 12, 278.2, 279.4)], [(278.5, 388.4, 393.7)]) == ["ε"]
+    # Just under a word of that line, the stroke underlines it.
+    words = [(c, x, x + 5, 100, 10, 95.5) for c, x in (("s", 95), ("a", 100), ("t", 105), ("u", 113))]
+    for y, found in ((102, []), (104, ["v2"])):
+        assert covered([*words, ("v", 100, 105, y + 7, 10, y + 2.5), ("2", 105, 108, y + 7, 10, y + 1.5)], [(y, 100, 108)]) == found
+
+
+def test_a_line_of_the_layout_is_no_bar():
+    def under(*rules, letters="E", size=10, top=93, width=6, before=()):
+        """Letters of this width set from x = 100, a point under the rules."""
+        marks = [(c, 100 + width * k, 100 + width * (k + 1), 100, size, top) for k, c in enumerate(letters)]
+        return covered([*before, *marks], rules or [(92, 100, 100 + width * len(letters))])
+
+    assert under() == ["E"] and under(letters="TUS") == ["TUS"] and under(letters="E2") == ["E2"]
+    # Under a line of text, further than a numerator climbs. By its exponent, or by a text of another column.
+    for mark in (("x", 100, 106, 80, 10, 75), ("n", 106, 111, 94, 7, 91), ("x", 300, 305, 94, 10, 89.5)):
+        assert under(before=[mark]) == ["E"], mark
+    # Longer or shorter than what it covers, on either side, or too far above it.
+    assert under((92, 97, 106)) == under((92, 100, 109)) == under((92, 103, 106)) == under(top=95.5) == []
+    # A word, a row of signs, or a line as long as one of text.
+    assert under(letters="TUSK") == under(letters="+=") == []
+    assert under(letters="⊗") == ["⊗"] and under(letters="\ufffd") == ["\ufffd"]
+    assert under(letters="a+b", width=19.5) == ["a+b"] and under(letters="a+b", width=20.5) == []
+    # Through the letter, or a second line through it: the grid of a chart.
+    assert under((94.5, 100, 106)) == under((92, 100, 106), (97, 90, 200)) == []
+    # A piece of a broken line. Two bars side by side are shorter.
+    assert under((92, 100, 121), (92, 121.5, 142), letters="a+b", width=7) == []
+    assert under((92, 100, 106), (92, 106.5, 112), letters="ab") == ["a", "b"]
+
+
+def set_barred(page, x, y, text, size=10, font="MI", index="", dot=False):
+    """Sets letters, and an index if any, under a bar drawn just above them, the outline of a thin rectangle: two strokes.
+    A dot may stand on the bar. Returns where they end."""
+    face = pymupdf.Font(MATH_FONTS.get(font, (None, font))[1])
+    top = y - size * (max(face.glyph_bbox(ord(c)).y1 for c in text) + 0.12)
+    end = set_text(page, x, y, text, size, font)
+    if index:
+        end = set_text(page, end, y + 0.2 * size, index, 0.7 * size, font)
+    for height in (top, top + 0.3):
+        page.draw_line((x, height), (end, height), width=0.3)
+    if dot:
+        ink = pymupdf.Font("tiro").glyph_bbox(ord("˙")) * size
+        set_text(page, (x + end - ink.x0 - ink.x1) / 2, top - 1 + ink.y0, "˙", size, "MR")
+    return end
+
+
+def test_the_bar_of_a_root_is_that_of_no_letter():
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+    set_root(page, 100, 120, "2a")
+    set_barred(page, 100, 160, "a", 12)
+    drawn = pdf2md.page_ink(page), pdf2md.math_strokes(page)
+    assert [bar[0][0] > 130 for bar, _ in pdf2md.drawn_bars(*drawn, tuple(page.rect))] == [True]
+    # "1/√2", the sign named "p" by its font (Chianese 2013, p. 78), or by nothing.
+    half = [("1", 263.2, 268.6, 399.1, 10.9, 391.9), ("2", 267.7, 273.2, 415.2, 10.9, 407.9)]
+    rules = [(403.8, 258.6, 273.2), (406, 267.7, 273.2)]
+    for sign in "p\ufffd":
+        assert covered([*half, (sign, 258.6, 267.7, 406.2, 10.9, 405.8, 416.7)], rules) == []
+    # A letter or a bracket that rises as high before the bar is no sign: it stands on the line.
+    for before in (("f", 94, 100, 100, 10, 91.9), ("p", 94, 100, 100, 10, 95, 103), ("(", 96, 100, 100, 10, 91.9, 103)):
+        assert covered([before, ("E", 100, 106, 100, 10, 93)], [(92, 100, 106)]) == ["E"], before
+
+
+def test_an_arrow_is_no_rule():
+    def rules(*lines):
+        page = pymupdf.open().new_page()
+        for line in lines:
+            page.draw_line(line[:2], line[2:], width=0.5)
+        return [tuple(round(v, 1) for v in rule) for rule in pdf2md.math_strokes(page)[0]]
+
+    # The vector of a diagram, its head in two strokes (Adams, Rotating Machinery Vibration, p. 405).
+    shaft, head = (113.1, 160.6, 129.6, 160.6), [(128.3, 163.2, 129.2, 160.6), (129.2, 160.6, 128.3, 158.1)]
+    assert rules(shaft, *head) == [] and rules(shaft) == [(160.6, 113.1, 129.6)]
+    # Half a head, one that comes before the end of the stroke, or one beside it: a rule all the same.
+    for others in (head[:1], [(a - 1.5, b, c - 1.5, d) for a, b, c, d in head], [(128.3, 163.2, 129.2, 161.6), (129.2, 161.6, 128.3, 159.1)]):
+        assert len(rules(shaft, *others)) == 1, others
+
+
+def row_formulas(page, *box):
+    """The formulas read in a box of a page, from its characters and its strokes."""
+    rows = pdf2md.box_rows(pdf2md.raw_text_blocks(page), pymupdf.Rect(box), pdf2md.math_strokes(page))
+    return [pdf2md.latex_of(run) for _, atoms in rows for run in pdf2md.formula_runs(atoms)]
+
+
+def test_a_letter_is_written_with_the_bar_drawn_over_it():
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+
+    def line(y, *parts):
+        """A line of text: words as they are, letters under a bar as (letters, index under it, index beside it)."""
+        x = set_text(page, 72, y, "of ")
+        for part in parts:
+            if isinstance(part, str):
+                x = set_text(page, x, y, part)
+                continue
+            letters, under, beside = part
+            x = set_barred(page, x, y, letters, index=under)
+            x = set_text(page, x, y + 2, beside, 7, "MI") if beside else x
+        return row_formulas(page, 70, y - 9, 500, y + 4)
+
+    assert line(100, "the stress ", ("σ", "", "h"), " and the strain ", ("ε", "", ""), " there") == [r"\bar{\sigma}_{h}", r"\bar{\varepsilon}"]
+    # Even where the box is drawn around the letters, below the bars.
+    assert row_formulas(page, 70, 95.5, 500, 104) == [r"\bar{\sigma}_{h}", r"\bar{\varepsilon}"]
+    # The bar covers the index too (Xie 2023, p. 3), or two letters (LS-DYNA, theory manual, p. 214).
+    assert line(130, "the mean ", ("σ", "h", ""), " and the beam ", ("EI", "", ""), " there") == [r"\overline{\sigma_{h}}", r"\overline{EI}"]
+    # An index beyond the bar is that of the whole. No formula is written where the bar covers a part of the index only.
+    assert line(160, "the mean ", ("σ", "h", "m"), " and the beam ", ("EI", "", "m"), " there") == [None, r"\overline{EI}_{m}"]
+    # A dot over the bar of two letters is that of neither: it stays beside them.
+    set_text(page, set_barred(page, set_text(page, 72, 190, "the rate "), 190, "EI", dot=True), 190, " there")
+    assert row_formulas(page, 70, 178, 500, 194) == [r"\overline{EI}"]
+
+
+def test_a_bar_goes_with_its_letter_through_a_formula():
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+    x = set_text(page, 72, 100, "its ratio ")
+    # "ε̄ₚ/ε̄_f": three rules, the middle one alone is that of the fraction.
+    left = x + 1
+    end = set_text(page, set_barred(page, left, 93, "ε"), 95, "p", 7, "MI")
+    set_text(page, set_barred(page, left, 107, "ε"), 109, "f", 7, "MI")
+    page.draw_line((left - 1, 97.5), (end + 1, 97.5), width=0.5)
+    x = set_text(page, end + 1, 100, " = ", font="MR")
+    # A dot over a bar, the rate of a mean: it stands on the bar, away from its letter.
+    set_text(page, set_barred(page, x, 100, "ε", dot=True), 102, "p", 7, "MI")
+    assert row_formulas(page, 70, 82, 500, 112) == [r"\frac{\bar{\varepsilon}_{p}}{\bar{\varepsilon}_{f}}=\dot{\bar{\varepsilon}}_{p}"]
+    # Under a root, whose bar is another.
+    x = set_text(page, 72, 160, "or ")
+    sign = pymupdf.Font("tiro").glyph_bbox(ord("√")) * 14
+    set_text(page, x, 160, "√", 14, "MR")
+    end = set_text(page, set_barred(page, x + sign.x1, 160, "a"), 160, "+b", font="MI")
+    page.draw_line((x + sign.x1, 160 - sign.y1), (end, 160 - sign.y1), width=0.5)
+    assert row_formulas(page, 70, 145, 500, 165) == [r"\sqrt{\bar{a}+b}"]
+    # In a text whose font is not that of formulas, the bar alone makes one.
+    set_text(page, set_barred(page, set_text(page, 72, 200, "the mean "), 200, "s", font="tiit"), 200, " there")
+    assert row_formulas(page, 70, 188, 500, 204) == [r"\bar{s}"]
+
+
+def test_a_reading_that_loses_a_drawn_bar_is_seen():
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+    end = set_text(page, set_barred(page, 100, 120, "σ"), 120, " = a + ", font="MR")
+    set_barred(page, end, 120, "b")
+    drawn, zone = (pdf2md.page_ink(page), pdf2md.math_strokes(page)), (90, 100, 400, 130)
+
+    def lost(latex, **more):
+        return pdf2md.lost_bars(page, drawn, **{"zone": zone, "latex": latex, **more})
+
+    # No character of the PDF says them: `formula_losses` does not see them go.
+    assert pdf2md.formula_losses(page, zone, r"\sigma = a + b")[3] == {}
+    assert [lost(latex) for latex in (r"\bar {\sigma} = a + \overline{b}", r"\bar{\sigma} = a + b", r"\sigma = a + b")] == [0, 1, 2]
+    # One bar too many says nothing. Another formula's bar is not looked for, nor that of a text the page gives.
+    assert lost(r"\bar{\sigma} = \bar{a} + \bar{b}") == 0 == lost(r"\sigma", zone=(90, 300, 400, 330))
+    assert lost(r"\bar{\sigma} = a", given=[(end - 1, 100, 400, 130)]) == 0
+    assert lost(r"\sigma = a", given=[(end - 1, 100, 400, 130)]) == 1
+    # A bar the PDF prints as a character counts with those it draws.
+    set_text(page, 300, 120, "¯")
+    assert lost(r"\bar{\sigma} = a + \bar{b}") == 1 and lost(r"\bar{\sigma} = a + \bar{b}, \bar{c}") == 0
+
+
+def test_a_formula_read_without_its_bar_is_read_again_then_flagged():
+    def read(*answers):
+        doc, page = formula_page()
+        math_fonts(doc[0])
+        set_text(doc[0], set_barred(doc[0], 110, 125, "p", 11), 125, " = 1 + 2 + 3", 11, "MR")
+        page.formula_parts = {3: [("formula", (100.0, 100.0, 300.0, 140.0))]}
+        asked = iter(answers)
+        text, calls = pdf2md.read_formulas(page, [pdf2md.formula_png(doc[0], (100.0, 100.0, 300.0, 140.0))], "glm-ocr",
+                                           lambda model, png, formula=False: (next(asked), False), doc[0])
+        return text, calls, page.notes
+
+    bare, whole = "$$ p = 1 + 2 + 3 $$", r"$$ \bar {p} = 1 + 2 + 3 $$"
+    text, calls, notes = read(whole)
+    assert calls == 1 and notes == [] and r"$$\bar {p} = 1 + 2 + 3$$" in text
+    text, calls, notes = read(bare, bare, whole)
+    assert calls == 3 and r"$$\bar {p} = 1 + 2 + 3$$" in text and "<!--" not in text
+    assert notes == ["formula read by glm-ocr again at 400 dpi, where it lacks less of what the PDF prints than at 300 dpi"]
+    text, calls, notes = read(bare, bare, bare)
+    assert calls == 3 and "$$p = 1 + 2 + 3$$" in text and "<!-- pdf2md:" in text
+    assert len(notes) == 1 and notes[0].endswith("it lacks the symbols ¯")
+
+
+def test_the_bar_of_a_letter_in_a_title_or_a_table_is_written_over_it(tmp_path):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    math_fonts(page)
+    x = set_text(page, 72, 80, "2.1 The mean stress ", 14, "hebo")
+    title = set_text(page, set_barred(page, x, 80, "σ", 14), 80, " in a disc of ", 14, "hebo")
+    page.insert_textbox((72, 100, 520, 160), "The table gives what was measured on each of the discs, one a line, the speed in the "
+                        "first column and the stress in the second one, as the mean over the section and its largest value.", fontsize=10)
+    for y in (180, 198, 216, 234):
+        page.draw_line((72, y), (372, y), width=0.7)
+    for x in (72, 172, 272, 372):
+        page.draw_line((x, 180), (x, 234), width=0.7)
+    for n, cells in enumerate((("speed", "", "largest"), ("100", "250", "300"), ("200", "500", "600"))):
+        for k, cell in enumerate(cells):
+            set_text(page, 78 + 100 * k, 193 + 18 * n, cell)
+    set_text(page, set_barred(page, 178, 193, "σ"), 193, " (MPa)")
+    x = set_text(page, 72, 260, "A paragraph follows the table, on the mean ")
+    set_text(page, set_barred(page, x, 260, "a + b"), 260, ", and goes on to the end of the line.")
+
+    def converted():
+        doc.save(tmp_path / "disc.pdf")
+        report = pdf2md.convert(tmp_path / "disc.pdf", tmp_path / "out", ocr=None, log=lambda message: None, overwrite=True)
+        return read(tmp_path / "out")["0 - disc.md"], report
+
+    # pymupdf4llm takes the bar for a stroke through the letter, "~~σ~~".
+    note, report = converted()
+    assert "# **2.1 The mean stress** _σ̄_ **in a disc of**" in note and "|speed|_σ̄_<br> (MPa)|largest|" in note
+    # That of a formula goes with what it covers, spaces and all.
+    assert "on the mean $\\overline{a+b}$, and goes on" in note and report.structure == []
+    # Kept apart for a model, the table is found again in the text of its page.
+    pages, _ = pdf2md.read_native(pymupdf.open(tmp_path / "disc.pdf"), [1], tmp_path, "disc", 150, lambda message: None)
+    [(_, native, _)] = pages[1].table_boxes.values()
+    assert "_σ̄_" in native and native in pages[1].text
+    # That of capitals is too high for it, and nothing says it in the text: the report does.
+    set_barred(page, title, 80, "EI", 14)
+    note, report = converted()
+    assert "# **2.1 The mean stress** _σ̄_ **in a disc of** _EI_" in note and report.structure == [(1, "bars")]
+    assert "Letters written without the bar the PDF draws over them: 1 on p. 1" in report.lines()
+
+
+def test_a_struck_letter_is_barred_only_where_the_pdf_bars_it():
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+    x = set_text(page, set_barred(page, 100, 100, "a"), 100, " and ")
+    set_barred(page, x, 100, "b")
+    first = {pdf2md.char_key(char) for block in pdf2md.raw_text_blocks(page) for line in block["lines"] for span in line["spans"]
+             for char in span["chars"] if char["origin"][0] < 101}
+
+    def found(text, kind="table", taken=frozenset()):
+        return pdf2md.barred_letters(page, text, [{"class": kind, "bbox": (90, 80, 300, 110)}], taken)
+
+    assert found("|~~a~~ and <u>b</u>|") == ({"a", "b"}, 0)
+    # The bars nothing says in the text are counted: not those of a formula, nor those of a picture.
+    assert found("|~~a~~ and b|") == ({"a"}, 1) and found("|a and b|", "text") == (set(), 2)
+    assert found("|$\\bar{a}$ and b|", taken=first) == (set(), 1) and found("a and b", "picture") == (set(), 0)
+    # Struck twice and barred once: nothing tells which of the two.
+    assert found("|~~a~~ or ~~a~~ and <u>b</u>|") == ({"b"}, 1)
+    assert pdf2md.mended("|~~a~~ and <u>b</u>, ~~c~~|", {}, [], barred={"a", "b"}) == "|a\u0304 and b\u0304, ~~c~~|"
+
+
+def test_the_bar_of_a_root_set_as_glyphs_is_no_accent(tmp_path):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    math_fonts(page)
+    set_text(page, 72, 100, "A paragraph comes first, and says what the sum is, the one of two lengths a and b.")
+    x = set_text(page, 72, 114, "Its length is ")
+    sign = pymupdf.Font("tiro").glyph_bbox(ord("√")) * 11
+    set_text(page, x, 114, "√", 11, "MR")
+    left, top = x + sign.x1, 114 - sign.y1
+    end = set_text(page, left, 114, "a+b", font="MI")
+    # Pieces of 3.5 points; the last one goes back, to end where the bar does.
+    for start in [left + 3.5 * k for k in range(int((end - left) / 3.5))] + [end - 3.5]:
+        page.insert_text((start, top), "\x81", fontname="cour", fontsize=10)
+    set_text(page, end, 114, ", the root of a sum.")
+    # The font of Elsevier's articles tells the piece as the overline of a letter.
+    font, table = next(entry[0] for entry in doc.get_page_fonts(0) if entry[4] == "cour"), doc.get_new_xref()
+    doc.update_object(table, "<<>>")
+    doc.update_stream(table, table_of({0x81: "\u0305"}, digits=2))
+    for key, value in (("BaseFont", "/ABCDEF+TeX_CM_Maths_Extension"), ("FirstChar", "129"), ("LastChar", "129"),
+                       ("Widths", "[350]"), ("ToUnicode", f"{table} 0 R")):
+        doc.xref_set_key(font, key, value)
+    pdf = tmp_path / "sum.pdf"
+    doc.save(pdf)
+    raw, mended = pymupdf.open(pdf), pymupdf.open(pdf)
+    pdf2md.mend_fonts(mended)
+    assert "\u0305" in raw[0].get_text() and "\u0305" not in mended[0].get_text()
+    assert mended[0].get_pixmap().samples == raw[0].get_pixmap().samples
+    assert pdf2md.radical_bars(raw[0]) == [] and all(char != pdf2md.RADICAL_PIECE for char, *_ in pdf2md.page_ink(mended[0]))
+    assert [tuple(round(v, 1) for v in bar) for bar in pdf2md.radical_bars(mended[0])] == [(round(top, 1), round(left, 1), round(end, 1))]
+    # The bar tells what the root covers, in the text and in a model's reading.
+    zone = (x - 2, 100, end + 1, 120)
+    assert root_errors(mended[0], r"\sqrt{a + b}", zone) == ("", "") and root_errors(mended[0], r"\sqrt{a} + b", zone) == ("b", "")
+    report = pdf2md.convert(pdf, tmp_path / "out", ocr=None, log=lambda message: None)
+    assert "Its length is $\\sqrt{a+b}$, the root of a sum.\n" in read(tmp_path / "out")["0 - sum.md"]
+    assert report.notes == [] and report.structure == []
+    # Where no formula is written, nothing is left of it.
+    assert pdf2md.mended("the term _b_ \u034f\u034f\u034f , then (\u034f\u034f√a", {}, []) == "the term _b_ , then (√a"
+    # The trace of a turned page is not that of its text.
+    mended[0].set_rotation(90)
+    assert pdf2md.radical_bars(mended[0]) == []
+    # A font that tells this code otherwise keeps it, and so does another font.
+    for name, sign in (("TeX_CM_Maths_Extension", "~"), ("Courier", "\u0305")):
+        doc.xref_set_key(font, "BaseFont", f"/ABCDEF+{name}")
+        doc.update_stream(table, table_of({0x81: sign}, digits=2))
+        other = pymupdf.open(stream=doc.tobytes())
+        pdf2md.mend_fonts(other)
+        assert sign in other[0].get_text()
 
 
 # --- tables with formulas and their readings: invented text, defects of real ones --------

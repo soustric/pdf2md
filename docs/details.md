@@ -23,6 +23,8 @@ holds.
 - Word may also give the signs of a formula as spaces: "0.015" and "0.012" both read "0.01". Such a sign is
   read in the table that the font itself holds, where it agrees with the PDF on the other signs. A letter
   the font does not name is read by its place, as above. What neither of them tells is lost, without a word.
+- The font of Elsevier's articles gives the bar of a root as the accents of a letter ("√b̅̅̅"). It is read as
+  that bar, and does not stay in the text.
 - A paragraph the layout cut in two within a page, where a line holds taller marks such as
   the arrows of vectors, is whole again when its first part stops without ending its sentence
   and the second goes on with a small letter, right below it.
@@ -47,11 +49,14 @@ holds.
   on its own line. A letter keeps its index and its exponent when they stand one above the
   other (`$S_{ij}^{n+1}$`), and the index that Word slides under a letter that leans
   (`$\sigma_{y}$`). A script goes on past its own index (`$e^{-c|v_{r}|}$`), and the accent that Word
-  sets after an index is that of the letter (`$\dot{\varepsilon}_{0}$`). A slanted fraction, "1⁄2",
-  goes in one piece with its index or exponent (`$\varepsilon^{n+1/2}$`). A number or a Greek letter
-  alone stays text, a dollar sign of the text is escaped (`\$5`), and a formula that would leave a
-  character of its own in the text, or whose fraction lost one to another formula, stays text, as
-  the PDF gives it.
+  sets after an index is that of the letter (`$\dot{\varepsilon}_{0}$`). The bar of a letter is often a
+  stroke that no character tells: it is read with what it covers (`$\bar{\varepsilon}_{p}$`,
+  `$\overline{\sigma_{h}}$`), and the letters around it tell it from the rule of a fraction. In a title or a
+  table, where the direct reading strikes the letter ("~~σ~~"), it is written over it: "σ̄". A slanted
+  fraction, "1⁄2", goes in one piece with its index or exponent (`$\varepsilon^{n+1/2}$`). A number or
+  a Greek letter alone stays text, a dollar sign of the text is escaped (`\$5`), and a formula that
+  would leave a character of its own in the text, whose fraction lost one to another formula, or whose
+  bar covers only a part of an index, stays text, as the PDF gives it.
 - A formula is delimited so that a Markdown reader takes it for one. Valid LaTeX between two
   dollars is not enough for Obsidian, and each of these was checked against its rendering:
   a formula that closes a bracket the text opened ("[time]⁻¹" read `[time $]^{-1}$`) gives
@@ -100,10 +105,10 @@ holds.
 
 - **Formulas** are cropped and read one by one. A formula that cannot be read sends the
   whole page to the model instead. A reading that lacks words, digits or symbols (Greek
-  letters, primes, dots, bars, partials, signs) the PDF prints in the formula's zone (a lost term or
-  line, a misread letter, a table taken for a formula), or whose roots do not end where the PDF
-  ends their bars and cannot be put right, is read again at 150 dpi, then at 400 dpi, and the
-  reading that lacks least is kept; one that
+  letters, primes, dots, bars, even drawn as strokes, partials, signs) the PDF prints in the
+  formula's zone (a lost term or line, a misread letter, a table taken for a formula), or whose
+  roots do not end where the PDF ends their bars and cannot be put right, is read again at
+  150 dpi, then at 400 dpi, and the reading that lacks least is kept; one that
   still lacks something is flagged for review, in the report and by a `<!-- pdf2md: … -->`
   comment just before the formula, which says how many of the printed digits are lacking, and
   what a root leaves out or takes in. The bar of a root says what it covers: each letter and
@@ -138,7 +143,10 @@ holds.
   apostrophes, full-width relation signs, evidenced line-break hyphenation, and the recognized
   `\circ`, `\dots`, `\ln` and `\sin` writings are compared by meaning, without hiding a prime elsewhere
   in the cell. A native superscript en dash is counted as a bar and is canonicalized only when
-  the other reading has a matching `\bar`/`\overline`; `-` and `−` superscripts are not repaired. A clipped uppercase header is completed only in the header row, with an exact
+  the other reading has a matching `\bar`/`\overline`; `-` and `−` superscripts are not repaired.
+  A cell read with the characters of the PDF but without its indices and exponents ("3.0×104" for
+  "3.0 × 10⁴") is given those of the PDF.
+  A clipped uppercase header is completed only in the header row, with an exact
   suffix, a one-or-two-letter capital prefix, and PDF words that contain the completed word but
   not the clipped fragment; without that counter evidence, the completion remains refused.
   This is not a complete LaTeX semantic proof or a general spelling correction: symbol counters
@@ -264,7 +272,8 @@ The "Conversion" section of the entry note lists the pages to check: those read 
 model, with the words a whole reading adds, those where PDF words are missing (with the
 words), unread pages, and bookmarks not found. It also counts, by page, the drawn tables the conversion
 did not give as drawn: left as pictures, written as plain text, or written with other cells than
-the ruled ones; and what a Markdown reader would not show: rows longer than their header, code or
+the ruled ones; the letters of a title, a table or a paragraph left without the bar the PDF draws over them;
+and what a Markdown reader would not show: rows longer than their header, code or
 formulas left open, unreadable characters. Pages that lose several words (of three letters or more) are given as an
 `--ocr-pages` option, to have a model read them whole in a second run; a page whose whole
 reading was already rejected is not. An index the PDF sets against its letter ("DAB" for D with
@@ -290,6 +299,9 @@ the pages read by a model against the PDF.
   layout takes for a picture, one the reading cannot write whole (a symbol the PDF gives no
   Unicode for), or one in a box that pymupdf4llm's own functions would not write again exactly
   as it did. `--ocr-pages` sends such a page to the model.
+- A stroke drawn over a word of four letters or more, or longer than six times the size of the letters under
+  it, is taken for a line of the layout, not for a bar. The arrow of a vector drawn as strokes is lost,
+  without a word.
 - Nothing checks where a root ends on a scan, nor when its sign is typed without a bar ("√3"). In a
   formula read alone, two wrong roots are not seen when one leaves out the very letters the other
   takes in. In a table, or on a page read whole, a root the model left out altogether is not seen.
