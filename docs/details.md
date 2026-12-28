@@ -166,6 +166,13 @@ holds.
   such a bar covers stand just after the root in the reading, or when the PDF prints just past the
   bar letters the root holds ("√(3F)" for "√3 F"). A root without a bar for another reason (a bar
   not recognised, a letter misread) is not flagged.
+- **An exponent or an index closed before its slash,** `x^{n+1}/2` for `x^{n+1/2}`, is looked for in every
+  formula a model reads, alone, in a table or on a page read whole. The PDF tells the two apart: the signs of
+  a script are of one size, off the line of the sign that carries them. The script is closed where the PDF ends
+  it when the PDF prints more scripts with these very signs, before the slash and after it, than the reading
+  holds, and none of these slashes on the line; the report says which. It is flagged instead, and a formula read
+  alone is read again, when the PDF prints both, when a sum stands above or below a slanted slash ("k−1⁄k": it
+  does not say that all of "k−1" is divided), or when an index, an exponent or a prime comes next.
 - **Tables merged by the layout** are split along the ruling lines of the page, without a
   model.
 - **A table drawn with rules** that the direct reading does not write cell for cell is written
@@ -313,6 +320,10 @@ the pages read by a model against the PDF.
 - Nothing checks where a root ends on a scan, nor when its sign is typed without a bar ("√3"). In a
   formula read alone, two wrong roots are not seen when one leaves out the very letters the other
   takes in. In a table, or on a page read whole, a root the model left out altogether is not seen.
+- A script closed before its slash is not seen on a scan, even with an OCR layer, whose signs are not where the page
+  prints them; nor when one of its signs is misread, or when it holds a script of its own before the slash. A slanted
+  fraction with a sum above or below its slash, which a model leaves in its script but without parentheses,
+  `x^{k-1/k}` for `x^{(k-1)/k}`, is not seen either.
 - Two consecutive tables without ruling lines stay merged.
 - A PDF without bookmarks gives a single file.
 - The figures of a scanned page are not extracted, nor are those of a page whose fonts give no

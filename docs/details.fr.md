@@ -183,6 +183,14 @@ et ce que contient le compte rendu.
   couvre une telle barre suivent la racine dans la lecture, ou quand le PDF imprime juste après la
   barre des lettres que la racine contient (« √(3F) » pour « √3 F »). Une racine sans barre pour une
   autre raison (une barre non reconnue, une lettre mal lue) n'est pas signalée.
+- **Un exposant ou un indice refermé avant sa barre de fraction,** `x^{n+1}/2` pour `x^{n+1/2}`, est cherché
+  dans toute formule lue par un modèle, seule, dans un tableau ou sur une page lue entière. Le PDF distingue les
+  deux : les signes d'un exposant sont d'une même taille, hors de la ligne du signe qui les porte. L'exposant est
+  refermé là où le PDF l'arrête quand le PDF en imprime plus que la lecture n'en contient, avec exactement ces
+  signes avant et après la barre, et aucune de ces barres sur la ligne ; le compte rendu dit lequel. Il est
+  signalé à la place, et une formule lue seule est relue, quand le PDF imprime les deux, quand une somme est
+  au-dessus ou au-dessous d'une barre penchée (« k−1⁄k » : elle ne dit pas que « k−1 » entier est divisé), ou
+  quand un indice, un exposant ou une prime vient ensuite.
 - **Les tableaux que la mise en page a réunis** sont séparés d'après les filets de la page,
   sans modèle.
 - **Un tableau dessiné avec des filets** que la lecture directe n'écrit pas case pour case est
@@ -352,6 +360,10 @@ manquante : relisez en regard du PDF les pages lues par un modèle.
   (« √3 »). Dans une formule lue seule, deux racines fausses ne sont pas vues quand l'une laisse
   dehors les lettres mêmes que l'autre prend en trop. Dans un tableau, ou sur une page lue entière,
   une racine que le modèle a omise n'est pas vue.
+- Un exposant refermé avant sa barre de fraction n'est pas vu sur un scan, même avec une couche OCR, dont les
+  signes ne sont pas là où la page les imprime ; ni quand un de ses signes est mal lu, ou quand il porte lui-même un
+  exposant ou un indice avant la barre. Une fraction penchée dont une somme occupe le haut ou le bas, qu'un modèle
+  laisse dans son exposant mais sans parenthèses, `x^{k-1/k}` pour `x^{(k-1)/k}`, n'est pas vue non plus.
 - Deux tableaux consécutifs sans filets restent réunis.
 - Un PDF sans signets donne un seul fichier.
 - Les figures d'une page scannée ne sont pas extraites, ni celles d'une page dont les polices ne

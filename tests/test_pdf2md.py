@@ -3494,6 +3494,254 @@ def test_a_formula_whose_root_ends_too_early_is_read_again_then_flagged():
                              "it leaves “u” out of a root whose bar covers it in the PDF")
 
 
+def scripted_page(*lines):
+    """A page of formulas, one a line, each in parts: "^" or "_" starts a script, "^^" that of a script. Word slants the
+    fraction of a script, "n+1⁄2": its head, above the line of the slash, and its foot, below, are a sign each, or in braces."""
+    page = pymupdf.open().new_page()
+    math_fonts(page)
+    for n, parts in enumerate(lines):
+        x = 100
+        for part in parts:
+            deep = len(part) - len(part.lstrip("^_"))
+            y, size = 120 + 40 * n + (3 if part[0] == "_" else (0, -8, -12.6)[deep]), (12, 8.5, 6.5)[deep]
+            for head, foot, sign in re.findall(r"(\{[^{}]*\}|.)⁄(\{[^{}]*\}|.)|(.)", part[deep:]):
+                for text, fall in ((sign, 0), (head, -0.28), ("⁄" if head else "", 0), (foot, 0.47)):
+                    if text:
+                        x = set_text(page, x, y + fall * size, text.strip("{}"), size, "MR")
+    return page
+
+
+def rescripted(page, text, zone=(0, 0, 600, 800), given=()):
+    """What `mend_scripts` makes of a reading, and the scripts it found wrong, whether they are put right."""
+    text, found = pdf2md.mend_scripts(page, (pdf2md.page_ink(page), None), zone, text, given)
+    assert {start for start, _, _ in found} <= {match.start() for match in pdf2md.MATH_SPAN_RE.finditer(text)}
+    return text, [(shown, sure) for _, (_, _, shown), sure in found]
+
+
+def test_a_script_closed_before_its_slash_is_closed_where_the_pdf_ends_it():
+    page = scripted_page(("x", "^n+1⁄2", " = y", "^n+1", " + u", "^n−1⁄2", " + v", "^n+1⁄2"))
+    right = r"$$x ^ {n + 1 / 2} = y ^ {n + 1} + u ^ {n - 1 / 2} + v ^ {n + 1 / 2}$$"
+    assert rescripted(page, right) == (right, [])
+    assert rescripted(page, right.replace("x ^ {n + 1 / 2}", "x ^ {n + 1} / 2")) == (right, [("“n+1⁄2”", True)])
+    # All of them, a slash that is set in no other script staying with what follows it.
+    assert rescripted(page, right.replace(" / 2}", "} / 2")) == (right, [("“n+1⁄2” ×2, “n−1⁄2”", True)])
+    # A model may set a script again after the slash (LS-DYNA, theory manual, p. 748).
+    assert rescripted(page, right.replace(" / 2}", "} / _ {2}")) == (
+        right.replace("/ 2}", "/ {2}}"), [("“n+1⁄2” ×2, “n−1⁄2”", True)])
+    # Each formula of a text, by its place in what the text becomes.
+    text = "Of $x^{n+1}/_2$ and\n\n$$v ^ {n + 1} / 2$$\n\nor $y^{n+1}$."
+    assert rescripted(page, text) == (text.replace("1}/_2", "1/2}").replace("1} / 2", "1 / 2}"), [("“n+1⁄2”", True)] * 2)
+    # Where no script comes before a slash, the page is not looked at.
+    assert pdf2md.mend_scripts(None, None, None, "$a / b ^ {2 / 3}$ and/or $c$") == ("$a / b ^ {2 / 3}$ and/or $c$", [])
+
+
+def test_the_script_a_slash_goes_back_into_may_be_written_or_printed_in_several_ways():
+    # Without braces, an index, a script of a script (p. 205), a slash that does not slant, a prime the PDF sets on the letter.
+    for parts, cut, right, shown in (
+            (("x", "^1⁄2", " + y"), "x ^ 1 / 2 + y", "x ^ {1 / 2} + y", "1⁄2"),
+            (("p", "_j+1⁄2", " + y"), "p _ {j + 1} / 2 + y", "p _ {j + 1 / 2} + y", "j+1⁄2"),
+            (("e", "^l", "^^n+1⁄2", " + y"), "e ^ {l ^ {n + 1} / 2} + y", "e ^ {l ^ {n + 1 / 2}} + y", "n+1⁄2"),
+            (("x", "^n+1/2", " + y"), "x ^ {n + 1} / 2 + y", "x ^ {n + 1 / 2} + y", "n+1/2"),
+            (("s′", "^n+1⁄2", " + y"), r"s ^ {\prime n + 1} / 2 + y", r"s ^ {\prime n + 1 / 2} + y", "n+1⁄2"),
+            (("s", "^′n+1⁄2", " + y"), r"s ^ {\prime n + 1} / 2 + y", r"s ^ {\prime n + 1 / 2} + y", "′n+1⁄2"),
+            (("x", "^−1⁄N", " + y"), r"x ^ {- 1} / \mathrm {N} + y", r"x ^ {- 1 / \mathrm {N}} + y", "−1⁄N")):
+        assert rescripted(scripted_page(parts), f"$${cut}$$") == (f"$${right}$$", [(f"“{shown}”", True)])
+    # Of two fractions that start alike, the one the reading gives.
+    page = scripted_page(("x", "^1⁄2", " + y", "^1⁄{20}"))
+    assert rescripted(page, "$$x ^ {1} / 2 + y ^ {1} / 2 0$$") == ("$$x ^ {1 / 2} + y ^ {1 / 2 0}$$", [("“1⁄2”, “1⁄20”", True)])
+
+
+def test_a_slash_the_pdf_sets_on_the_line_stays_after_its_script():
+    def silent(page, text):
+        return rescripted(page, text) == (text, [])
+
+    text = "$$x ^ {n + 1} / 2 = y$$"
+    assert silent(scripted_page(("x", "^n+1", "/2 = y")), text)
+    # Other signs before the slash, or after it: another script. And nothing after it: the script ends there.
+    assert silent(scripted_page(("x", "^m+1⁄2", " = y")), text) and silent(scripted_page(("x", "^n+1⁄3", " = y")), text)
+    assert silent(scripted_page(("x", "^n+1/", " + y")), r"$$x ^ {n + 1} / \, y$$")
+    # Beside a script that holds the slash, whether the reading gives it as it is or as a fraction.
+    page = scripted_page(("x", "^n+1⁄2", " = y", "^n+1", "/2"))
+    assert silent(page, "$$x ^ {n + 1 / 2} = y ^ {n + 1} / 2$$")
+    assert silent(page, r"$$x ^ {n + \frac {1}{2}} = y ^ {n + 1} / 2$$")
+    # The PDF prints no more of them than the reading holds.
+    assert silent(scripted_page(("x", "^n+1⁄2", " = y")), "$$x ^ {n + 1 / 2} = y ^ {n + 1} / 2$$")
+    # Both alike in the reading: one is wrong, and nothing tells which.
+    text = "$$x ^ {n + 1} / 2 = y ^ {n + 1} / 2$$"
+    assert rescripted(page, text) == (text, [("“n+1⁄2” ×2", False)])
+    page = scripted_page(("x", "^n+1⁄2", " = y", "^n+1", "/2 + z", "^n+1⁄2"))
+    text += r" $$+ z ^ {n + \frac {1}{2}}$$"
+    assert rescripted(page, text) == (text, [("“n+1⁄2” ×2", False)])
+    # Another script before a slash on the line says nothing of it.
+    page = scripted_page(("x", "^n+1⁄2", " = y", "^m", "/3"))
+    assert rescripted(page, "$$x ^ {n + 1} / 2 = y ^ {m} / 3$$") == ("$$x ^ {n + 1 / 2} = y ^ {m} / 3$$", [("“n+1⁄2”", True)])
+    # An index before a slash that slants on the line; an underscore that is a character.
+    assert silent(scripted_page(("x", "^i⁄2", " = a", "_i", "⁄2 + c")), r"$$x ^ {\frac {i}{2}} = a _ {i} / 2 + c$$")
+    assert silent(scripted_page(("x", "^B⁄2", " = A_B/2")), r"$$x ^ {\frac {B}{2}} = \mathrm {A} \_ B / 2$$")
+    # A power that is a character of its own, "r²/3".
+    assert silent(scripted_page(("x", "^2/3", " = r²/3")), r"$$x ^ {\frac {2}{3}} = r ^ {2} / 3$$")
+    # A prime before the slash is no script to close, however many the reading holds.
+    assert silent(scripted_page(("x", "^′", "/2 = y")), r"$$x ^ {\prime} / 2 = y = x ^ {\prime} / 2 = y$$")
+    # The same signs on the line are no script, alone or after one.
+    for parts in (("2/3",), ("x", "^n", "2/3")):
+        assert silent(scripted_page(parts, ("r = 1",)), "$$r ^ {2} / 3$$")
+    # Only what the zone of the formula prints counts, without the lines the page gives as text.
+    page, text = scripted_page(("x", "^n+1⁄2", " = y"), ("u", "^n+1", "/2 = v")), "$$x ^ {n + 1} / 2 = y$$"
+    right = [("“n+1⁄2”", True)]
+    assert silent(page, text) and rescripted(page, text, (90, 100, 400, 130))[1] == right
+    assert rescripted(page, text, given=[(90, 140, 400, 170)])[1] == right
+
+
+def test_a_script_nothing_tells_how_to_close_is_flagged():
+    def flagged(page, text, shown):
+        return rescripted(page, text) == (text, [(shown, False)])
+
+    # The slash alone does not tell what a sum is divided by: "x^{(k-1)/k}" (LS-DYNA, theory manual, p. 747).
+    assert flagged(scripted_page(("x", "^{k−1}⁄k", " = y")), "$$x ^ {k - 1} / k = y$$", "“k−1⁄k”")
+    assert flagged(scripted_page(("x", "^1⁄{1−b}", " = y")), "$$x ^ {1} / {1 - b} = y$$", "“1⁄1−b”")
+    # Where all stands on one line, it is as the PDF prints it. A minus sign alone makes no sum.
+    assert rescripted(scripted_page(("x", "^k−1/k", " = y")), "$$x ^ {k - 1} / k = y$$") == (
+        "$$x ^ {k - 1 / k} = y$$", [("“k−1/k”", True)])
+    assert rescripted(scripted_page(("x", "^{−1}⁄2", " = y")), "$$x ^ {- 1} / 2 = y$$") == (
+        "$$x ^ {- 1 / 2} = y$$", [("“−1⁄2”", True)])
+    # A script or a prime after the last sign, or the rest of a fraction: closed before it, the script would lose its end.
+    page = scripted_page(("x", "^1⁄D", " = y"))
+    for end in ("D _ {2}", r"D ^ {\prime}", "D '", r"D \prime", r"\frac {D}{2}"):
+        assert flagged(page, f"$$x ^ {{1}} / {end} = y$$", "“1⁄D”")
+    # More of them than the PDF prints.
+    assert flagged(page, "$$x ^ {1} / D = y ^ {1} / D$$", "“1⁄D” ×2")
+
+
+def test_the_ocr_layer_of_a_scan_does_not_tell_a_script_from_the_line():
+    for mode, text in ((0, "$$k ^ {m / n}$$"), (3, "$$k ^ {m} / n$$")):
+        page = pymupdf.open().new_page()
+        page.insert_image(page.rect, pixmap=pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 60, 80), False))
+        put(page, (100, 120), "k", 12, mode)
+        put(page, (107, 115), "m/n", 10, mode)
+        assert rescripted(page, "$$k ^ {m} / n$$")[0] == text
+
+
+def test_a_term_ends_where_its_signs_are_given_and_its_braces_closed():
+    for latex, signs, end in (("2 x", "2", 1), ("{2} + y", "2", 3), (r"\mathrm {X M} + y", "xm", 13), (r"\, 2 0 x", "20", 6),
+                              ("3", "2", None), ("2", "2k", None), ("2 m", "2k", None), ("{2 + y}", "2", None), ("} 2", "2", None)):
+        assert pdf2md.term_end(latex, 0, tuple(signs)) == end
+
+
+def test_a_script_is_told_from_the_line_by_what_carries_it():
+    # Signs as `page_ink` gives them, with the places read in the PDFs: (character, x0, y0, x1, y1, baseline, size).
+    def slashes(*marks, page=None):
+        ink = [(char, tuple(box), line, size) for char, *box, line, size in marks]
+        return pdf2md.script_slashes(page, ink, (0, 0, 600, 600))
+
+    # The limits of a sum, above it and under it (LS-DYNA, theory manual, p. 295).
+    above = [("l", 314.6, 170.9, 317.4, 177.2, 177.1, 8.5), ("+", 317.4, 172.4, 323.9, 177.5, 177.1, 8.5),
+             ("1", 323.9, 168.8, 328.7, 174.7, 174.7, 8.5), ("⁄", 327.2, 169.1, 333.1, 180.8, 177.1, 8.5),
+             ("2", 331.7, 175.2, 336.5, 181.1, 181.1, 8.5)]
+    under = [("l", 320.5, 203.3, 323.3, 209.6, 209.5, 8.5), ("−", 323.3, 207.1, 329.7, 207.6, 209.5, 8.5),
+             ("1", 329.8, 201.2, 334.6, 207.1, 207.1, 8.5), ("⁄", 333.1, 201.5, 339.0, 213.2, 209.5, 8.5),
+             ("2", 337.6, 207.6, 342.4, 213.5, 213.5, 8.5)]
+    total = ("∑", 318.0, 182.5, 332.9, 199.8, 194.2, 12)
+    limits = [(("l", "+", "1"), ("2",), "l+1⁄2", False), (("l", "-", "1"), ("2",), "l−1⁄2", False)]
+    assert slashes(total, *above, *under) == limits
+    # Without the sum, or with one as large as they are, or beside them, nothing carries them: "2/3" alone in a cell.
+    assert slashes(*above) == slashes((*total[:-1], 8.5), *above) == slashes(("∑", 337, 182.5, 352, 199.8, 194.2, 12), *above) == []
+    # Those of the sum beside it are on the same line, further off.
+    beside = [("2", 295.4, 175.2, 300.2, 181.1, 177.1, 8.5), ("∑", 280.9, 182.5, 295.8, 199.8, 194.2, 12)]
+    assert slashes(total, *above, *beside) == limits[:1]
+    # A bracket in pieces, whose lines are their own (LS-DYNA Vol. II, p. 1069).
+    bracket = [("⎦", 424.3, 206.0, 430.6, 220.6, 220.6, 12), ("⎥", 424.3, 198.5, 430.6, 208.2, 208.2, 12),
+               ("⎤", 424.3, 186.2, 430.6, 200.8, 200.8, 12)]
+    power = [("−", 430.6, 184.0, 437.0, 184.5, 186.4, 8.5), ("1", 441.4, 178.0, 446.2, 184.0, 184.0, 8.5),
+             ("⁄", 444.7, 178.5, 450.6, 190.2, 186.5, 8.5), ("X", 449.0, 184.5, 454.7, 190.5, 190.4, 8.5)]
+    minus = [(("-", "1"), ("x",), "−1⁄X", False)]
+    assert slashes(*bracket, *power) == minus
+    # What is set under it, or above it, is on another line.
+    assert slashes(*bracket, *power, ("i", 438, 193, 440.6, 198.9, 198.8, 8.5), ("j", 441, 193, 444, 201, 198.8, 8.5),
+                   ("k", 437.5, 166, 441, 172, 172, 8.5)) == minus
+    # A script as large as the one that carries it, just before it, all its head raised (p. 375).
+    script = [("v", 358.8, 465.5, 363.6, 469.7, 469.6, 8.5), ("n", 364.1, 459.1, 369.4, 463.3, 463.2, 8.5),
+              ("+", 369.4, 458.5, 375.8, 463.6, 463.2, 8.5), ("1", 375.8, 457.3, 380.6, 463.2, 463.2, 8.5),
+              ("⁄", 379.2, 457.9, 385.1, 469.6, 465.8, 8.5), ("2", 383.6, 464.2, 388.4, 470.1, 470.0, 8.5)]
+    assert slashes(*script) == [(("n", "+", "1"), ("2",), "n+1⁄2", True)]
+    # Further off, sideways, downwards or upwards, a sign carries nothing.
+    for dx, dy in ((-7.5, 0), (0, 25), (0, -20)):
+        char, x0, y0, x1, y1, line, size = script[0]
+        assert slashes((char, x0 + dx, y0 + dy, x1 + dx, y1 + dy, line + dy, size), *script[1:]) == []
+    # What stands on its line is before it only if nothing comes between: the "2" of "2/3 y^{3/2}" (University Physics, p. 345).
+    number, base = ("2", 164.3, 371.1, 169.3, 377.9, 377.9, 10), ("y", 170.2, 377.0, 174.6, 383.5, 381.4, 10)
+    power = [("3", 175.3, 371.8, 179.3, 377.3, 377.2, 8), ("/", 179.3, 371.8, 181.5, 377.3, 377.2, 8),
+             ("2", 181.6, 371.8, 185.6, 377.2, 377.2, 8)]
+    for char in "/∕⁄":
+        assert slashes(number, base, power[0], (char, *power[1][1:]), power[2]) == [(("3",), ("2",), f"3{char}2", False)]
+    # A letter of the mathematical plane, whose code PyMuPDF cuts.
+    cut = chr(ord("𝑛") - 0x10000)
+    assert slashes(base, (cut, *power[0][1:]), *power[1:], page=RawPage([raw_span(cut)])) == [(("n",), ("2",), "n/2", False)]
+    # A number and its fraction, "2 3/2", with a sign of the line above near them.
+    near = ("g", 170.2, 361.5, 174.6, 368.0, 365.4, 10)
+    assert slashes(near, *power) != [] and slashes(("2", 169.9, 371.1, 174.9, 377.9, 377.9, 10), near, *power) == []
+    # What comes just before the slash is a script, though it is as large as its letter, or a character of its own.
+    letter, slash, foot = ("r", 100, 95.5, 104, 100, 100, 10), ("/", 109, 93, 112, 100, 100, 10), ("3", 112, 93, 117, 100, 100, 10)
+    for script in (("2", 104, 88, 109, 95, 95, 10), ("²", 104, 90, 108, 95, 100, 10), ("₂", 104, 98, 108, 103, 100, 10)):
+        assert slashes(letter, script, slash, foot) == [((), ("3",), "/3", False)]
+    # A font without a size breaks nothing.
+    assert slashes(("/", 100, 100, 104, 108, 108, 0)) == [((), (), "/", False)]
+
+
+def read_script(*answers):
+    """What `read_formulas` makes of "v^n+1⁄2 = u + 3" when the model gives these answers, all of them asked for: the text
+    and the notes."""
+    zone = (90.0, 100.0, 400.0, 135.0)
+    doc, page = formula_page()
+    lone = scripted_page(("v", "^n+1⁄2", " = u + 3"))
+    lone.insert_text((72, 80), "Relative volume:", fontsize=11)
+    page.formula_parts = {3: [("formula", zone)]}
+    left = list(answers)
+    text, calls = pdf2md.read_formulas(page, [pdf2md.formula_png(lone, zone)], "glm-ocr", lambda *args: (left.pop(0), False), lone)
+    assert left == [] and calls == len(answers)
+    return text, page.notes
+
+
+def test_a_formula_whose_script_is_closed_too_early_is_put_right_without_the_model():
+    text, notes = read_script("$$ v ^ {n + 1} / 2 = u + 3 $$")
+    assert "$$v ^ {n + 1 / 2} = u + 3$$" in text and "<!--" not in text
+    assert notes == ["formula read by glm-ocr put right, after “Relative volume:”: "
+                     "it closed a script before its slash, “n+1⁄2” in the PDF"]
+    # One more than the PDF prints: read again, then flagged, and one note says all.
+    twice = "$$ v ^ {n + 1} / 2 = v ^ {n + 1} / 2 = u + 3 $$"
+    text, notes = read_script(twice, "$$ v ^ {n + 1 / 2} = u + 3 $$")
+    assert "$$v ^ {n + 1 / 2} = u + 3$$" in text and "<!--" not in text and "again at 150 dpi" in notes[0]
+    text, notes = read_script(twice, twice, twice)
+    assert notes == ["formula read by glm-ocr may have a wrong script, after “Relative volume:”: "
+                     "it closes a script before its slash, “n+1⁄2” ×2 in the PDF"]
+    assert f"<!-- pdf2md: {notes[0]}; check it against the PDF -->\n\n{twice.replace('$$ ', '$$').replace(' $$', '$$')}" in text
+    # With a wrong root, one note says both.
+    wrong = ("u", "", "“n+1⁄2”")
+    assert pdf2md.losses_note("glm-ocr", [], {}, 0, {}, "", wrong) == (
+        "formula read by glm-ocr may have a wrong root: it leaves “u” out of a root whose bar covers it in the PDF; "
+        "it closes a script before its slash, “n+1⁄2” in the PDF")
+    assert pdf2md.mended_note("glm-ocr", "", wrong) == (
+        "formula read by glm-ocr put right: it left “u” out of a root whose bar covers it in the PDF; "
+        "it closed a script before its slash, “n+1⁄2” in the PDF")
+
+
+def test_a_script_of_a_table_or_of_a_page_read_whole_is_put_right_or_flagged_too():
+    page = scripted_page(("NAME VALUE",), ("SPEED v = x", "^n+1⁄2"), ("LIMIT c = y", "^{k−1}⁄k"))
+    set_root(page, 100, 240, "2gh")
+    answer = "| NAME | VALUE |\n|---|---|\n| SPEED | $v = x ^ {n + 1} / 2$ |\n| LIMIT | $c = y ^ {k - 1} / k$ |"
+    text, (mended, wrong) = pdf2md.settle_roots(page, (90.0, 100.0, 400.0, 230.0), answer, "glm-ocr")
+    assert mended == ("formula read by glm-ocr put right, after “SPEED”: it closed a script before its slash, “n+1⁄2” in the PDF")
+    assert wrong == ("formula read by glm-ocr may have a wrong script, after “LIMIT”: "
+                     "it closes a script before its slash, “k−1⁄k” in the PDF")
+    assert text == f"<!-- pdf2md: {wrong}; check it against the PDF -->\n\n" + answer.replace("1} / 2", "1 / 2}")
+    # On a page, the roots are checked after the scripts, in the text these have changed.
+    whole = f"{answer}\n\nThe speed is $u = \\sqrt{{2 g}} h$."
+    text, notes = pdf2md.settle_roots(page, tuple(page.rect), whole, "glm-ocr")
+    assert [note.split(",")[0].partition("glm-ocr ")[2] for note in notes] == ["put right", "may have a wrong script", "put right"]
+    assert text.endswith(answer.replace("1} / 2", "1 / 2}") + "\n\nThe speed is $u = \\sqrt{2 g h}$.")
+    # Nothing to look for: the page is not even read.
+    assert pdf2md.settle_roots(None, (), "$a = b$", "glm-ocr") == ("$a = b$", [])
+
+
 def test_a_sentence_read_as_a_run_of_letters_comes_back_in_the_words_of_the_pdf():
     # Seen on 2026-12-07 in an LS-DYNA manual: printed "whereithasbeenassumedthat", misspelt by the model.
     words = ["2H", "=", "where", "it", "has", "been", "assumed", "that", "is", "the", "uniaxial", "yield", "stress,"]
